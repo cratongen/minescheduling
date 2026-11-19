@@ -4,18 +4,26 @@
 
 `minescheduling` is a
 Rust-core, Python-exposed library for open-pit and underground mine production
-scheduling, committed equally from the start. The Python package is standalone
-with zero dependency on `boitata`. At the Rust level, it depends on the shared
-pure-Rust solver crates from the `mineplanning` workspace (precedence graph with
-Tarjan cycle check, Hochbaum pseudoflow maximum closure, in-house simplex, and
-in-house branch-and-bound), with no HiGHS or other C/C++ solver dependency. It
-accepts block models as NumPy arrays (from `boitata` or `orebodies`), pits,
-phases, stopes, and development networks as arrays from the sibling planning
+scheduling, committed equally from the start. The Python package requires
+`minetypes` (`import minetypes as mt`) and `numpy`, with zero dependency on
+`boitata`, `transiograms`, or the `mineplanning` Python package. At the Rust
+level, it depends on the `minetypes` layout crate and the shared pure-Rust
+solver crates from the `mineplanning` workspace (`mineplanning-core` and
+`mineplanning-solver`: precedence graph with Tarjan cycle check, Hochbaum
+pseudoflow maximum closure, in-house simplex, and in-house branch-and-bound),
+with no HiGHS or other C/C++ solver dependency. It accepts block models as
+`mt.BlockModel` or `mt.Grid` (following the canonical `minetypes` grid
+convention: `origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest, 3D
+arrays shaped `(nz, ny, nx)`) or raw NumPy arrays (from `boitata` or
+`orebodies`), pits, phases, stopes, and development networks as `mt.BlockModel`,
+`mt.Table`, `mt.Mesh`, `mt.Polylines`, or arrays from the sibling planning
 library (`/home/user/Projects/mineplanning`), and equally probable realizations
-(continuous grades from `boitata`, categorical domains from `transiograms` at
-`/home/user/Projects/transiograms`) for stochastic production schedules. The
-primary user is the author for mine planning and resource work, and the package
-is published as open source under the MIT license.
+(continuous grades from `boitata` or `orebodies`, categorical domains from
+`transiograms` at `/home/user/Projects/transiograms`) for stochastic production
+schedules. Operations are exposed as functions in `minescheduling` rather than
+methods on `minetypes` types, and period or activity summary reports return
+`mt.Table`. The primary user is the author for mine planning and resource work,
+and the package is published as open source under the MIT license.
 
 ## Commands
 
@@ -87,13 +95,16 @@ Planned repository layout (arrives in Milestone 1):
   closed mass and metal balance across mined blocks, destinations, and
   stockpiles, and LP upper bound greater than or equal to the reported schedule
   NPV).
-- Match `boitata`'s Python API style: flat top-level exports, keyword-only
-  optional arguments, `.x`/`.y`/`.z` coordinate views and `.column_names` on
-  spatial containers, `to_polars`/`to_pandas`/`to_pyarrow` on period and
-  activity report tables, `to_json`/`from_json` and `copyreg` pickle support on
-  Rust types, `minescheduling.plot` functions accepting `ax=None` and returning
-  `(fig, ax)`, `numpy` as the sole required runtime dependency, and `matplotlib`
-  gated behind `minescheduling[plot]`.
+- Match `boitata` and `minetypes` Python API style: flat top-level function
+  exports (operations are functions in `minescheduling`, never methods on
+  `minetypes` types), keyword-only optional arguments, `mt.BlockModel` /
+  `mt.Grid` / `mt.Table` / `mt.Polylines` accepted directly at zero copy
+  alongside raw NumPy arrays, `.x`/`.y`/`.z` coordinate views and `.column_names`
+  on spatial containers, `mt.Table` (`to_polars`/`to_pandas`/`to_pyarrow`) for
+  period and activity report tables, `to_json`/`from_json` and `copyreg` pickle
+  support on Rust types, `minescheduling.plot` functions accepting `ax=None` and
+  returning `(fig, ax)`, `minetypes` and `numpy` as the sole required runtime
+  dependencies, and `matplotlib` gated behind `minescheduling[plot]`.
 - Seeded, reproducible randomness everywhere: every stochastic or randomized
   heuristic takes an explicit integer `seed` and produces bit-identical output
   across runs.
@@ -136,8 +147,11 @@ Planned repository layout (arrives in Milestone 1):
   with Claude Code") to commits or PR descriptions.
 - Never add `boitata`, `transiograms`, or the sibling `mineplanning` Python
   package as a Python build or runtime dependency; exchange Python data through
-  NumPy arrays (`minescheduling` depends on `mineplanning`'s pure-Rust solver
-  crates at the Rust workspace level only, with no C or C++ solver dependency).
+  `minetypes` containers (`mt.BlockModel`, `mt.Grid`, `mt.Table`, `mt.Mesh`,
+  `mt.Polylines`) or NumPy arrays (`minescheduling` depends on `minetypes` and
+  `mineplanning`'s pure-Rust solver crates `mineplanning-core` and
+  `mineplanning-solver` at the Rust workspace level, with no C or C++ solver
+  dependency).
 - Never commit client data, proprietary mine schedules, or files over 1 MB.
 - Never introduce thread-count-dependent outputs, unseeded randomness, or
   hardcoded RAM ceilings.

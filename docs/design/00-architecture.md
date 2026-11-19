@@ -4,19 +4,21 @@
 
 `minescheduling` solves time-phased production scheduling problems for open-pit and underground mines. You feed it spatial extraction units, precedence networks, economic rules, and capacity constraints; it returns period-by-period extraction schedules, destination routing, stockpile inventories, and optimality bounds.
 
-The library obeys two boundary rules set on 2026-11-19:
+The library obeys three boundary rules set on 2026-11-19:
 
-1. **In-house pure-Rust solver stack shared from `mineplanning`**: `minescheduling` links zero C or C++ solver libraries (no HiGHS, no COIN-OR, no GLPK). The low-level optimization engines (directed acyclic precedence graph with Tarjan cycle detection, Hochbaum pseudoflow maximum-weight closure, revised dual/primal simplex, and LP-based branch-and-bound) live in the `mineplanning` Rust workspace and are published as pure-Rust crates. `minescheduling` depends on those crates at the Cargo level.
-2. **Standalone Python package exchanging NumPy arrays**: The compiled Python wheel (`minescheduling._minescheduling`, built with `pyo3` using `abi3-py311` and `maturin`) bundles the compiled Rust code into a single binary extension. At the Python level, `minescheduling` requires only `numpy` (with `matplotlib` as an optional `minescheduling[plot]` extra). It never imports `boitata`, `orebodies`, `transiograms`, `wireframes`, or `mineplanning`. All data crosses package boundaries as contiguous 1D or 2D NumPy arrays.
+1. **In-house pure-Rust solver stack shared from `mineplanning`**: `minescheduling` links zero C or C++ solver libraries (no HiGHS, no COIN-OR, no GLPK). The low-level optimization engines (directed acyclic precedence graph with Tarjan cycle detection, Hochbaum pseudoflow maximum-weight closure, revised dual/primal simplex, and LP-based branch-and-bound) live in the `mineplanning` Rust workspace (`mineplanning-core` and `mineplanning-solver`) and are published as pure-Rust crates. `minescheduling` depends on those crates at the Cargo level.
+2. **Required `minetypes` dependency and function-based API**: At the Python level, `minescheduling` requires `minetypes` (`import minetypes as mt`, version range `>=0.1,<0.2`) and `numpy` (with `matplotlib` as an optional `minescheduling[plot]` extra). At the Rust level, it links the `minetypes` layout crate (`BlockModelView`, `Grid`, `Geometry`, `TableView`, `PolylinesView`). Block models, grids, meshes, strings, and tables are `minetypes` containers (`mt.BlockModel`, `mt.Grid`, `mt.Mesh`, `mt.Polylines`, `mt.Table`) read at zero copy via `PyReadonlyArray::as_slice()`, while raw C-contiguous NumPy arrays remain accepted at every boundary. Because `minetypes` types are shared across all eight libraries in the `cratongen` family, all scheduling and reporting operations are exposed as top-level functions in `minescheduling` rather than methods on `minetypes` classes.
+3. **No cross-sibling Python runtime coupling**: The compiled Python wheel (`minescheduling._minescheduling`, built with `pyo3` using `abi3-py311` and `maturin`) bundles the compiled Rust code into a single binary extension and never imports `boitata`, `orebodies`, `transiograms`, `wireframes`, or the `mineplanning` Python package at runtime. (`orebodies` is used only as a development dependency for seeded examples and tests.)
 
 ## 2. Crate Graph and Responsibilities
 
-The Cargo workspace under `crates/` contains seven crates, each named `minescheduling-<short>`, and imports the solver crates from `mineplanning`:
+The Cargo workspace under `crates/` contains seven crates, each named `minescheduling-<short>`, and imports `minetypes` plus the solver crates from `mineplanning`:
 
 ```
-  mineplanning-core (DAG, Tarjan SCC, memory budget, solver traits)
-  mineplanning-solver ( or mineplanning-pit / mineplanning-core modules:
-                        Hochbaum pseudoflow, pure-Rust simplex, branch-and-bound )
+  minetypes (Geometry, Grid, BlockModelView, TableView, PolylinesView, CRS/unit guards)
+  mineplanning-core (EconomicModel, Destination, CutoffPolicy, MemoryBudget, RNG)
+  mineplanning-solver (PrecedenceGraph, Tarjan SCC, Hochbaum pseudoflow,
+                       SimplexSolver, BranchAndBoundSolver)
          │
          ▼
   minescheduling-core
@@ -58,14 +60,28 @@ The Cargo workspace under `crates/` contains seven crates, each named `minesched
             minescheduling-py (cdylib: minescheduling._minescheduling)
 ```
 
-### Shared Solver Crates from `mineplanning`
+### Shared Solver Crates from `mineplanning` and Realistic Scale Limits
 
-`minescheduling` consumes four algorithmic primitives from `mineplanning`:
+`minescheduling` consumes four algorithmic primitives from `mineplanning-solver` and `mineplanning-core`:
 
-- **Precedence DAG and Tarjan SCC validator**: Compressed Sparse Row (CSR) directed graph storage with $O(V + E)$ cycle detection (Tarjan 1972) and bench-by-bench or topological level ordering. When a cycle exists, the validator extracts and returns the exact cycle node sequence before any solver allocates working buffers.
-- **Hochbaum Pseudoflow Maximum-Weight Closure**: Pure-Rust implementation of Hochbaum's pseudoflow algorithm (Hochbaum 2008) with highest-label and lowest-label FIFO buckets and strict minimal-closure tie-breaking at threshold $\varepsilon = 10^{-9}\max(1, \max_i |w_i|)$. Used in `minescheduling` to solve the time-expanded pricing subproblem of the Bienstock-Zuckerberg relaxation.
-- **Pure-Rust Simplex Solver**: Primal and dual revised simplex solver with LU basis factorization (Markowitz pivot ordering and Forrest-Tomlin or Bartels-Golub updates), steepest-edge pricing, Harris two-pass ratio test, and bound-flipping steps. Used in `minescheduling` for the compact Bienstock-Zuckerberg restricted master LP, the successive-LP (SLP) stockpile mixing pass, and LP relaxations inside branch-and-bound.
-- **Pure-Rust Branch-and-Bound MIP Solver**: Deterministic tree search over the in-house dual simplex solver with pseudocost/strong branching, clique and knapsack cover inequalities, and primal rounding heuristics. Used in `minescheduling` for $k$-period window local-search repair subproblems, exact solves below the exact-solve threshold (2,000 block-periods), underground level-opening binaries, and short-term polygon/activity MIPs.
+- **Precedence DAG and Tarjan SCC validator (`mineplanning_solver::PrecedenceGraph`)**: Compressed Sparse Row (CSR) directed graph storage with $O(V + E)$ cycle detection (Tarjan 1972) and bench-by-bench or topological level ordering. When a cycle exists, the validator extracts and returns the exact cycle node sequence before any solver allocates working buffers.
+- **Hochbaum Pseudoflow Maximum-Weight Closure (`mineplanning_solver::pseudoflow`)**: Pure-Rust implementation of Hochbaum's pseudoflow algorithm (Hochbaum 2008) with highest-label and lowest-label FIFO buckets and strict minimal-closure tie-breaking at threshold $\varepsilon = 10^{-9}\max(1, \max_i |w_i|)$. Used in `minescheduling` to solve the time-expanded pricing subproblem of the Bienstock-Zuckerberg relaxation whenever every closure variable has non-negative arc capacities and unit upper bounds ($y_{i,t} \in [0, 1]$).
+- **Pure-Rust Simplex Solver (`mineplanning_solver::simplex::SimplexSolver`)**: Primal and dual revised simplex solver with LU basis factorization (Markowitz pivot ordering and Forrest-Tomlin (1972) or Bartels-Golub (1969) updates), steepest-edge pricing, Harris two-pass ratio test, and bound-flipping steps. Used in `minescheduling` for the compact Bienstock-Zuckerberg restricted master LP, the successive-LP (SLP) stockpile mixing pass, and LP relaxations inside branch-and-bound.
+- **Pure-Rust Branch-and-Bound MIP Solver (`mineplanning_solver::bnb::BranchAndBoundSolver`)**: Deterministic tree search over the in-house dual simplex solver with pseudocost/strong branching, clique and knapsack cover inequalities, and primal rounding heuristics. Used in `minescheduling` for $k$-period window local-search repair subproblems, exact solves below the exact-solve threshold ($2{,}000$ unit-periods), underground level-opening binaries, and short-term polygon/activity MIPs.
+
+#### Realistic Problem-Size Boundaries for the In-House Solver Stack
+
+Because `minescheduling` uses no external C or C++ solver (no HiGHS, CLP/CBC, CPLEX, or Gurobi), its tractability across the workloads in the README relies on keeping the simplex and branch-and-bound matrices small and pushing all block-scale work into Hochbaum pseudoflow pricing:
+
+1. **Where the in-house stack is realistic**:
+   - **Open-pit DBS LP relaxation (up to $200\text{k}$ blocks $\times 15$ periods)**: The time-expanded closure graph ($3 \times 10^6$ nodes, $\sim 3 \times 10^7$ arcs) is solved entirely by Hochbaum pseudoflow pricing, while the restricted master LP solved by the in-house simplex solver has only $R \cdot T$ rows (for example $3 \times 15 = 45$ rows) and $m \le 3{,}000$ partition columns. For MineLib `McLaughlin` ($2.14 \times 10^6$ blocks $\times 20$ periods, $4.28 \times 10^7$ time-expanded nodes and $\sim 1.5 \times 10^9$ time-expanded arcs), the full time-expanded graph exceeds a 30 GB RAM budget ($\sim 37\text{ GB}$ at 24 B/arc), so `McLaughlin` requires ultimate-pit preprocessing (reducing active blocks to the $\sim 1.1 \times 10^6$ blocks in the ultimate pit or positive-cone envelope) or benchmark evaluation on the 1-period `UPIT` / pit-restricted `CPIT` subproblem.
+   - **Small exact MIP instances ($\le 2{,}000$ active binary unit-periods)**: Toy verification sections, phase-bench panel schedules, and 18-stope multi-level validation cases solve directly in the in-house branch-and-bound solver.
+2. **Where a naive monolithic MIP or unreduced master LP is not realistic and requires explicit decomposition**:
+   - **2-period window repair on $200\text{k}$ blocks (M1)**: Even a 2-period window contains $\sim 25\text{k}$ to $50\text{k}$ blocks if every block in those two periods is left as a free binary variable, which is far beyond an in-house branch-and-bound solver without commercial presolve and cut generation. Therefore, window repair on large block models fixes the interior of each period's assignment and restricts binary variables to the **active boundary buffer** (blocks within 1 bench or topological rank of the period boundary, or blocks split fractionally in the LP relaxation), capping each window MIP at `max_window_free_vars = 2000` (or aggregating to bench-phase micro-clusters above that cap).
+   - **Underground activity and strategic scheduling with $2{,}500$ activities / $500$ stopes over $24$ periods (M2/M4)**: At $24$ periods, $500$ stopes generate $24{,}000$ binary completion and concurrency variables ($c^{\text{prod}}_{m,t}, c^{\text{fill}}_{m,t}, u_{m,t}$), which cannot be solved as a monolithic MIP by the in-house branch-and-bound solver. It is realistic only because Step 3 (CPM earliest-start/latest-finish window tightening) eliminates $\sim 70\%$ of out-of-window period variables, BZ + finish-to-start TopoSort constructs the full-horizon integer schedule, and the in-house branch-and-bound solver runs only on 2-period sliding windows of active boundary stopes ($\le 100$ active stopes $\times 2$ periods $\le 600$ binary variables per window). Furthermore, per-period rate caps ($W_{a,t} - W_{a,t-1} \le \rho_{a,t}$) and active-stope concurrency rows ($x_{m,t} \le \rho_{m,t} u_{m,t}$) are not project-selection closure constraints ($y_i - y_j \le 0$) and must be dualized (or enforced on partition cells in the BZ master LP) so the pricing subproblem remains a valid maximum-weight closure instance.
+   - **Grade-binned stockpiles and blending on $100\text{k}$ blocks, $4$ bins, $10$ periods (M3)**: A block $i$ with deterministic grade $g^0_i$ belongs to at most **one** fixed bin $j(i)$ per stockpile $k$, and waste blocks below marginal cut-off cannot enter ore stockpiles. The BZ pricing subproblem evaluates the reduced cost of each eligible destination $d \in \mathcal{D}(i)$ per block-period $(i, t)$ using the current dual multipliers $\mu^*$ and selects the best destination $d^*_{i,t}(\mu^*) = \arg\max_{d \in \mathcal{D}(i)} \tilde v_{i,d,t}(\mu^*)$, so the pricing graph over cumulative extraction $y_{i,t}$ retains $N \cdot T$ nodes. Continuous stockpile reclaim variables $r_{k,j,d,t}$ ($K \cdot J \cdot |\mathcal{D}_{\text{proc}}| \cdot T \approx 40$ to $160$ variables) live directly in the BZ restricted master LP rather than creating $N \cdot D \cdot T$ free simplex columns. Likewise, the SLP mixing pass holds the block extraction sequence $x_{i,t}$ fixed and optimizes only over aggregate period-bin inflows and reclaim variables $r_{k,j,d,t}$ (a compact LP of $< 1{,}000$ variables and rows).
+   - **Two-stage stochastic scheduling on $100\text{k}$ blocks, $50$ realizations, $10$ periods (M5)**: Instantiating $R \cdot T \cdot S + T \cdot S$ explicit scenario rows ($50 \times 10 \times 5 = 2{,}500$ rows plus $5{,}000$ deviation and CVaR shortfall columns) inside the restricted master LP at every BZ iteration would bottleneck a pure-Rust revised simplex solver. Instead, because second-stage deviation variables $d^\pm_{r,t,s} \ge 0$ and CVaR shortfall variables $u_{t,s} \ge 0$ appear in disjoint single-scenario rows when stockpiles are absent (and couple across periods only through the $K \cdot J \cdot T \cdot S$ stockpile reclaim variables when stockpiles are present), their subgradients / dual multipliers $\mu^\pm_{r,t,s}$ and $\nu_{t,s}$ are evaluated analytically in closed form for any candidate master vector $\alpha$ (or updated via Benders/L-shaped optimality cuts in the master LP of size $O(m + T)$), keeping the master simplex basis at $O(R \cdot T + m)$ rows rather than $O(R \cdot T \cdot S)$ rows.
+   - **Short-term scheduling on $2{,}000$ polygons over $12$ weekly buckets (M6)**: $2{,}000 \times 12 = 24{,}000$ polygon-buckets exceeds the $2{,}000$ exact-MIP threshold unless restricted. With parent-period window clamping, dig-line CPM earliest/latest bucket pruning, and continuous interior extraction (`allow_partial_polygons=True`), only polygon-bucket pairs on active dig-line boundaries enter the 2-bucket window branch-and-bound repair ($\le 400$ binary variables per window).
 
 ## 3. Core Data Model
 
@@ -92,28 +108,48 @@ All core Rust types are immutable value structs or validated builders that seria
 
 - `BlockSchedule`: Stores extraction fractions $x_{i,t} \in [0, 1]$ and destination routing fractions $w_{i,d,t} \in [0, 1]$ in sparse or dense row-major format, integer rounded periods `period: Vec<Option<u16>>` (`None` for unmined), stockpile bin reclaims $r_{k,j,d,t} \ge 0$, derived closing bin inventories $s_{k,j,t} \ge 0$, objective value (NPV), Bienstock-Zuckerberg LP upper bound $V_{\text{LP}}$, absolute and relative optimality gap, and a `Provenance` record echoing all solver parameters and seeds.
 
-## 4. Array Conventions and Sibling Interoperability
+## 4. `minetypes` Contract, Grid Convention, and Sibling Interoperability
 
-All Python entry points accept and return C-contiguous NumPy `ndarray` buffers (`PyReadonlyArray1`, `PyReadonlyArray2`, `PyReadonlyArray3`). Non-contiguous slices are rejected with `InvalidInput` or copied explicitly at the boundary if `allow_copy=True` is passed.
+All Python entry points accept `minetypes` containers (`mt.BlockModel`, `mt.Grid`, `mt.Table`, `mt.Polylines`, `mt.Mesh`) directly at zero copy via `PyReadonlyArray::as_slice()`, as well as raw C-contiguous NumPy `ndarray` buffers (`PyReadonlyArray1`, `PyReadonlyArray2`, `PyReadonlyArray3`). Non-contiguous slices are rejected with `InvalidInput` or copied explicitly at the boundary if `allow_copy=True` is passed. All operations are exposed as top-level functions in `minescheduling` rather than methods on `minetypes` classes, and tabular reports return `mt.Table`.
 
-### 4.1 Inputs from `boitata` and `orebodies`
+### 4.1 Canonical Grid and Block-Model Convention (`minetypes`)
 
-- **Block coordinates**: `coords: NDArray[np.float64]` of shape `(N, 3)` with columns `[x, y, z]` representing block centroids in metres.
-- **Tonnages and densities**: `tonnes: NDArray[np.float64]` of shape `(N,)` in metric tonnes ($t_i > 0$), or `density: NDArray[np.float64]` of shape `(N,)` in $\text{t/m}^3$ paired with `block_volume: float | NDArray[np.float64]`.
-- **Deterministic attributes**: `attributes: dict[str, NDArray[np.float64]]`, mapping each attribute name (for example `"cu_pct"`, `"au_gpt"`, `"as_ppm"`) to a 1D `float64` array of shape `(N,)`.
-- **Simulated grade realizations**: Streamed or passed in block-major layout as `realizations: NDArray[np.float64]` of shape `(N, S, A)` or `(n_chunk, S, A)` (or a `dict[str, NDArray[np.float64]]` of `(N, S)` arrays), where $N$ is block count, $S$ is realization count, and $A$ is attribute count.
+Every grid and block model in `minescheduling` follows the family-wide `minetypes` convention:
+- **`origin = (x0, y0, z0)` is the minimum corner of cell `(0, 0, 0)`** in world coordinates (the pivot point about which `rotation = (azimuth, dip, rake)` is applied). The centroid of parent cell $(i_x, i_y, i_z)$ sits at fractional offset $(0.5, 0.5, 0.5)$:
+  $$\mathbf{c}(i_x, i_y, i_z) = \mathbf{o} + \mathbf{F}^{\mathsf{T}} \begin{bmatrix} (i_x + 0.5)\Delta x \\ (i_y + 0.5)\Delta y \\ (i_z + 0.5)\Delta z \end{bmatrix}$$
+- **Cell count tuple is `count = (nx, ny, nz)`** and **cell size tuple is `size = (dx, dy, dz)`**.
+- **1D linear cell index runs $x$ fastest, then $y$, then $z$ slowest**:
+  $$p(i_x, i_y, i_z) = i_x + n_x (i_y + n_y i_z) = (i_z n_y + i_y) n_x + i_x, \qquad 0 \le p < N = n_x n_y n_z$$
+- **3D C-contiguous NumPy array views have shape `(nz, ny, nx)`**, so 1D `(N,)` attribute arrays in $x$-fastest order reshape to `(nz, ny, nx)` (`model.array(name)`) and back at zero copy.
+- **Missing values**: `NaN` for `float64`/`float32` continuous attributes, `-1` for `int32`/`int64` category or index codes, with zero separate validity mask arrays. Air or unmined blocks in regular grids carry `density == 0.0` (or `NaN`) or are omitted via `"masked"` `mt.BlockModel` (`index: uint64[N]`).
+- **CRS and unit checks**: When an `mt.BlockModel` or `mt.Table` carries `crs`, `length_unit`, or column `units`, `minescheduling` checks compatibility via `mt.same_crs` and `mt.same_length_unit` (raising `mt.CrsMismatchError` or `mt.UnitMismatchError` on mismatch) and propagates units to output `mt.Table` reports.
 
-### 4.2 Inputs from `transiograms`
+### 4.2 Inputs from `boitata` and `orebodies`
 
-- **Categorical domain realizations**: `domain_realizations: NDArray[np.int32]` of shape `(N, S)` or chunked `(n_chunk, S)` containing integer lithology, facies, or alteration codes simulated by Markov chains, T-PROGS, or Markov chain random fields. Used by the economic function to select domain-dependent recoveries, processing costs, or destination eligibility per scenario.
+- **Block model**: `block_model: mt.BlockModel | mt.Grid | None = None` (regular, masked, or sub-blocked, reading `block_model.coords`, `block_model.volumes`, `block_model["density"]`, and grade columns from `block_model.attributes` at zero copy), or raw arrays:
+  - `coords: NDArray[np.float64]` of shape `(N, 3)` with columns `[x, y, z]` representing block centroids in metres.
+  - `tonnes: NDArray[np.float64]` of shape `(N,)` in metric tonnes ($t_i \ge 0$), or `density: NDArray[np.float64]` of shape `(N,)` in $\text{t/m}^3$ paired with `block_volume: float | NDArray[np.float64]`.
+  - `attributes: Mapping[str, NDArray[np.float64]] | mt.Table`, mapping each attribute name (for example `"cu_pct"`, `"au_gpt"`, `"as_ppm"`) to a 1D `float64` array of shape `(N,)` (or 3D `(nz, ny, nx)` view on a regular grid).
+- **Simulated grade realizations**: Streamed or passed in block-major layout as `realizations: Mapping[str, NDArray[np.float64]]` of `(N, S)` arrays (or `(N, S, A)` / chunked `(n_chunk, S)` via `RealizationChunk`), where $N$ is block count, $S$ is realization count, and $A$ is attribute count.
 
-### 4.3 Inputs from `mineplanning`
+### 4.3 Inputs from `transiograms`
 
-- **Precedence arcs**: `arcs: NDArray[np.uint32]` of shape `(E, 2)` where row `[i, j]` states that block or stope `i` depends on predecessor `j` ($x_{i,t} \le x_{j,t}$ in cumulative extraction). Zero-based indexing in `[0, N)`.
-- **Ultimate pit and phase assignments**: `pit_mask: NDArray[np.bool_]` of shape `(N,)` and `phase_id: NDArray[np.int32]` of shape `(N,)` where `-1` indicates blocks outside all phases and `0..K-1` indicates pushback phase index.
-- **Design inclusion fractions**: `design_fraction: NDArray[np.float64]` of shape `(N,)` with values $f_i \in [0, 1]$ from `mineplanning` shell-versus-design reconciliation (computed via `wireframes` solid-block clipping), scaling each block's tonnage and metal to the designed pit or stope solid.
-- **Underground stope tables**: Parallel 1D arrays of length $M$ (number of selected stopes): `stope_id: NDArray[np.uint32]`, `level_id: NDArray[np.int32]`, `tonnes: NDArray[np.float64]`, `grades: dict[str, NDArray[np.float64]]`, `backfill_volume_m3: NDArray[np.float64]`, `cure_lag_days: NDArray[np.float64]`, `is_primary: Optional[NDArray[np.bool_]]`, and `shared_faces: NDArray[np.uint32]` of shape `(F, 2)` listing touching stope pairs $(m, n)$ with $d_{mn} = 0$ in `fill` mode.
-- **Underground development segments**: Parallel 1D arrays of length $D$ (decline, level access, and footwall ore drive segments from `mineplanning`'s 3D Dubins layout): `segment_id: NDArray[np.uint32]`, `kind: NDArray[np.uint8]` (`0 = Decline`, `1 = LevelAccess`, `2 = OreDrive`), `level_id: NDArray[np.int32]`, `length_m: NDArray[np.float64]`, `segment_arcs: NDArray[np.uint32]` of shape `(E_dev, 2)`, and `stope_access_arcs: NDArray[np.uint32]` of shape `(E_acc, 2)` linking development segments to stope production indices.
+- **Categorical domain realizations**: `domain_realizations: NDArray[np.int32]` of shape `(N, S)` or chunked `(n_chunk, S)` (with optional `mt.Categories` metadata, where `-1` denotes missing/air) containing integer lithology, facies, or alteration codes simulated by Markov chains, T-PROGS, or Markov chain random fields. Used by the economic function to select domain-dependent recoveries, processing costs, or destination eligibility per scenario.
+
+### 4.4 Handoff from `mineplanning`
+
+`mineplanning` and `minescheduling` exchange `minetypes` objects (`mt.BlockModel`, `mt.Table`, `mt.Mesh`, `mt.Polylines`) and C-contiguous NumPy arrays with matching column names and conventions:
+
+- **Precedence arcs**: `precedence_arcs: NDArray[np.uint32]` of shape `(E, 2)` from `mineplanning.PrecedenceGraph.arcs`, where row `[i, j]` (`[from_block, to_predecessor]`) states that unit `i` depends on predecessor `j` ($y_{i,t} \le y_{j,t}$ in cumulative extraction). Zero-based indexing in `[0, N)`.
+- **Ultimate pit, nested shells, and pushback phases**: `PitResult.mask` (`bool_` of shape `(N,)`), `NestedShellsResult.shell_of_block` (`int32` of shape `(N,)`), and `PushbackResult.phase_of_block` (`int32` of shape `(N,)` where `-1` indicates blocks outside all phases and `0..K-1` indicates pushback phase index), plus `PushbackResult.by_panel` (`mt.Table` of bench-phase panels) or stored directly as columns on `mt.BlockModel`.
+- **Design inclusion fractions**: `DesignedPit.block_fractions` (`float64` of shape `(N,)` with values $f_i \in [0, 1]$ from `mineplanning` M7 shell-versus-design reconciliation computed via `wireframes` solid-block clipping), scaling each block's tonnage and metal to the designed pit solid.
+- **Underground stope selection and reserves (`mineplanning` M4 `StopeSelectionResult`)**:
+  - `stope_table: mt.Table` (from `StopeSelectionResult.by_stope`, or passed as parallel 1D arrays of length $M$): `stope_id` (`int64`/`uint32`), `level` (`int32`), `tonnes` (`float64`), grade columns, `value` (`float64`), `backfill_m3` (`float64`), `cure_lag_days` (`float64`) or `cure_lag_periods` (`uint16`), and optional `primary` (`bool_`).
+  - `shared_stope_faces: NDArray[np.uint32]` of shape `(F, 2)` listing touching stope pairs $(m, n)$ with $d_{mn} = 0$ in `fill` mode (extracted from `mineplanning` M4 `ConflictGraph` / touching boundary check).
+  - `stope_solids: Sequence[mt.Mesh] | None` (optional 3D closed stope meshes from `StopeSelectionResult.to_solids()`).
+- **Underground development layout (`mineplanning` M6 `DevelopmentLayout`)**:
+  - `dev_segments: mt.Table` (from `DevelopmentLayout.segments`, or passed as parallel 1D arrays of length $D$): `segment_id` (`int64`/`uint32`), `kind` (`int32` category code or `uint8`: `0 = Decline`, `1 = LevelAccess`, `2 = OreDrive`), `level` (`int32`), `from_node` (`int64`), `to_node` (`int64`), `length_m` (`float64`), `target_stope_id` (`int64`, `-1` for non-stope segments).
+  - `precedence_arcs: NDArray[np.uint32]` of shape `(E_ug, 2)` from `DevelopmentLayout.precedence_arcs` (or split into `dev_precedence_arcs` and `dev_to_stope_arcs`), plus `level_opening_costs: dict[int, float]` from `DevelopmentLayout.level_opening_costs` and centrelines as `mt.Polylines` from `DevelopmentLayout.to_polylines()`.
 
 ## 5. Error Hierarchy
 

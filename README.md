@@ -6,54 +6,71 @@ first milestone, and it has zero dependency on `boitata`.
 
 ## Ecosystem and data flow
 
-`minescheduling` is standalone at the Python package level and exchanges data
-with its sibling libraries through NumPy arrays. At the Rust level, it depends
-on the shared pure-Rust solver crates published from the `mineplanning`
-workspace (precedence graph and Tarjan cycle check, Hochbaum pseudoflow maximum
-closure, simplex, and branch-and-bound), with no C or C++ solver dependency:
+`minescheduling` requires `minetypes` (`import minetypes as mt`) and `numpy` at
+the Python package level, with zero dependency on `boitata`, `transiograms`, or
+the `mineplanning` Python package. Every spatial and tabular object exchanged
+across the `cratongen` family uses `minetypes` containers (`mt.BlockModel`,
+`mt.Grid`, `mt.Table`, `mt.Mesh`, `mt.Polylines`) while raw NumPy array inputs
+remain supported. All operations in `minescheduling` are exposed as module-level
+functions rather than methods on `minetypes` classes. At the Rust level,
+`minescheduling` depends on the `minetypes` layout crate and the shared
+pure-Rust solver crates published from the `mineplanning` workspace
+(`mineplanning-core` and `mineplanning-solver`: precedence graph and Tarjan
+cycle check, Hochbaum pseudoflow maximum closure, simplex, and
+branch-and-bound), with no C or C++ solver dependency:
 
-- **Block models**: block coordinates, tonnages, densities, and grades enter as
-  NumPy arrays from `boitata` or `orebodies`.
+- **Block models**: regular, masked, or sub-blocked `mt.BlockModel` (or raw
+  NumPy arrays) from `boitata` or `orebodies`, following the canonical
+  `minetypes` grid convention: `origin = (x0, y0, z0)` at the minimum corner of
+  cell `(0, 0, 0)`, linear cell index running $x$ fastest then $y$ then $z$
+  slowest ($p = i_x + n_x(i_y + n_y i_z)$), and 3D array views shaped
+  `(nz, ny, nx)`.
 - **Pits, phases, stopes, and development**: ultimate pits, pushback phase
-  assignments, bench-phase panels, underground stope shapes, and development
-  centrelines or segments enter as arrays from the sibling planning library
-  (`/home/user/Projects/mineplanning`).
+  assignments, bench-phase panels, underground stope reserve tables and solids,
+  and development centrelines or segment tables enter as `mt.BlockModel`,
+  `mt.Table`, `mt.Mesh`, `mt.Polylines`, or NumPy arrays from the sibling
+  planning library (`/home/user/Projects/mineplanning`).
 - **Equally probable realizations**: simulated grade realizations from `boitata`
-  and categorical lithology or facies realizations from `transiograms`
-  (`/home/user/Projects/transiograms`) enter as block-major arrays or chunked stores
-  for stochastic production scheduling.
+  or `orebodies` and categorical lithology or facies realizations from
+  `transiograms` (`/home/user/Projects/transiograms`) enter as block-major
+  arrays, `mt.BlockModel` columns, or chunked stores for stochastic production
+  scheduling.
 
 ## Stack
 
 - **Rust workspace**: `crates/core`, `crates/openpit`, `crates/underground`,
   `crates/stochastic`, `crates/shortterm`, `crates/report`, and `crates/py`,
-  depending at the Rust crate level on the in-house solver crates from the
-  `mineplanning` workspace (precedence graph, pseudoflow maximum closure,
-  simplex, branch-and-bound) and using `rayon` for thread-count-independent
-  parallelism.
+  depending at the Rust crate level on `minetypes`, `mineplanning-core`, and
+  `mineplanning-solver` (precedence graph, pseudoflow maximum closure, simplex,
+  branch-and-bound) and using `rayon` for thread-count-independent parallelism.
 - **Python bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
-- **Runtime dependencies**: `numpy` is the only required runtime dependency.
-  `matplotlib` is an optional extra (`pip install "minescheduling[plot]"`).
+- **Runtime dependencies**: `minetypes` (`>=0.1,<0.2`) and `numpy` are the only
+  required runtime dependencies. `matplotlib` is an optional extra
+  (`pip install "minescheduling[plot]"`).
 - **Tooling and testing**: `mise` for task execution and toolchain pinning, `uv`
   for Python environments, `proptest` for property-based invariants, `criterion`
   for benchmarks, and `mkdocs` for documentation.
 
 ## Python API style
 
-The Python package follows `boitata`'s conventions:
+The Python package follows `boitata` and `minetypes` conventions:
 
-- Flat top-level exports under `import minescheduling`, with keyword-only optional
-  arguments and `.pyi` type stubs.
-- Spatial and tabular result containers expose `.coords` as a `(n, 3)` `float64`
-  NumPy array where applicable, `.x`, `.y`, and `.z` 1D views, `.column_names`,
-  `to_table()`, and conversions via `.to_polars()`, `.to_pandas()`, and
-  `.to_pyarrow()`.
-- All Rust-backed types support `to_json()` / `from_json()` and `copyreg` pickle
-  serialization.
+- Flat top-level function exports under `import minescheduling as ms`, with
+  keyword-only optional arguments and `.pyi` type stubs. Operations are
+  functions in `minescheduling` (never methods attached to `minetypes` types).
+- Functions accept `mt.BlockModel`, `mt.Grid`, `mt.Table`, and `mt.Polylines`
+  directly at zero copy (as well as raw NumPy arrays), and return period summary
+  and activity tables as `mt.Table` (which exposes `.column_names`,
+  `.to_dict()`, `.to_polars()`, `.to_pandas()`, `.to_pyarrow()`, and Arrow C
+  stream / dataframe interchange protocols) or update block models via
+  `block_model.with_columns(...)`.
+- All Rust-backed config and result types support `to_json()` / `from_json()`
+  and `copyreg` pickle serialization.
 - Errors inherit from a single base exception with `InvalidInput` and
-  `MissingColumn` subclasses.
-- Plotting functions in `minescheduling.plot` accept `ax=None`, create a figure when
-  `ax` is omitted, and return `(fig, ax)`.
+  `MissingColumn` subclasses (alongside `mt.CrsMismatchError` and
+  `mt.UnitMismatchError` when CRS or unit labels conflict).
+- Plotting functions in `minescheduling.plot` accept `ax=None`, create a figure
+  when `ax` is omitted, and return `(fig, ax)`.
 
 ## Committed scope
 
@@ -242,11 +259,11 @@ worked example, and the runnable acceptance check below.
   scheduling across discrete calendar buckets (months, weeks, shifts) with an
   availability calendar, equipment rate limits, and blend targets, nested so
   short-term bucket totals reconcile exactly with the parent long-term period;
-  build the unified period reporting tables (`to_polars`, `to_pandas`,
-  `to_pyarrow`) and `minescheduling.plot` functions (period tonnage/grade charts,
-  stockpile profiles, cash-flow curves, and underground Gantt charts); add
-  end-to-end integration examples with `boitata`, `transiograms`, and
-  `mineplanning`.
+  build the unified period reporting tables as `minetypes.Table` (`to_polars`,
+  `to_pandas`, `to_pyarrow`) and `minescheduling.plot` functions (period
+  tonnage/grade charts, stockpile profiles, cash-flow curves, and underground
+  Gantt charts); add end-to-end integration examples with `minetypes`,
+  `orebodies`, `boitata`, `transiograms`, and `mineplanning`.
 - **Acceptance check**:
   ```sh
   mise run verify && mise exec -- uv run --no-sync pytest python/tests/test_m6_shortterm_reports.py
@@ -254,8 +271,9 @@ worked example, and the runnable acceptance check below.
   Short-term schedules satisfy polygon and activity precedence, equipment
   capacities scaled by the availability calendar, and exact mass, metal, and
   period-total reconciliation against the input polygons and parent long-term
-  period; report tables sum to total scheduled tonnes, metal, and discounted
-  cash flow; and all plotting functions return `(fig, ax)` without error.
+  period; report tables (`mt.Table`) sum to total scheduled tonnes, metal, and
+  discounted cash flow; and all plotting functions return `(fig, ax)` without
+  error.
 
 ## Decisions
 
@@ -266,19 +284,29 @@ The owner settled the following architectural and algorithmic decisions on
    (pure Rust, with no HiGHS or other C/C++ solver dependency).
 2. **Shared solver crates in `mineplanning`**: the shared solver building blocks
    (precedence graph, Hochbaum pseudoflow maximum closure, simplex, and
-   branch-and-bound) live in the `mineplanning` workspace and are published as
-   Rust crates. `minescheduling` depends on them as Rust crates only, while the
-   `minescheduling` Python package remains standalone and exchanges data with
-   sibling Python packages through NumPy arrays.
-3. **Stockpile grade modelling**: each stockpile is modelled as fixed grade bins
+   branch-and-bound) live in the `mineplanning` workspace (`mineplanning-core`
+   and `mineplanning-solver`) and are published as Rust crates. `minescheduling`
+   depends on them as Rust crates only, without depending on the `mineplanning`
+   Python package.
+3. **Shared data types via `minetypes`**: `minetypes` (`import minetypes as mt`)
+   is a required dependency at both the Rust and Python levels. Block models,
+   grids, meshes, polylines, and tables are `minetypes` types (`mt.BlockModel`,
+   `mt.Grid`, `mt.Mesh`, `mt.Polylines`, `mt.Table`), while raw NumPy arrays
+   remain accepted at all entry points. Operations are exposed as functions in
+   `minescheduling` rather than methods on `minetypes` classes. The canonical
+   grid convention across the family fixes `origin = (x0, y0, z0)` at the
+   minimum corner of cell `(0, 0, 0)`, linear cell index running $x$ fastest
+   then $y$ then $z$ slowest ($p = i_x + n_x(i_y + n_y i_z)$), and 3D array
+   views shaped `(nz, ny, nx)`.
+4. **Stockpile grade modelling**: each stockpile is modelled as fixed grade bins
    with conservative bin-edge coefficients so the schedule model stays linear,
    followed by an optional successive-LP mixing pass under perfect mixing,
    reported as an approximation alongside the $\Delta V$ error bound.
-4. **Risk treatment in stochastic scheduling**: stochastic schedules maximize
+5. **Risk treatment in stochastic scheduling**: stochastic schedules maximize
    expected discounted value minus deviation penalties on ore, grade, and metal
    targets with geological-risk discounting, plus an optional lower-tail CVaR
    term or constraint on period cash flow.
-5. **Short-term time model**: the short-term scheduler operates on discrete
+6. **Short-term time model**: the short-term scheduler operates on discrete
    calendar buckets (months, weeks, shifts) with an availability calendar,
    nested within long-term periods so short-term totals reconcile exactly with
    the long-term period.
