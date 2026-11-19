@@ -1,0 +1,327 @@
+# M5: Two-Stage Stochastic Production Scheduling (Open Pit and Underground)
+
+## 1. Purpose and User-Facing Workflow
+
+Milestone 5 implements two-stage stochastic production scheduling over equally probable geological realizations (continuous grade realizations from `boitata` or `orebodies`, and categorical lithology or facies realizations from `transiograms`) for both open-pit and underground mines.
+
+Per the 2026-11-19 decision, the stochastic objective maximizes expected discounted cash flow minus deviation penalties on ore, grade, and metal targets discounted at the geological-risk discount rate $r_g$ (default $r_g = d$), plus an optional lower-tail Conditional Value-at-Risk ($\text{CVaR}_\alpha$) objective term or floor constraint on period cash flow using the Rockafellar-Uryasev linear formulation.
+
+The first-stage extraction sequence $x_{i,t} = y_{i,t} - y_{i,t-1}$ is shared across all scenarios $s \in \{0, \dots, S-1\}$. The second-stage decisions (grade-control destination routing $d^*_{i,s}$, grade-binned stockpile reclaim $r^{(s)}_{k,j,d,t}$, target surplus/shortfall deviations $d^\pm_{r,t,s}$, and period cash-flow CVaR shortfalls $u_{t,s}$) adapt per scenario. To avoid allocating an $N \times S \times A$ array in RAM, the solver streams attribute realizations in block-major chunks in a single sequential pass per Bienstock-Zuckerberg iteration. Furthermore, the deterministic scheduler is simply this engine with $S = 1$.
+
+## 2. Python API and Usage Sketch
+
+### 2.1 Signatures
+
+```python
+from typing import Callable, Iterable, Mapping, Sequence
+import numpy as np
+from numpy.typing import NDArray
+from minescheduling import DestinationRule, Horizon, StockpileSpec
+
+class TargetDeviationRow:
+    def __init__(
+        self,
+        name: str,
+        kind: str,  # "total_tonnes" | "ore_tonnes:<dest>" | "metal:<attr>" | "grade:<dest>:<attr>"
+        *,
+        lower: Sequence[float | None] | None = None,
+        upper: Sequence[float | None] | None = None,
+        shortfall_penalty: float | None = None,  # None => auto-scaled if not hard
+        surplus_penalty: float | None = None,
+        auto_penalty_weight: float | None = None,
+        hard: bool = False,
+    ) -> None: ...
+
+class PeriodCvarConfig:
+    def __init__(
+        self,
+        alpha: float = 0.10,
+        *,
+        weight: float = 0.0,  # weight in [0, 1) blending EV and CVaR in objective
+        floor_per_period: Sequence[float | None] | None = None,  # optional hard/soft CVaR floor
+    ) -> None: ...
+
+class RealizationChunk:
+    def __init__(
+        self,
+        first_unit: int,
+        tonnes: NDArray[np.float64],  # shape (n_chunk,) or (n_chunk, S)
+        attributes: Mapping[str, NDArray[np.float64]],  # each shape (n_chunk, S)
+        domains: NDArray[np.int32] | None = None,  # shape (n_chunk, S) from transiograms
+    ) -> None: ...
+
+class StochasticScheduleResult:
+    @property
+    def period(self) -> NDArray[np.int32]: ...  # shape (N,), -1 for unmined
+    @property
+    def objective(self) -> float: ...
+    @property
+    def expected_npv(self) -> float: ...
+    @property
+    def expected_deviation_penalty(self) -> float: ...
+    @property
+    def period_cash_flow_by_scenario(self) -> NDArray[np.float64]: ...  # shape (T, S)
+    @property
+    def period_cvar(self) -> NDArray[np.float64]: ...  # shape (T,)
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def value_of_recourse_information(self) -> float | None: ...
+    @property
+    def resolved_penalties(self) -> dict[str, tuple[float, float]]: ...
+    @property
+    def warnings(self) -> list[tuple[int, str, str]]: ...
+    def to_polars(self) -> object: ...
+    def to_pandas(self) -> object: ...
+    def to_pyarrow(self) -> object: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> "StochasticScheduleResult": ...
+
+def schedule_stochastic(
+    num_units: int,
+    num_scenarios: int,
+    precedence_arcs: NDArray[np.uint32],
+    horizon: Horizon,
+    destinations: Sequence[DestinationRule],
+    target_rows: Sequence[TargetDeviationRow],
+    *,
+    realizations: Mapping[str, NDArray[np.float64]] | None = None,  # shape (N, S)
+    tonnes: NDArray[np.float64] | None = None,
+    domains: NDArray[np.int32] | None = None,
+    chunk_supplier: Callable[[], Iterable[RealizationChunk]] | None = None,
+    scenario_probabilities: NDArray[np.float64] | None = None,
+    stockpiles: Sequence[StockpileSpec] = (),
+    period_cvar: PeriodCvarConfig | None = None,
+    destination_stage: str = "recourse",  # "recourse" | "first_stage" | "both"
+    chunk_blocks: int = 8192,
+    bz_rel_tol: float = 1e-6,
+    alpha_points: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
+    window_periods: int = 2,
+    exact_threshold_unit_periods: int = 2000,
+    max_memory_bytes: int | None = None,
+    seed: int = 42,
+) -> StochasticScheduleResult: ...
+```
+
+### 2.2 Usage Sketch
+
+```python
+import numpy as np
+import minescheduling as ms
+
+horizon = ms.Horizon([1.0] * 10, discount_rate=0.10, geological_risk_rate=0.15)
+rows = [
+    ms.TargetDeviationRow(
+        "mining",
+        "total_tonnes",
+        upper=[30e6] * 10,
+        surplus_penalty=15.0,
+    ),
+    ms.TargetDeviationRow(
+        "mill_ore",
+        "ore_tonnes:mill",
+        lower=[9.5e6] * 10,
+        upper=[10.0e6] * 10,
+        shortfall_penalty=25.0,
+        surplus_penalty=25.0,
+    ),
+    ms.TargetDeviationRow(
+        "cu_head_grade",
+        "grade:mill:cu_pct",
+        lower=[0.55] * 10,
+        upper=[1.10] * 10,
+        shortfall_penalty=30.0,
+        surplus_penalty=20.0,
+    ),
+    ms.TargetDeviationRow(
+        "cu_metal",
+        "metal:cu_pct",
+        lower=[60_000.0] * 10,
+        shortfall_penalty=500.0,
+    ),
+]
+cvar_cfg = ms.PeriodCvarConfig(alpha=0.10, weight=0.20)
+
+stoch_res = ms.schedule_stochastic(
+    num_units=len(block_tonnes),
+    num_scenarios=50,
+    precedence_arcs=slope_arcs,
+    horizon=horizon,
+    destinations=destinations,
+    target_rows=rows,
+    tonnes=block_tonnes,
+    realizations={"cu_pct": cu_realizations},  # shape (N, 50) from boitata
+    domains=facies_realizations,               # shape (N, 50) from transiograms
+    period_cvar=cvar_cfg,
+    destination_stage="both",
+    seed=20261119,
+)
+assert stoch_res.objective <= stoch_res.lp_upper_bound + 1e-6
+assert stoch_res.value_of_recourse_information >= -1e-9
+```
+
+## 3. Mathematical Formulation and Algorithms
+
+### 3.1 Second-Stage Recourse Destination vs First-Stage Destination
+
+For unit $i \in \{0, \dots, N-1\}$ and scenario $s \in \{0, \dots, S-1\}$ with probability $p_s > 0$ ($\sum_{s=0}^{S-1} p_s = 1$), let $a_{i,s}$ be the simulated attribute vector (grades, density, categorical domain).
+
+- **Recourse mode (default)**: Grade control observes true attributes $a_{i,s}$ upon extraction and selects the optimal destination:
+  $$v_{i,s} = \max_{d \in \mathcal{D}} f_d(a_{i,s}), \qquad d^*_{i,s} = \arg\max_{d \in \mathcal{D}} f_d(a_{i,s}) \quad (\text{ties broken to first-listed/waste})$$
+  Expected block value is $\bar v_i = \sum_{s=0}^{S-1} p_s v_{i,s}$.
+- **First-stage mode**: A single destination $d^{\text{FS}}_i$ is chosen across all scenarios:
+  $$\bar v^{\text{FS}}_i = \max_{d \in \mathcal{D}} \sum_{s=0}^{S-1} p_s f_d(a_{i,s})$$
+- **Jensen's Inequality and Value of Perfect Grade-Control Information**: Because $\max_d$ over affine functions $f_d$ is convex, $\bar v_i \ge \bar v^{\text{FS}}_i \ge \max_d f_d(\mathbb{E}_s[a_{i,s}])$ holds for every block $i$. When `destination_stage == "both"`, the solver reports $\sum_{t,i} \delta_t (\bar v_i - \bar v^{\text{FS}}_i) x_{i,t} \ge 0$ as the value of recourse information.
+
+For target row $r$ (total rock tonnes, destination ore tonnes, recovered or contained metal, or linearized head-grade numerator $M_{i,s}(g_{i,s} - G_{r,t})\mathbf{1}_{\{d^*_{i,s} = d\}}$), the per-scenario coefficient is $q_{r,i,s}$.
+
+### 3.2 Two-Stage SIP with Geological-Risk Discounting and Period Cash-Flow CVaR
+
+Let $y_{i,t} \in \{0, 1\}$ be the first-stage cumulative extraction binary ($x_{i,t} = y_{i,t} - y_{i,t-1}$), $d^+_{r,t,s} \ge 0$ and $d^-_{r,t,s} \ge 0$ be second-stage surplus and shortfall deviation variables for target row $r$ in period $t$ and scenario $s$, $\delta_t = (1 + d)^{-\tau_t}$ be the economic discount factor, and $\gamma_t = (1 + r_g)^{-\tau_t}$ be the geological-risk discount factor on deviations (Dimitrakopoulos and Ramazan 2004; Ramazan and Dimitrakopoulos 2013).
+
+For period $t$ and scenario $s$, define the discounted net cash flow:
+$$\text{CF}_{t,s}(x, d^\pm) = \delta_t \sum_{i=0}^{N-1} v_{i,s} x_{i,t} - \gamma_t \sum_{r=0}^{R-1} \left(c^+_r d^+_{r,t,s} + c^-_r d^-_{r,t,s}\right)$$
+When grade-binned stockpiles are active, fixed global bin edges $a_{k,0} < \dots < a_{k,J_k}$ classify block $i$ in scenario $s$ by its realized grade $g^{(s)}_i$, and scenario reclaim $r^{(s)}_{k,j,d,t} \ge 0$ contributes to $\text{CF}_{t,s}$ and target rows $r$.
+
+Using Rockafellar and Uryasev (2000), the lower-tail $\text{CVaR}_\alpha(\text{CF}_t)$ at tail probability $\alpha \in (0, 1]$ is represented linearly with free variable $\eta_t \in \mathbb{R}$ (period Value-at-Risk) and auxiliary shortfall variables $u_{t,s} \ge 0$:
+
+$$\text{CVaR}_\alpha(\text{CF}_t) = \eta_t - \frac{1}{\alpha} \sum_{s=0}^{S-1} p_s u_{t,s}, \qquad \text{subject to } \eta_t - \text{CF}_{t,s}(x, d^\pm) - u_{t,s} \le 0 \quad \forall t, s$$
+
+With CVaR trade-off weight $\lambda_{\text{cvar}} \in [0, 1)$ (`period_cvar.weight`, default $0$):
+
+$$\max_{y, d^\pm, \eta, u} \quad (1 - \lambda_{\text{cvar}}) \sum_{t=0}^{T-1} \sum_{s=0}^{S-1} p_s\, \text{CF}_{t,s}(x, d^\pm) + \lambda_{\text{cvar}} \sum_{t=0}^{T-1} \left( \eta_t - \frac{1}{\alpha} \sum_{s=0}^{S-1} p_s u_{t,s} \right)$$
+
+subject to:
+
+1. **First-stage closure precedence**:
+   $$y_{i,t} - y_{j,t} \le 0 \quad \forall (i, j) \in \mathcal{E},\ \forall t; \qquad y_{i,t-1} - y_{i,t} \le 0 \quad \forall i, t; \qquad y_{i,T-1} \le 1$$
+2. **Second-stage surplus rows**:
+   $$\sum_{i=0}^{N-1} q_{r,i,s} x_{i,t} - d^+_{r,t,s} \le U_{r,t} \quad \forall r, t, s$$
+3. **Second-stage shortfall rows (in non-negative BZ $\le$ form via $z_{r,t,s} = L_{r,t} - d^-_{r,t,s}$)**:
+   $$z_{r,t,s} - \sum_{i=0}^{N-1} q_{r,i,s} x_{i,t} \le 0, \qquad 0 \le z_{r,t,s} \le L_{r,t} \quad \forall r, t, s$$
+4. **Period cash-flow CVaR rows and optional floor $\varepsilon^{\text{cvar}}_t$**:
+   $$\eta_t - \text{CF}_{t,s}(x, d^\pm) - u_{t,s} \le 0 \quad \forall t, s, \qquad \eta_t - \frac{1}{\alpha} \sum_{s=0}^{S-1} p_s u_{t,s} \ge \varepsilon^{\text{cvar}}_t$$
+
+### 3.3 Step-by-Step Algorithm
+
+#### Step 1: Streamed Validation and Penalty Resolution
+Iterate once through the realization chunks. Verify $\sum_{s=0}^{S-1} p_s = 1$ within $10^{-9}$ and check every value for `NaN` or `Inf` (Shield 7: if scenario $s$ contains a non-finite value, raise `InvalidInput` naming scenario $s$). Collect all scenario validation warnings. For any row using `auto_penalty_weight`, compute $\rho = \frac{0.1}{T} \sum_{i=0}^{N-1} \bar v_i^+$ and resolve $c^\pm_{r,t} = w_{\text{auto}} \cdot \rho / \text{RHS}_{r,t}$ (raising `InvalidInput` if $\text{RHS}_{r,t} == 0$ under auto mode), storing the explicit \$/unit values in `resolved_penalties`.
+
+#### Step 2: Block-Major Streamed Bienstock-Zuckerberg LP Relaxation
+All second-stage variables ($d^\pm_{r,t,s}, r^{(s)}_{k,j,d,t}, \eta_t, u_{t,s}$) are continuous and appear only in the side constraints and objective; the closure constraints involve $y_{i,t}$ alone.
+
+1. Dualize the surplus, shortfall, stockpile, and CVaR side constraints with dual multipliers $\mu^+_{r,t,s} \ge 0$, $\mu^-_{r,t,s} \ge 0$, and $\nu_{t,s} \ge 0$. Dual feasibility bounds the multipliers inside the penalty and CVaR risk envelopes:
+   $$0 \le \mu^\pm_{r,t,s} \le \left((1 - \lambda_{\text{cvar}}) p_s + \nu_{t,s}\right)\gamma_t c^\pm_r, \qquad 0 \le \nu_{t,s} \le \frac{\lambda_{\text{cvar}} p_s}{\alpha}, \qquad \sum_{s=0}^{S-1} \nu_{t,s} = \lambda_{\text{cvar}}$$
+2. **Single sequential pass over chunks**: To assemble the pricing node weights $w_{i,t}(\mu, \nu)$ and master partition aggregates for iteration `iter`:
+   - Initialize $w_{i,t} = 0$ for $(i, t) \in \{0..N-1\} \times \{0..T-1\}$ and partition aggregates $Q_{k,r,t,s} = 0$ for cell $k \in \{0..m-1\}$.
+   - Stream each chunk $C$ of $n_{\text{chunk}}$ blocks (`chunk_blocks = 8192`). Within the chunk, partition blocks across Rayon threads by fixed block index sub-ranges and accumulate across scenarios $s = 0..S-1$ in fixed deterministic index order:
+     $$\tilde v_i(\nu, t) = \delta_t \sum_{s=0}^{S-1} \left((1 - \lambda_{\text{cvar}})p_s + \nu_{t,s}\right) v_{i,s}$$
+     $$\tilde q_{i,t}(\mu) = \sum_{s=0}^{S-1} \sum_{r=0}^{R-1} \left(\mu^+_{r,t,s} - \mu^-_{r,t,s}\right) q_{r,i,s}$$
+     $$w_{i,t} = \left(\tilde v_i(\nu, t) - \tilde q_{i,t}(\mu)\right) - \left(\tilde v_i(\nu, t+1) - \tilde q_{i,t+1}(\mu)\right)\mathbf{1}_{\{t < T-1\}}$$
+   - Drop chunk $C$'s memory buffer before reading the next chunk.
+3. **Pseudoflow Pricing and Master Simplex Update**: Solve the single $N \cdot T$ maximum-weight closure problem with weights $w_{i,t}$ using `mineplanning`'s Hochbaum pseudoflow solver, refine the partition $\mathcal{P}^{(iter)}$, and solve the restricted master LP with `mineplanning`'s in-house simplex solver until $(Z_{\text{UB}} - Z_{\text{RMP}}) / \max(1, |Z_{\text{UB}}|) \le \text{bz\_rel\_tol}$.
+
+#### Step 3: TopoSort Rounding and 2-Period Window Repair
+1. Round $y^{\text{LP}}_{i,t}$ at each $\beta \in \text{alpha\_points}$, evaluating the exact two-stage objective (including per-scenario deviations and period cash-flow CVaR) across all scenarios in a block-major pass, and keep the best schedule.
+2. Run single-block moves and 2-period window MIP repair (solved via `mineplanning`'s pure-Rust branch-and-bound solver). Because the partition aggregates of fixed outside-window blocks are accumulated once per window sweep, each window MIP evaluates in memory without re-streaming unchanged blocks.
+
+### 3.4 Complexity and Numerical Robustness Notes
+
+- **Memory Complexity**: Peak RAM for realization streaming is $O(n_{\text{chunk}} \cdot S \cdot A)$ for the active chunk plus $O(N \cdot T)$ for the time-expanded closure graph and $O(m \cdot S \cdot R \cdot T)$ for the compact master aggregates ($m \ll N \cdot T$). It never allocates $O(N \cdot S \cdot A)$.
+- **Numerical Guards**:
+  - When $\alpha S$ is not an integer, the Rockafellar-Uryasev LP puts exact fractional weight on the boundary scenario; never round $\alpha S$ to an integer index.
+  - When $\alpha S < 5$, attach a provenance warning noting small tail sample size.
+
+## 4. Data Structures
+
+```rust
+// crates/stochastic/src/store.rs
+pub struct RealizationChunkView<'a> {
+    pub first_unit: u32,
+    pub num_units: u32,
+    pub num_scenarios: u32,
+    pub tonnes: &'a [f64],         // length num_units or num_units * S
+    pub attributes: Vec<&'a [f64]>, // each length num_units * S, block-major
+    pub domains: Option<&'a [i32]>,
+}
+
+pub trait ChunkedRealizationSource: Sync {
+    fn num_units(&self) -> usize;
+    fn num_scenarios(&self) -> usize;
+    fn probabilities(&self) -> &[f64];
+    fn for_each_chunk(
+        &self,
+        chunk_units: usize,
+        f: &mut dyn FnMut(RealizationChunkView<'_>) -> Result<(), SchedulingError>,
+    ) -> Result<(), SchedulingError>;
+}
+```
+
+## 5. Rust Crate and Module Layout
+
+```
+crates/
+├── stochastic/
+│   ├── Cargo.toml            # depends on minescheduling-core, minescheduling-openpit, minescheduling-underground
+│   └── src/
+│       ├── lib.rs
+│       ├── store.rs          # ChunkedRealizationSource, in-memory and callback chunk streamers
+│       ├── recourse.rs       # Per-scenario destination evaluation & Jensen check
+│       ├── cvar.rs           # Rockafellar-Uryasev period cash-flow CVaR rows and evaluator
+│       ├── bz_stochastic.rs  # Streamed BZ pricing weight builder and master solver
+│       └── repair.rs         # Thread-count-independent multi-scenario window MIP repair
+└── py/
+    └── src/
+        └── stochastic.rs     # pyo3 bindings for schedule_stochastic
+```
+
+## 6. Acceptance Tests and Mass/Metal Balance Assertions
+
+Test file: `python/tests/test_m5_stochastic.py`.
+
+1. **Deterministic Equivalence (`test_identical_scenarios_equal_deterministic`, `seed=20261119`)**:
+   - Run $S = 5$ identical copies of a single realization with $p_s = 1/5$ and verify that the BZ LP upper bound $V_{\text{LP}}$, the rounded TopoSort objective, and the final repaired schedule are bit-for-bit identical to a deterministic $S = 1$ run.
+   - Verify that $S = 1$ with prohibitive surplus penalties ($c^+_r = 10^8$) yields the exact same schedule as the hard-capacity M1 deterministic run.
+2. **Recourse Dominates First-Stage and Mean-Attribute EBV (`test_jensen_and_recourse_dominance`, `seed=1055`)**:
+   - Across 200 simulated blocks and $S = 20$ realizations, verify blockwise and on the schedule objective that $\text{Obj}(\text{recourse}) \ge \text{Obj}(\text{first\_stage}) \ge \text{Obj}(\text{mean\_grade})$, and verify that a `NaN` injected into scenario 3 raises `InvalidInput` naming scenario 3.
+3. **Rockafellar-Uryasev Period Cash-Flow CVaR (`test_period_cvar_definitions_and_risk_shift`, `seed=42`)**:
+   - On a $4 \times 2$ section ($T = 3, S = 8, \alpha = 0.25$) with a shallow low-variance ore zone and a deep high-variance zone, verify the Rockafellar-Uryasev period CVaR matches the analytical lower-tail sorted mean with fractional boundary weight, and verify that increasing `period_cvar.weight` from $0.0$ to $0.5$ or increasing `geological_risk_rate` from $0.10$ to $0.25$ shifts high-variance blocks to later periods and increases worst-quartile period cash flow.
+4. **Thread-Count Independence and Streamed vs Dense Identity (`test_thread_independence_and_chunk_streaming`, `seed=20261119`)**:
+   - Run `schedule_stochastic` with `chunk_blocks=3` vs `chunk_blocks=1024` and across Rayon thread pool sizes of $1, 2$, and $8$ threads. Verify the pricing weights, LP upper bound, and integer schedule `period` array are bit-identical across all combinations.
+5. **Per-Period and Per-Scenario Mass and Metal Balance (`test_m5_mass_and_metal_balance`)**:
+   - For every period $t \in \{0, \dots, T-1\}$ and every scenario $s \in \{0, \dots, S-1\}$, assert:
+     $$\sum_{i=0}^{N-1} M_{i,s} x_{i,t} = \sum_{d \in \mathcal{D}} M^{\text{routed}}_{d,t,s}$$
+     $$\sum_{i=0}^{N-1} q_{r,i,s} x_{i,t} - d^+_{r,t,s} \le U_{r,t} + 10^{-9}, \qquad \sum_{i=0}^{N-1} q_{r,i,s} x_{i,t} + d^-_{r,t,s} \ge L_{r,t} - 10^{-9}$$
+     and total scenario metal mined equals total scenario metal delivered to plants, waste dumps, and closing stockpile bins within relative tolerance $10^{-9}$.
+
+## 7. Published Benchmark Problems and References
+
+Validation problems (performance numbers not measured):
+
+- **Stochastic open-pit and underground scheduling benchmarks**: Multi-realization SGS/turning-bands extensions of `Newman1`, `Zuck_small`, and `Marvin` (20 to 100 realizations) following Ramazan and Dimitrakopoulos (2013), Boland, Dumitrescu, and Froyland (2008), and Rimélé, Dimitrakopoulos, and Gamache (2018).
+
+### References
+
+- Boland, N., Dumitrescu, I., and Froyland, G. (2008). A multistage stochastic programming approach to open pit mine production scheduling with uncertain geology. Optimization Online preprint.
+- Dimitrakopoulos, R., and Ramazan, S. (2004). Uncertainty-based production scheduling in open pit mining. *SME Transactions*, 316, 106-112.
+-Dimitrakopoulos, R. (2011). Stochastic optimization for strategic mine planning: A decade of developments. *Journal of Mining Science*, 47(2), 138-150.
+- Lamghari, A., and Dimitrakopoulos, R. (2012). A diversified Tabu search approach for the open-pit mine production scheduling problem with metal uncertainty. *European Journal of Operational Research*, 222(3), 642-652.
+- Montiel, L., and Dimitrakopoulos, R. (2015). Optimizing mining complexes with multiple processing and transportation alternatives: An uncertainty-based approach. *European Journal of Operational Research*, 247(1), 166-178.
+- Ramazan, S., and Dimitrakopoulos, R. (2013). Production scheduling with uncertain supply: a new solution to the open pit mining problem. *Optimization and Engineering*, 14(2), 361-380.
+- Rimélé, A., Dimitrakopoulos, R., and Gamache, M. (2018). A stochastic optimization method with in-pit waste and tailings disposal for open pit life-of-mine production planning. *Resources Policy*, 57, 112-121.
+- Rockafellar, R. T., and Uryasev, S. (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21-41.
+
+## 8. Risks and What is Deliberately Left Out
+
+### Risks
+- **Master Problem Row Growth with Many Scenarios and Stockpile Bins**: With $S$ scenarios, $T$ periods, and $\sum_k J_k$ stockpile bins, second-stage side rows grow linearly with $S$. Mitigation: target rows without stockpile coupling collapse into active dual pricing weights in a single chunk pass, and the in-house dual simplex solver exploits the block-diagonal scenario structure of the deviation variables $d^\pm_{r,t,s}$ and $u_{t,s}$ via bounded-variable dual updates without instantiating dense $S \times S$ basis blocks.
+
+### Deliberately Left Out of M5
+- **Pre-computed EBV realization caches and int32 `rmult` truncation**: Excluded (Shield 2 in `03-stochastic-planning.md`); the solver always streams raw attributes in `float64` and evaluates destination recourse on the fly.
+- **Inverse-CDF independent histogram sampling of block grades**: Excluded because independent per-block sampling destroys spatial correlation across adjacent SMU blocks.
+- **Genetic algorithms with fixed populations or hidden weights**: Excluded in favour of the BZ LP relaxation bound and Rockafellar-Uryasev CVaR formulation.

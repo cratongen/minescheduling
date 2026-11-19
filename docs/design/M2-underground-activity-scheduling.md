@@ -1,0 +1,312 @@
+# M2: Underground Development and Stope Activity Scheduling with Sequencing
+
+## 1. Purpose and User-Facing Workflow
+
+Milestone 2 delivers underground activity and stope sequencing. You pass in selected stope shapes and reserves (from `mineplanning` M4) and 3D decline, level access, and footwall ore drive development segments (from `mineplanning` M6) as NumPy arrays, together with a first-match advance and production rate table, per-stope backfill curing lags, and period resource capacities (development jumbo metres, hoisting/mill ore tonnes, backfill plant cubic metres, and maximum active stopes per level).
+
+The engine builds the complete finish-to-start activity network (rules P1 through P6), assigns or validates primary and secondary stope sequences across touching faces via bipartite two-colouring (rejecting odd cycles with a clear diagnostic), validates the full network for cycles using Tarjan's strongly connected components check, and schedules all activities across discrete periods using the shared Bienstock-Zuckerberg LP relaxation with completion binaries, finish-to-start rounding repair, and critical-path (CPM) forward/backward verification.
+
+## 2. Python API and Usage Sketch
+
+### 2.1 Signatures
+
+```python
+from typing import Mapping, Sequence
+import numpy as np
+from numpy.typing import NDArray
+from minescheduling import Horizon
+
+class RateEntry:
+    def __init__(
+        self,
+        filter_expr: str,  # e.g. "kind == 'decline'", "kind == 'stope' and level <= -300"
+        rate_per_period: float,
+    ) -> None: ...
+
+class UndergroundCapacity:
+    def __init__(
+        self,
+        development_metres: Sequence[float | None] | None = None,
+        hoisting_tonnes: Sequence[float | None] | None = None,
+        backfill_m3: Sequence[float | None] | None = None,
+        max_active_stopes_per_level: int | None = None,
+    ) -> None: ...
+
+class UndergroundActivityScheduleResult:
+    @property
+    def activity_id(self) -> NDArray[np.uint32]: ...
+    @property
+    def activity_kind(self) -> NDArray[np.uint8]: ...  # 0=Decline,1=Access,2=Drive,3=Stope,4=Fill
+    @property
+    def start_period(self) -> NDArray[np.int32]: ...
+    @property
+    def finish_period(self) -> NDArray[np.int32]: ...
+    @property
+    def progress_fractions(self) -> NDArray[np.float64]: ...  # shape (A, T)
+    @property
+    def is_primary_stope(self) -> NDArray[np.bool_]: ...
+    @property
+    def early_start(self) -> NDArray[np.float64]: ...
+    @property
+    def late_start(self) -> NDArray[np.float64]: ...
+    @property
+    def total_float(self) -> NDArray[np.float64]: ...
+    @property
+    def npv(self) -> float: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def column_names(self) -> tuple[str, ...]: ...
+    def to_table(self) -> dict[str, NDArray[np.float64]]: ...
+    def to_polars(self) -> object: ...
+    def to_pandas(self) -> object: ...
+    def to_pyarrow(self) -> object: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> "UndergroundActivityScheduleResult": ...
+
+def colour_primary_secondary_stopes(
+    num_stopes: int,
+    shared_faces: NDArray[np.uint32],  # shape (F, 2)
+    *,
+    strike_order: NDArray[np.float64] | None = None,
+) -> NDArray[np.bool_]: ...
+
+def schedule_underground_activities(
+    horizon: Horizon,
+    dev_segment_id: NDArray[np.uint32],
+    dev_kind: NDArray[np.uint8],  # 0=Decline, 1=LevelAccess, 2=OreDrive
+    dev_level: NDArray[np.int32],
+    dev_length_m: NDArray[np.float64],
+    dev_cost_per_m: NDArray[np.float64],
+    dev_precedence_arcs: NDArray[np.uint32],  # shape (E_dev, 2)
+    stope_id: NDArray[np.uint32],
+    stope_level: NDArray[np.int32],
+    stope_tonnes: NDArray[np.float64],
+    stope_attributes: Mapping[str, NDArray[np.float64]],
+    stope_net_value: NDArray[np.float64],
+    stope_backfill_m3: NDArray[np.float64],
+    stope_backfill_cost: NDArray[np.float64],
+    stope_cure_lag_periods: NDArray[np.uint16],
+    dev_to_stope_arcs: NDArray[np.uint32],  # shape (E_acc, 2): [stope_idx, dev_idx]
+    shared_stope_faces: NDArray[np.uint32],  # shape (F, 2)
+    vertical_stope_arcs: NDArray[np.uint32],  # shape (E_vert, 2): [upper_or_lower, pred]
+    rate_table: Sequence[RateEntry],
+    capacities: UndergroundCapacity,
+    *,
+    primary_flags: NDArray[np.bool_] | None = None,
+    level_progression: str = "overhand",  # "overhand" | "underhand"
+    seed: int = 42,
+) -> UndergroundActivityScheduleResult: ...
+```
+
+### 2.2 Usage Sketch
+
+```python
+import numpy as np
+import minescheduling as ms
+
+horizon = ms.Horizon([1.0 / 12.0] * 24, discount_rate=0.10)  # 24 monthly periods
+rates = [
+    ms.RateEntry("kind == 'decline'", rate_per_period=120.0),
+    ms.RateEntry("kind == 'access'", rate_per_period=100.0),
+    ms.RateEntry("kind == 'drive'", rate_per_period=90.0),
+    ms.RateEntry("kind == 'stope'", rate_per_period=25000.0),
+    ms.RateEntry("kind == 'backfill'", rate_per_period=15000.0),
+]
+caps = ms.UndergroundCapacity(
+    development_metres=[350.0] * 24,
+    hoisting_tonnes=[60000.0] * 24,
+    backfill_m3=[35000.0] * 24,
+    max_active_stopes_per_level=2,
+)
+
+ug_res = ms.schedule_underground_activities(
+    horizon=horizon,
+    dev_segment_id=dev_ids,
+    dev_kind=dev_kinds,
+    dev_level=dev_levels,
+    dev_length_m=dev_lengths,
+    dev_cost_per_m=dev_costs,
+    dev_precedence_arcs=dev_arcs,
+    stope_id=stope_ids,
+    stope_level=stope_levels,
+    stope_tonnes=stope_tonnes,
+    stope_attributes={"au_gpt": stope_au},
+    stope_net_value=stope_values,
+    stope_backfill_m3=stope_fill_m3,
+    stope_backfill_cost=stope_fill_costs,
+    stope_cure_lag_periods=cure_lags,
+    dev_to_stope_arcs=access_arcs,
+    shared_stope_faces=shared_faces,
+    vertical_stope_arcs=vert_arcs,
+    rate_table=rates,
+    capacities=caps,
+    seed=20261119,
+)
+```
+
+## 3. Mathematical Formulation and Algorithms
+
+### 3.1 Activity Set and Precedence Rules (P1-P6)
+
+Each development segment $d \in \{0, \dots, D-1\}$ creates one activity of quantity $q_d$ (metres). Each stope $m \in \{0, \dots, M-1\}$ creates two activities: stope production $p(m)$ of quantity $q_{p(m)}$ (tonnes) and stope backfill $b(m)$ of quantity $q_{b(m)}$ ($\text{m}^3$). The total number of activities is $A = D + 2M$.
+
+From the first-match rate table, activity $a \in \{0, \dots, A-1\}$ obtains a maximum working rate $r_a > 0$ (units per year). Its maximum progress fraction in period $t$ of duration $\Delta_t$ is $\rho_{a,t} = \min\left(1,\ \frac{r_a \Delta_t}{q_a}\right)$. If any activity matches no entry in `rate_table`, the engine raises `MissingColumn` before solving.
+
+Every precedence arc $(i, j) \in \mathcal{E}_{\text{ug}}$ (activity $j$ depends on completion of activity $i$ with lag $L_{ij} \in \mathbb{Z}_{\ge 0}$ periods) is an AND-join finish-to-start link generated by six rules:
+
+- **P1 (Decline sequence)**: Decline segment $k \to$ decline segment $k+1$, lag $L = 0$.
+- **P2 (Level reached)**: Decline segment reaching level $\ell \to$ level access crosscut $\ell$, lag $L = 0$.
+- **P3 (Development before stope)**: Level access $\ell$ and every footwall ore drive segment passing stope $m \to$ stope production $p(m)$, lag $L = 0$.
+- **P4 (Fill after mining)**: Stope production $p(m) \to$ stope backfill $b(m)$, lag $L = 0$.
+- **P5 (Neighbour waits for cure)**: For every shared face $(m, n)$ with primary stope $m$ and secondary stope $n$, stope backfill $b(m) \to$ stope production $p(n)$ with curing lag $L = L_{\text{cure}}(m)$ periods.
+- **P6 (Level progression)**: In `overhand` mode, for stope $m$ on level $\ell$ directly beneath stope $n$ on level $\ell + 1$, backfill $b(m) \to$ production $p(n)$ with lag $L_{\text{cure}}(m)$; in `underhand` mode, the arc reverses from upper backfill $b(n)$ to lower production $p(m)$.
+
+### 3.2 Variables, Objective, and Completion Constraints
+
+Why proportional precedence is insufficient: in open-pit scheduling, $W_{j,t} \le W_{i,t}$ allows successor $j$ to start when predecessor $i$ is 50% complete. In underground mining, a stope cannot be blasted when its ore drive is only halfway driven, nor can a secondary stope be mined when primary paste backfill is half poured. Therefore, for each arc source activity $i$, introduce a binary completion indicator $c_{i,t} \in \{0, 1\}$ equal to $1$ if and only if activity $i$ is 100% complete by the end of period $t$, alongside cumulative progress fraction $W_{a,t} \in [0, 1]$ ($W_{a,-1} \equiv 0$):
+
+$$\max_{W, c} \sum_{t=0}^{T-1} \delta_t \sum_{a=0}^{A-1} v_a (W_{a,t} - W_{a,t-1})$$
+
+subject to:
+
+1. **Progress monotonicity and activity rate cap**:
+   $$0 \le W_{a,t} - W_{a,t-1} \le \rho_{a,t} \quad \forall a \in \{0, \dots, A-1\},\ \forall t \in \{0, \dots, T-1\}$$
+   $$W_{a,T-1} \le 1 \quad \forall a$$
+2. **Completion threshold**:
+   $$c_{i,t} - W_{i,t} \le 0 \quad \forall i,\ \forall t \in \{0, \dots, T-1\}$$
+   $$c_{i,t-1} - c_{i,t} \le 0 \quad \forall i,\ \forall t \in \{1, \dots, T-1\}$$
+3. **Finish-to-start precedence with lag**:
+   $$W_{j,t} - c_{i,\,t - L_{ij}} \le 0 \quad \forall (i, j) \in \mathcal{E}_{\text{ug}},\ \forall t \in \{0, \dots, T-1\}$$
+   where $c_{i,\tau} \equiv 0$ for $\tau < 0$.
+4. **Period resource capacities**:
+   - Development metres: $\sum_{a \in \mathcal{A}_{\text{dev}}} q_a (W_{a,t} - W_{a,t-1}) \le U^{\text{dev}}_t$
+   - Hoisting / mill tonnes: $\sum_{m=0}^{M-1} q_{p(m)} (W_{p(m),t} - W_{p(m),t-1}) \le U^{\text{hoist}}_t$
+   - Backfill volume: $\sum_{m=0}^{M-1} q_{b(m)} (W_{b(m),t} - W_{b(m),t-1}) \le U^{\text{fill}}_t$
+   - Active stopes per level $\ell$: Let $u_{m,t} \in \{0, 1\}$ indicate active production of stope $m$ in period $t$, with $W_{p(m),t} - W_{p(m),t-1} \le \rho_{p(m),t}\, u_{m,t}$ and $\sum_{m \in \text{level }\ell} u_{m,t} \le N^{\text{active}}_{\ell}$.
+5. **Integrality**:
+   $$c_{i,t} \in \{0, 1\},\quad u_{m,t} \in \{0, 1\},\quad W_{a,t} \in [0, 1]$$
+
+### 3.3 Step-by-Step Algorithm
+
+#### Step 1: Primary/Secondary Two-Colouring and Odd-Cycle Diagnostics
+When `primary_flags` is `None`, construct the undirected shared-face graph $G_{\text{face}} = (\{0, \dots, M-1\}, \mathcal{F})$. For each connected component, pick the vertex with minimum `strike_order` (or minimum stope ID), label it `primary = true` (colour 0), and run Breadth-First Search (BFS) assigning alternating colours $1 - \text{colour}(u)$ to neighbours. If an edge $(u, v) \in \mathcal{F}$ connects two vertices of the same colour, reconstruct the odd cycle by tracing parent pointers back to their lowest common ancestor and raise `InvalidInput` reporting the exact stope IDs on the odd cycle. We never introduce either-order binary variables $o_{mn} \in \{0, 1\}$ with big-$M$ constraints, because at $o_{mn} = 0.5$ the LP relaxation allows two touching stopes to be extracted simultaneously.
+
+#### Step 2: Activity DAG Assembly and Tarjan Cycle Check
+Assemble all directed arcs P1-P6 into `ActivityPrecedenceGraph` and run Tarjan's SCC algorithm. Any cycle (such as contradictory overhand/underhand links or user-supplied primary flags that form a directed cycle) raises `InvalidInput` with the cycle trace.
+
+#### Step 3: Critical-Path (CPM) Forward and Backward Bounds
+Compute earliest start period $ES_a$ and earliest finish period $EF_a$ for every activity $a$ under infinite period capacities:
+$$ES_a = \max_{(i, a) \in \mathcal{E}_{\text{ug}}} \left( EF_i + L_{ia} \right), \qquad EF_a = ES_a + \left\lceil \frac{q_a}{r_a \Delta_t} \right\rceil - 1$$
+Fix $W_{a,t} = 0$ and $c_{a,t} = 0$ for all $t < ES_a$, eliminating unreachable early variables before building the solver graph.
+
+#### Step 4: LP Relaxation and Finish-to-Start Rounding Repair
+1. Solve the full-horizon LP relaxation (where $c_{i,t} \in [0, 1]$ reduces to $W_{i,t}$ along precedence paths, supplemented by the per-period rate difference bounds $W_{a,t} - W_{a,t-1} \le \rho_{a,t}$ in the master/pricing split) via BZ decomposition and `mineplanning`'s in-house simplex solver to obtain $V_{\text{LP}}$ and fractional $W^{\text{LP}}_{a,t}$.
+2. Compute expected completion period $\bar t_a = 1 + \sum_{t=0}^{T-1}(1 - W^{\text{LP}}_{a,t})$ and sort activities in topological order of $\bar t_a$.
+3. **Finish-to-Start constructive repair (Shield 10)**: For each threshold $\beta \in \{0.1, \dots, 0.9\}$, schedule activities in topological order. Activity $a$ cannot start at period $t$ unless every predecessor $(i, a) \in \mathcal{E}_{\text{ug}}$ has achieved $c_{i,\,t - L_{ia}} = 1$ (meaning $W_{i,\,t - L_{ia}} = 1.0$, full completion, not proportional completion). Advance activity $a$ across periods $t \ge \max(t_\beta(a), \max_{(i,a)} (t_{\text{finish}}(i) + 1 + L_{ia}))$ at rate $\min(\rho_{a,t},\ \text{remaining period capacity until } W_{a,t} = 1)$.
+4. Run 2-period window branch-and-bound repair using `mineplanning`'s in-house MIP solver with integral $c_{i,t} \in \{0, 1\}$ and $u_{m,t} \in \{0, 1\}$, then run a final CPM forward/backward pass to compute `early_start`, `late_start`, and `total_float`.
+
+### 3.4 Complexity and Numerical Robustness Notes
+
+- **Complexity**: Bipartite two-colouring and Tarjan SCC take $O(A + |\mathcal{E}_{\text{ug}}|)$. CPM forward/backward pass takes $O(A + |\mathcal{E}_{\text{ug}}|)$. Topological FS repair takes $O(|\text{alpha\_points}| \cdot (A \cdot T + |\mathcal{E}_{\text{ug}}|))$.
+- **Numerical Guards**: Activity completion is tested at $W_{i,t} \ge 1 - 10^{-9}$ and snapped to $1.0$ so floating-point accumulation across multi-period development headings ($1/3 + 1/3 + 1/3$) never delays successor stopes by an extra period.
+
+## 4. Data Structures
+
+```rust
+// crates/underground/src/activity.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityKind {
+    Decline = 0,
+    LevelAccess = 1,
+    OreDrive = 2,
+    StopeProduction = 3,
+    Backfill = 4,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivityNode {
+    pub id: u32,
+    pub external_id: u32,
+    pub kind: ActivityKind,
+    pub level: i32,
+    pub quantity: f64,
+    pub max_rate_per_year: f64,
+    pub net_value: f64,
+    pub primary: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ActivityArc {
+    pub pred: u32,
+    pub succ: u32,
+    pub lag_periods: u16,
+    pub rule: [u8; 2], // b"P1" .. b"P6"
+}
+```
+
+## 5. Rust Crate and Module Layout
+
+```
+crates/
+├── underground/
+│   ├── Cargo.toml            # depends on minescheduling-core, mineplanning-core, mineplanning-solver
+│   └── src/
+│       ├── lib.rs
+│       ├── activity.rs       # ActivityNode, ActivityArc, P1-P6 network builder
+│       ├── rates.rs          # First-match RateEntry evaluator
+│       ├── colouring.rs      # Bipartite 2-colouring for primary/secondary stopes + odd-cycle trace
+│       ├── cpm.rs            # Early/late start and float calculation, FS verifier
+│       └── scheduler.rs      # BZ + completion-binary FS repair + window B&B driver
+└── py/
+    └── src/
+        └── underground.rs    # pyo3 bindings for underground activity scheduling
+```
+
+## 6. Acceptance Tests and Mass/Metal Balance Assertions
+
+Test file: `python/tests/test_m2_underground_activity.py`.
+
+1. **Bipartite Colouring and Odd-Cycle Detection (`test_primary_secondary_colouring_and_odd_cycle`)**:
+   - On a 4-level $\times$ 7-stope regular grid, verify `colour_primary_secondary_stopes` produces a valid alternating primary/secondary assignment and P5+P6 arcs form a cycle-free DAG in both `overhand` and `underhand` modes.
+   - Add a diagonal shared face creating a 3-stope triangle $(0, 1), (1, 2), (2, 0)$ and verify `InvalidInput` is raised naming stopes `[0, 1, 2]`.
+2. **Proportional vs Finish-to-Start Repair (`test_proportional_relaxation_needs_fs_repair`, `seed=20261119`)**:
+   - On a single level where an ore drive takes $2.0$ periods at rate $50\text{ m/period}$ ($100\text{ m}$ total) before stope 0 can start, verify the proportional LP relaxation starts stope 0 in period 0 at 50% drive progress, whereas `schedule_underground_activities` enforces $c_{\text{drive}, 1} = 1$ and starts stope 0 no earlier than period 2.
+3. **End-to-End Hand-Checked CPM and Sequencing Schedule (`test_ug_precedence_and_cure_lags_hand_checked`, `seed=42`)**:
+   - Schedule a 2-level mine with 4 decline segments, 2 level accesses, 4 ore drives, and 6 stopes (3 primary, 3 secondary with a 2-period backfill cure lag). Verify every P1-P6 inequality $t_{\text{start}}(j) \ge t_{\text{finish}}(i) + 1 + L_{ij}$, verify active stopes per level never exceed `max_active_stopes_per_level = 2`, and verify start/finish periods match the analytical CPM solution.
+4. **Per-Period Mass, Metal, Metres, and Backfill Balance (`test_m2_mass_and_metal_balance`)**:
+   - Assert for every period $t \in \{0, \dots, T-1\}$:
+     $$\sum_{d \in \mathcal{A}_{\text{dev}}} q_d (W_{d,t} - W_{d,t-1}) \le U^{\text{dev}}_t + 10^{-9}$$
+     $$\sum_{m=0}^{M-1} M_m (W_{p(m),t} - W_{p(m),t-1}) = M_{\text{hoist}, t} \le U^{\text{hoist}}_t + 10^{-9}$$
+     $$\sum_{m=0}^{M-1} V^{\text{fill}}_m (W_{b(m),t} - W_{b(m),t-1}) = V_{\text{fill}, t} \le U^{\text{fill}}_t + 10^{-9}$$
+   - Assert across the full schedule that for all scheduled stopes ($W_{p(m),T-1} = 1$), cumulative scheduled development metres, stope ore tonnes, contained metal $\sum_t \sum_m M_m g_{m,q} (W_{p(m),t} - W_{p(m),t-1})$, and backfill cubic metres equal the input totals within relative tolerance $10^{-9}$.
+
+## 7. Published Benchmark Problems and References
+
+Validation problem families (performance numbers not measured):
+
+- **Underground mine development and stope scheduling instances**: Multi-level sublevel open stoping networks following Trout (1995), Nehring, Topal, and Little (2010), and Brickey (2015) / Newman et al. underground scheduling test topologies.
+
+### References
+
+- Brickey, A. J. (2015). *Underground production scheduling optimization with ventilation constraints*. PhD dissertation, Colorado School of Mines.
+- Little, J., Knights, P., and Topal, E. (2013). Integrated optimization of underground mine design and scheduling. *Journal of the Southern African Institute of Mining and Metallurgy*, 113(10), 775-785.
+- Nehring, M., Topal, E., and Little, J. (2010). A new mathematical programming model for production schedule optimization in underground mining operations. *Journal of the Southern African Institute of Mining and Metallurgy*, 110(8), 437-446.
+- Tarjan, R. (1972). Depth-first search and linear graph algorithms. *SIAM Journal on Computing*, 1(2), 146-160.
+- Topal, E. (2008). Early start and late start algorithms to improve the solution time for long-term underground mine production scheduling. *Journal of the Southern African Institute of Mining and Metallurgy*, 108(2), 99-107.
+- Trout, L. P. (1995). Underground mine production scheduling using mixed integer programming. In *Proceedings of the 25th International Symposium on the Application of Computers and Operations Research in the Mineral Industries (APCOM 1995)*, pp. 395-400. Australasian Institute of Mining and Metallurgy.
+
+## 8. Risks and What is Deliberately Left Out
+
+### Risks
+- **LP Relaxation Looseness on Completion Binaries**: In the continuous relaxation, $c_{i,t} = W_{i,t}$ allows fractional start cascade across long development chains. Mitigation: Step 3 pre-tightens variable domains using exact CPM earliest-start bounds $ES_a$, so $c_{i,t} \equiv 0$ and $W_{i,t} \equiv 0$ are fixed to zero for all $t < ES_a$ in both the LP relaxation and the window MIPs.
+
+### Deliberately Left Out of M2
+- **Either-order disjunctive binaries ($o_{mn} \in \{0, 1\}$)** between adjacent stopes are left out because their big-$M$ LP relaxation collapses at $o_{mn} = 0.5$; users compare alternative primary/secondary patterns as explicit scenarios.
+- **OR-join ("Earliest predecessor") dependencies** are left out because backward-pass float is ill-defined under OR-joins; alternative level accesses are selected at the layout stage in `mineplanning`.
+- **Shift-level equipment cycle simulation, haul-truck queuing, and blast-radius deadlock retries** are operational dispatch concerns and are non-goals of `minescheduling`.

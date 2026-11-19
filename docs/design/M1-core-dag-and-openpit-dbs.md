@@ -1,0 +1,374 @@
+# M1: Core Scheduling DAG, Mass-Balance Engine, and Strategic Open-Pit DBS
+
+## 1. Purpose and User-Facing Workflow
+
+Milestone 1 builds the foundation of `minescheduling`: the Rust workspace, `pyo3` bindings, `mise` tasks, time horizon and discounting engine, mass and metal balance verifier, and the strategic open-pit scheduler. It connects to the pure-Rust solver crates published by `mineplanning` (precedence DAG with Tarjan cycle detection, Hochbaum pseudoflow maximum-weight closure, revised simplex, and branch-and-bound) with zero C or C++ solver dependencies.
+
+In a strategic open-pit workflow, you take a block model (coordinates, tonnages, and grade arrays from `boitata` or `orebodies`) and a transitively reduced slope-precedence arc array (from `mineplanning`), define the multi-period horizon, discount rate, economic destination function, and period mining and processing capacities, and run direct block scheduling (DBS). The engine solves the full-horizon Linear Programming (LP) relaxation by Bienstock-Zuckerberg (BZ) decomposition, rounds the fractional cumulative schedule via TopoSort threshold rounding, and refines integer period assignments with 2-period window local search solved by the in-house branch-and-bound solver. From the fractional LP solution, you can also generate schedule-driven pushback phases (via expected extraction time $\bar t_b$, 1D dynamic-programming clustering, and morphological minimum-width deferral) and schedule phase-bench panels.
+
+## 2. Python API and Usage Sketch
+
+### 2.1 Signatures
+
+```python
+from typing import Mapping, Sequence
+import numpy as np
+from numpy.typing import NDArray
+
+class Horizon:
+    def __init__(
+        self,
+        period_years: Sequence[float],
+        *,
+        discount_rate: float,
+        geological_risk_rate: float | None = None,
+        labels: Sequence[str] | None = None,
+    ) -> None: ...
+    @property
+    def num_periods(self) -> int: ...
+    @property
+    def discount_factors(self) -> NDArray[np.float64]: ...
+
+class DestinationRule:
+    def __init__(
+        self,
+        name: str,
+        kind: str,  # "mill" | "leach" | "waste"
+        *,
+        metal_attribute: str | None = None,
+        recovery: float = 1.0,
+        net_price: float = 0.0,
+        processing_cost_per_t: float = 0.0,
+        mining_cost_per_t: float = 0.0,
+    ) -> None: ...
+
+class CapacityLimit:
+    def __init__(
+        self,
+        name: str,
+        target: str,  # "total_tonnes" | "destination_tonnes:<name>" | "metal:<attr>"
+        *,
+        upper: Sequence[float | None],
+        lower: Sequence[float | None] | None = None,
+    ) -> None: ...
+
+class OpenPitScheduleResult:
+    @property
+    def coords(self) -> NDArray[np.float64]: ...
+    @property
+    def x(self) -> NDArray[np.float64]: ...
+    @property
+    def y(self) -> NDArray[np.float64]: ...
+    @property
+    def z(self) -> NDArray[np.float64]: ...
+    @property
+    def period(self) -> NDArray[np.int32]: ...  # -1 for unmined, 0..T-1 for mined period
+    @property
+    def destination(self) -> NDArray[np.int32]: ...
+    @property
+    def lp_fractions(self) -> NDArray[np.float64]: ...  # shape (N, T)
+    @property
+    def expected_extraction_time(self) -> NDArray[np.float64]: ...  # t_bar_b, shape (N,)
+    @property
+    def npv(self) -> float: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def column_names(self) -> tuple[str, ...]: ...
+    def to_table(self) -> dict[str, NDArray[np.float64]]: ...
+    def to_polars(self) -> object: ...
+    def to_pandas(self) -> object: ...
+    def to_pyarrow(self) -> object: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> "OpenPitScheduleResult": ...
+
+class PhaseDesignResult:
+    @property
+    def phase_id(self) -> NDArray[np.int32]: ...  # -1 outside phases, 0..K-1 inside
+    @property
+    def thresholds(self) -> NDArray[np.float64]: ...
+    @property
+    def width_loss_tonnes(self) -> float: ...
+    @property
+    def v_lp(self) -> float: ...
+    @property
+    def v_dbs(self) -> float: ...
+    @property
+    def v_sd_undesigned(self) -> float: ...
+    @property
+    def v_sd_undesigned_k_pm1(self) -> tuple[float, float]: ...
+
+def schedule_openpit_dbs(
+    coords: NDArray[np.float64],
+    tonnes: NDArray[np.float64],
+    attributes: Mapping[str, NDArray[np.float64]],
+    precedence_arcs: NDArray[np.uint32],
+    horizon: Horizon,
+    destinations: Sequence[DestinationRule],
+    capacities: Sequence[CapacityLimit],
+    *,
+    sinking_rate_benches_per_period: int | None = None,
+    bz_rel_tol: float = 1e-6,
+    bz_max_iters: int = 200,
+    alpha_points: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
+    window_periods: int = 2,
+    exact_threshold_block_periods: int = 2000,
+    max_memory_bytes: int | None = None,
+    seed: int = 42,
+) -> OpenPitScheduleResult: ...
+
+def generate_schedule_phases(
+    dbs_result: OpenPitScheduleResult,
+    tonnes: NDArray[np.float64],
+    precedence_arcs: NDArray[np.uint32],
+    grid_dims: tuple[int, int, int],
+    block_size: tuple[float, float, float],
+    *,
+    min_mining_width_m: float,
+    min_pushback_width_m: float,
+    num_phases: int | None = None,
+    phase_tonnes_bounds: tuple[float, float] = (0.5, 2.0),
+    split_components: bool = False,
+) -> PhaseDesignResult: ...
+
+def schedule_phase_benches(
+    coords: NDArray[np.float64],
+    tonnes: NDArray[np.float64],
+    attributes: Mapping[str, NDArray[np.float64]],
+    phase_id: NDArray[np.int32],
+    precedence_arcs: NDArray[np.uint32],
+    horizon: Horizon,
+    destinations: Sequence[DestinationRule],
+    capacities: Sequence[CapacityLimit],
+    *,
+    bench_lag: int = 2,
+    sinking_rate_benches_per_period: int | None = None,
+    seed: int = 42,
+) -> OpenPitScheduleResult: ...
+```
+
+### 2.2 Usage Sketch
+
+```python
+import numpy as np
+import minescheduling as ms
+
+horizon = ms.Horizon([1.0] * 10, discount_rate=0.10)
+destinations = [
+    ms.DestinationRule(
+        "mill",
+        "mill",
+        metal_attribute="cu_pct",
+        recovery=0.88,
+        net_price=85.0,  # $ per %*t
+        processing_cost_per_t=14.0,
+        mining_cost_per_t=2.5,
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.5),
+]
+capacities = [
+    ms.CapacityLimit("mining", "total_tonnes", upper=[30e6] * 10),
+    ms.CapacityLimit("milling", "destination_tonnes:mill", upper=[10e6] * 10),
+]
+
+res = ms.schedule_openpit_dbs(
+    coords=block_coords,
+    tonnes=block_tonnes,
+    attributes={"cu_pct": cu_pct},
+    precedence_arcs=slope_arcs,
+    horizon=horizon,
+    destinations=destinations,
+    capacities=capacities,
+    seed=20261119,
+)
+assert res.npv <= res.lp_upper_bound + 1e-6
+```
+
+## 3. Mathematical Formulation and Algorithms
+
+### 3.1 PCPSP Formulation in Cumulative ("By-Period") Variables
+
+Let $i \in \{0, \dots, N-1\}$ index blocks, $t \in \{0, \dots, T-1\}$ index scheduling periods with end-of-period economic discount factors $\delta_t = (1 + d)^{-\tau_t}$, $(i, j) \in \mathcal{E}$ index slope precedence arcs (block $i$ requires predecessor $j$ above it), and $r \in \{0, \dots, R-1\}$ index periodic resource capacity constraints with upper limit $U_{r,t} \ge 0$.
+
+For each block $i$, the economic function evaluates the best undiscounted destination value $v_i = \max_{d \in \mathcal{D}} f_d(a_i)$ (breaking ties to waste first) and resource consumption $q_{r,i} \ge 0$ (rock tonnes, mill ore tonnes, metal).
+
+Define cumulative extraction variables $y_{i,t} \in \{0, 1\}$, equal to $1$ if block $i$ is extracted by the end of period $t$, with $y_{i,-1} \equiv 0$. The fraction extracted in period $t$ is $x_{i,t} = y_{i,t} - y_{i,t-1}$. Rewriting the objective in terms of $y_{i,t}$ by summation by parts yields:
+
+$$\max_{y} \sum_{i=0}^{N-1} \sum_{t=0}^{T-1} c_{i,t}\, y_{i,t}, \qquad c_{i,t} = \begin{cases} (\delta_t - \delta_{t+1})\, v_i & \text{if } t < T - 1 \\ \delta_{T-1}\, v_i & \text{if } t = T - 1 \end{cases}$$
+
+subject to:
+
+1. **Spatial slope precedence**:
+   $$y_{i,t} - y_{j,t} \le 0 \quad \forall (i, j) \in \mathcal{E},\ \forall t \in \{0, \dots, T-1\}$$
+2. **Temporal monotonicity**:
+   $$y_{i,t-1} - y_{i,t} \le 0 \quad \forall i \in \{0, \dots, N-1\},\ \forall t \in \{1, \dots, T-1\}$$
+3. **Side constraints (periodic capacities)**:
+   $$\sum_{i=0}^{N-1} q_{r,i} (y_{i,t} - y_{i,t-1}) \le U_{r,t} \quad \forall r \in \{0, \dots, R-1\},\ \forall t \in \{0, \dots, T-1\}$$
+4. **Domain**:
+   $$y_{i,t} \in \{0, 1\} \quad (\text{relaxed to } 0 \le y_{i,t} \le 1 \text{ in the LP})$$
+
+Lower capacity bounds $L_{r,t}$, if declared, use the non-negative shortfall substitution $z_{r,t} \le L_{r,t}$ with $z_{r,t} - \sum_i q_{r,i}(y_{i,t} - y_{i,t-1}) \le 0$ so every row enters BZ as $\le$ with a non-negative right-hand side and $y \equiv 0$ is always LP-feasible.
+
+### 3.2 Step-by-Step Algorithm
+
+#### Step 1: Pre-Solve DAG Validation (Tarjan SCC)
+Run Tarjan's strongly connected components algorithm (Tarjan 1972) from `mineplanning-core` on $\mathcal{E}$ in $O(N + |\mathcal{E}|)$ time. If any component has size $> 1$ or a self-loop, abort immediately with `InvalidInput` listing the block indices on the cycle.
+
+#### Step 2: Bienstock-Zuckerberg (BZ) LP Relaxation
+Following Bienstock and Zuckerberg (2010) and Muñoz et al. (2018):
+
+1. **Initial Partition**: Partition the $N \cdot T$ variables $(i, t)$ into a coarse collection of disjoint non-empty subsets (cells) $\mathcal{P}^{(0)} = \{P_1, \dots, P_m\}$, initially grouping blocks by period, sign of $v_i$, and bench.
+2. **Restricted Master Problem (RMP)**: Associated with each cell $P_k \in \mathcal{P}^{(iter)}$ is a single scalar variable $\alpha_k \in [0, 1]$ constraining $y_{i,t} = \alpha_k$ for all $(i, t) \in P_k$. Keep only the cross-cell precedence arcs $(P_k, P_\ell)$ and project the $R \cdot T$ side constraints onto $\alpha_k$. Solve the compact RMP using the in-house revised dual simplex solver from `mineplanning` to obtain primal cell values $\alpha^*$ and non-negative dual multipliers $\mu^*_{r,t} \ge 0$ on the side constraints. This gives a valid lower bound $Z_{\text{RMP}}^{(iter)}$ on the LP relaxation.
+3. **Lagrangian Pricing Subproblem (Maximum-Weight Closure)**: Dualize the side constraints with $\mu^*_{r,t}$. The Lagrangian relaxation over the time-expanded closure polytope is:
+   $$L(\mu^*) = \sum_{r=0}^{R-1} \sum_{t=0}^{T-1} \mu^*_{r,t} U_{r,t} + \max_{y \in \mathcal{C}} \sum_{i=0}^{N-1} \sum_{t=0}^{T-1} w_{i,t}(\mu^*)\, y_{i,t}$$
+   where $\mathcal{C}$ is the time-expanded closure polytope defined by constraints (1) and (2), and the pricing node weights are:
+   $$w_{i,t}(\mu^*) = c_{i,t} - \sum_{r=0}^{R-1} \left( \mu^*_{r,t} - \mu^*_{r,t+1}\,\mathbf{1}_{\{t < T-1\}} \right) q_{r,i}$$
+   Solve this maximum-weight closure problem on the time-expanded graph $G_T = (V_T, E_T)$ ($|V_T| = N \cdot T$, $|E_T| = T|\mathcal{E}| + N(T-1)$) using `mineplanning`'s Hochbaum pseudoflow solver with strict minimal-closure threshold $\varepsilon = 10^{-9}\max(1, \max_{i,t}|w_{i,t}|)$. Update the best known upper bound $Z_{\text{UB}} = \min(Z_{\text{UB}}, L(\mu^*))$.
+4. **Partition Refinement**: Let $S^* \subset V_T$ be the binary closure returned by pseudoflow ($y^*_{i,t} \in \{0, 1\}$). For every cell $P_k \in \mathcal{P}^{(iter)}$ that is split by $S^*$ ($P_k \cap S^* \ne \emptyset$ and $P_k \setminus S^* \ne \emptyset$), replace $P_k$ with the two sub-cells $P_k \cap S^*$ and $P_k \setminus S^*$.
+5. **Stopping Criterion**: Terminate when $(Z_{\text{UB}} - Z_{\text{RMP}}) / \max(1, |Z_{\text{UB}}|) \le \text{bz\_rel\_tol}$ (default $10^{-6}$) or `iter == bz_max_iters`. Record $V_{\text{LP}} = Z_{\text{UB}}$ as the certified LP upper bound.
+
+#### Step 3: TopoSort Threshold Rounding
+Given the fractional cumulative LP solution $y^{\text{LP}}_{i,t} \in [0, 1]$ (Chicoisne et al. 2012):
+
+1. Compute expected extraction time $\bar t_i = 1 + \sum_{t=0}^{T-1} (1 - y^{\text{LP}}_{i,t})$. By $y^{\text{LP}}_{i,t} \le y^{\text{LP}}_{j,t}$ for $(i, j) \in \mathcal{E}$, $\bar t_i \ge \bar t_j$ holds on every arc.
+2. Sort blocks in topological order of non-decreasing $\bar t_i$ (tie-breaking by topological rank and block ID).
+3. For each candidate threshold $\beta \in \text{alpha\_points}$ (default $\{0.1, 0.2, \dots, 0.9\}$):
+   - Assign each block $i$ to its earliest period $t_{\beta}(i) = \min \{ t \in \{0, \dots, T-1\} \mid y^{\text{LP}}_{i,t} \ge \beta \}$, or unmined ($\infty$) if $y^{\text{LP}}_{i,T-1} < \beta$. Because $y^{\text{LP}}_{i,t} \le y^{\text{LP}}_{j,t}$, $t_{\beta}(j) \le t_{\beta}(i)$ holds for every $(i, j) \in \mathcal{E}$, so $t_{\beta}$ is 100% precedence-feasible.
+   - If a period exceeds a hard capacity $U_{r,t}$, traverse blocks assigned to period $t$ in reverse topological order (highest $\bar t_i$ first) and push block $i$ together with its dependent successor cone in period $t$ to period $t+1$ (or unmined at $T-1$).
+4. Retain the threshold schedule with the highest feasible NPV.
+
+#### Step 4: Multi-Period Window Local Search and Exact Small-Instance Solve
+1. **Exact threshold check**: If $N \cdot T \le \text{exact\_threshold\_block\_periods}$ (default $2{,}000$), pass the full binary PCPSP to `mineplanning`'s pure-Rust branch-and-bound solver warm-started with the TopoSort schedule, closing the optimality gap to zero.
+2. **Single-block moves**: Sweep blocks in topological order and test shifting block $i$ to an adjacent period $t \pm 1$ when all predecessors are mined by $t_{\text{new}}$ and all successors are mined at or after $t_{\text{new}}$, accepting moves that first reduce any residual capacity violation and then strictly increase NPV.
+3. **2-period window MIP repair**: Slide a window $[t_0, t_0 + k - 1]$ ($k = 2$ by default) across $t_0 = 0, \dots, T - k$. Fix all blocks extracted before $t_0$ or after $t_0 + k - 1$ (except at $t_0 + k - 1 = T - 1$, where unmined blocks whose predecessors are inside the window may also enter). Formulate the restricted $k$-period binary MIP over the free blocks and solve it with the in-house branch-and-bound solver. Alternate window sweeps and single-block moves until neither improves.
+
+#### Step 5: Schedule-Driven Phase Generation
+From the LP cumulative extraction $y^{\text{LP}}_{i,t}$:
+
+1. Compute $\bar t_i = 1 + \sum_{t=0}^{T-1}(1 - y^{\text{LP}}_{i,t}) \in [1, T+1]$, quantized to $0.01$ periods. Exclude blocks with $\bar t_i > \theta_{\text{out}} = T + 0.5$.
+2. Sort distinct quantized values $v_1 < \dots < v_n$ with block tonnages $m(v)$ and run the exact $O(K n^2)$ 1D dynamic program over prefix sums to partition $[v_1, v_n]$ into $K$ phases minimizing within-phase variance $\sum_{k=1}^K \sum_{v \in \text{seg}_k} m(v)(v - \mu_k)^2$ subject to tonnage bounds $L \le \sum_{v \in \text{seg}_k} m(v) \le U$.
+3. Apply bench-by-bench morphological opening with structuring disc diameter $W_{pb} \ge W_m$ and shrink to the largest precedence-closed subset, deferring removed blocks to phase $k+1$ (never expanding upward).
+
+### 3.3 Complexity and Numerical Robustness Notes
+
+- **Complexity**: Tarjan SCC runs in $O(N + |\mathcal{E}|)$. Each BZ pricing call runs Hochbaum pseudoflow on $N \cdot T$ nodes and $T|\mathcal{E}| + N(T-1)$ arcs in $O(|V_T||E_T|\log |V_T|)$ worst-case time. Master simplex solve scales with the number of partition cells $m \ll N \cdot T$ and $R \cdot T$ rows. TopoSort rounding is $O(N \log N + N \cdot T + |\mathcal{E}|)$. The 1D phase-clustering DP is $O(K n^2)$ with $n \le 100(T + 1)$.
+- **Numerical Guards**:
+  - Scaling tie threshold $\varepsilon = 10^{-9}\max(1, \max_{i,t}|w_{i,t}|)$ prevents floating-point noise from pulling zero-value waste blocks into the pricing cut.
+  - Unmined fraction in $\bar t_i$ is weighted at $T+1$ so partially mined surface blocks never sort ahead of their predecessors.
+  - All BZ side constraints are normalized to $\le$ with non-negative right-hand sides so $y = 0$ is always primal-feasible in the master LP.
+
+## 4. Data Structures
+
+```rust
+// crates/core/src/horizon.rs
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Horizon {
+    pub period_years: Vec<f64>,
+    pub cumulative_years: Vec<f64>,
+    pub discount_rate: f64,
+    pub geological_risk_rate: f64,
+    pub economic_df: Vec<f64>,
+    pub risk_df: Vec<f64>,
+    pub labels: Vec<String>,
+}
+
+// crates/core/src/bz.rs
+pub struct TimeExpandedGraph {
+    pub num_blocks: usize,
+    pub num_periods: usize,
+    pub spatial_arcs: mineplanning_core::CsrDag,
+}
+
+pub struct BzPartition {
+    pub cell_of_node: Vec<u32>,       // length N * T
+    pub nodes_of_cell: Vec<Vec<u32>>, // partition classes P_k
+}
+
+pub struct BzResult {
+    pub y_lp: Vec<f64>,               // row-major [N * T]
+    pub lp_upper_bound: f64,
+    pub master_lower_bound: f64,
+    pub dual_multipliers: Vec<f64>,   // [R * T]
+    pub iterations: usize,
+}
+```
+
+## 5. Rust Crate and Module Layout
+
+```
+crates/
+├── core/
+│   ├── Cargo.toml            # depends on mineplanning-core, mineplanning-solver (or pit)
+│   └── src/
+│       ├── lib.rs
+│       ├── error.rs          # SchedulingError
+│       ├── memory.rs         # available_budget_bytes, pre-allocation checks
+│       ├── horizon.rs        # Horizon, discount schedules
+│       ├── economics.rs      # DestinationRule, EconomicModel, on-the-fly block evaluation
+│       ├── balance.rs        # verify_mass_and_metal_balance
+│       ├── bz.rs             # Bienstock-Zuckerberg master + pseudoflow pricing loop
+│       ├── toposort.rs       # Expected extraction time t_bar, TopoSort alpha rounding
+│       └── window_search.rs  # Single-block moves and k-period window branch-and-bound repair
+├── openpit/
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs
+│       ├── dbs.rs            # Direct block scheduler driver
+│       ├── phases.rs         # 1D weighted DP clustering, morphological opening & deferral
+│       └── panels.rs         # Bench-phase panel aggregation and bench-lag scheduling
+└── py/
+    ├── Cargo.toml
+    └── src/
+        ├── lib.rs
+        └── openpit.rs        # pyo3 bindings for Horizon, schedule_openpit_dbs, phases
+```
+
+## 6. Acceptance Tests and Mass/Metal Balance Assertions
+
+Test file: `python/tests/test_m1_openpit_dbs.py`.
+
+1. **Cycle Rejection (`test_tarjan_cycle_rejection`)**: Construct a 6-block graph with a 3-cycle $1 \to 3 \to 4 \to 1$. Verify `schedule_openpit_dbs` raises `InvalidInput` naming blocks `[1, 3, 4]` before running any solver.
+2. **Exact Small-Model Optimality (`test_dbs_matches_exact_mip_on_toy_section`, `seed=20261119`)**: On a seeded 2D cross-section of $6 \times 4 = 24$ blocks ($45^\circ$ slope precedence, $T = 4$ periods, mining capacity $6{,}000\text{ t/period}$, milling capacity $2{,}500\text{ t/period}$, discount rate $10\%$), verify:
+   - $V_{\text{DBS}} \le V_{\text{LP}} + 10^{-7}$.
+   - Because $N \cdot T = 96 \le 2{,}000$, the schedule NPV equals the exact integer optimum from `mineplanning`'s branch-and-bound solver within $10^{-7}$.
+   - Every precedence arc $(i, j) \in \mathcal{E}$ satisfies $\text{period}[j] \le \text{period}[i]$ (and $\text{period}[j] \ne -1$ whenever $\text{period}[i] \ne -1$).
+3. **Expected Extraction Time Monotonicity and Phase Closure (`test_tbar_monotonicity_and_phase_closure`, `seed=1040`)**: On a $5 \times 14$ 2D section ($70$ blocks, $T = 5$), verify $\bar t_i \ge \bar t_j - 10^{-12}$ for all $(i, j) \in \mathcal{E}$, verify that the 1D DP phase clustering matches brute-force cut enumeration to $10^{-9}$, and verify that after width opening ($W_m = W_{pb} = 2$ block widths) and shrinking deferral, every phase $S'_1 \subseteq \dots \subseteq S'_K$ is precedence-closed.
+4. **Per-Period Mass and Metal Balance Assertion (`test_m1_mass_and_metal_balance`)**: In every test above and across 30 `proptest`-generated block models, assert for every period $t \in \{0, \dots, T-1\}$:
+   $$\sum_{i:\,\text{period}[i] = t} M_i = M_{\text{mill}, t} + M_{\text{leach}, t} + M_{\text{waste}, t} \le U_{\text{mine}, t} + 10^{-9}$$
+   $$\sum_{i:\,\text{period}[i] = t} M_i g_{i,q} = Q_{\text{mill}, t, q} + Q_{\text{leach}, t, q} + Q_{\text{waste}, t, q}$$
+   and sum of mined tonnes and metal over $t = 0..T-1$ equals the exact reserve sum over $\{i \mid \text{period}[i] \ge 0\}$ within relative tolerance $10^{-9}$.
+
+## 7. Published Benchmark Problems and References
+
+Validation benchmarks to run once the M1 code lands (timings and gaps are not measured yet):
+
+- **MineLib CPIT and PCPSP instances**: `Newman1` ($1{,}060$ blocks, $T = 6$), `Zuck_small` ($9{,}400$ blocks, $T = 20$), `KD` ($14{,}153$ blocks, $T = 12$), and `Marvin` ($53{,}271$ blocks, $T = 20$), comparing the BZ LP upper bound $V_{\text{LP}}$ and TopoSort + 2-period window integer schedule NPV against the published MineLib LP bounds and best known integer solutions.
+
+### References
+
+- Bienstock, D., and Zuckerberg, M. (2010). Solving LP relaxations of large-scale precedence constrained problems. In *Integer Programming and Combinatorial Optimization (IPCO 2010)*, Lecture Notes in Computer Science, vol. 6080, pp. 1-14. Springer.
+- Chicoisne, R., Espinoza, D., Goycoolea, M., Moreno, E., and Rubio, E. (2012). A new algorithm for the open-pit mine production scheduling problem. *Operations Research*, 60(3), 517-528.
+- Espinoza, D., Goycoolea, M., Moreno, E., and Newman, A. (2013). MineLib: a library of open pit mining problems. *Annals of Operations Research*, 206(1), 93-114.
+- Hochbaum, D. S. (2008). The pseudoflow algorithm: A new algorithm for the maximum-flow problem. *Operations Research*, 56(4), 992-1009.
+- Lambert, W. B., Brickey, A., Newman, A. M., and Eurek, K. (2014). Open-pit block-sequencing formulations: A tutorial. *Interfaces*, 44(2), 127-142.
+- Lerchs, H., and Grossmann, I. F. (1965). Optimum design of open-pit mines. *CIM Bulletin*, 58(633), 47-54.
+- Muñoz, G., Espinoza, D., Goycoolea, M., Moreno, E., Queyranne, M., and Letelier, O. (2018). A study of the Bienstock-Zuckerberg algorithm: applications in mining and resource constrained project scheduling. *Computational Optimization and Applications*, 69(2), 501-534.
+- Picard, J.-C. (1976). Maximal closure of a graph and applications to combinatorial problems. *Management Science*, 22(11), 1268-1272.
+- Tarjan, R. (1972). Depth-first search and linear graph algorithms. *SIAM Journal on Computing*, 1(2), 146-160.
+
+## 8. Risks and What is Deliberately Left Out
+
+### Risks
+- **Degeneracy in the BZ Master Simplex**: As partition cells refine, the restricted master LP can exhibit primal or dual degeneracy. Mitigation: use steepest-edge dual simplex pricing with Harris ratio testing and lexicographic perturbation in `mineplanning`'s simplex crate, and merge or prune inactive partition cells whose dual slack is zero across 10 consecutive iterations.
+- **Hard Lower-Bound Feasibility After Rounding**: TopoSort rounding guarantees precedence feasibility, and pushing blocks later repairs upper capacity violations, but hard lower-bound targets can become infeasible. Mitigation: 2-period window branch-and-bound repair prioritizes hard-constraint slack removal lexicographically before NPV improvement.
+
+### Deliberately Left Out of M1
+- External C or C++ solvers (HiGHS, COIN-OR CBC/CLP, GLPK) are permanently excluded by the 2026-11-19 decision.
+- Receding-horizon / rolling-window LP decomposition is excluded because myopic look-ahead windows cannot value material stockpiled for late-life reclaim.
+- Fuzzy c-means spatial-temporal clustering and greedy DFS cone repair for phase generation are excluded in favour of exact 1D DP clustering on monotone $\bar t_b$ and shrinking morphological deferral.
+- Grade-binned stockpiles, dynamic Lane cut-off optimization, and head-grade blending wait for Milestone 3.
