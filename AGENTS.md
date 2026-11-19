@@ -4,14 +4,18 @@
 
 `minescheduling` is a
 Rust-core, Python-exposed library for open-pit and underground mine production
-scheduling, committed equally from the start. It is standalone with zero
-dependency on `boitata`. It accepts block models as NumPy arrays (from `boitata`
-or `orebodies`), pits, phases, stopes, and development networks as arrays from the
-sibling planning library (`/home/user/Projects/mineplanning`), and equally
-probable realizations (continuous grades from `boitata`, categorical domains from
-`transiograms` at `/home/user/Projects/transiograms`) for stochastic production schedules.
-The primary user is the author for mine planning and resource work, and the
-package is published as open source under the MIT license.
+scheduling, committed equally from the start. The Python package is standalone
+with zero dependency on `boitata`. At the Rust level, it depends on the shared
+pure-Rust solver crates from the `mineplanning` workspace (precedence graph with
+Tarjan cycle check, Hochbaum pseudoflow maximum closure, in-house simplex, and
+in-house branch-and-bound), with no HiGHS or other C/C++ solver dependency. It
+accepts block models as NumPy arrays (from `boitata` or `orebodies`), pits,
+phases, stopes, and development networks as arrays from the sibling planning
+library (`/home/user/Projects/mineplanning`), and equally probable realizations
+(continuous grades from `boitata`, categorical domains from `transiograms` at
+`/home/user/Projects/transiograms`) for stochastic production schedules. The
+primary user is the author for mine planning and resource work, and the package
+is published as open source under the MIT license.
 
 ## Commands
 
@@ -35,24 +39,33 @@ mise run compat     # (planned) install check across pip, uv, pixi, and conda
 
 Planned repository layout (arrives in Milestone 1):
 
-- `crates/` - Rust workspace, directory `crates/<short>`, crate `minescheduling-<short>`:
-  - `core`: time horizons, periods, discount factors, precedence DAGs (with
-    Tarjan cycle checks), destinations, economic evaluation functions, seeded RNG
-    streams, memory budgets, and mass/metal balance checks.
+- `crates/` - Rust workspace, directory `crates/<short>`, crate `minescheduling-<short>`,
+  depending on the shared pure-Rust solver crates from the `mineplanning`
+  workspace (precedence DAG and Tarjan cycle check, pseudoflow maximum closure,
+  simplex, branch-and-bound):
+  - `core`: time horizons, periods, discount factors, re-exports and time-expanded
+    adapters over `mineplanning`'s precedence DAGs and solvers, destinations,
+    economic evaluation functions, seeded RNG streams, memory budgets, and
+    mass/metal balance checks.
   - `openpit`: strategic direct block scheduling (Bienstock-Zuckerberg
     decomposition with max-closure pricing, TopoSort rounding, local-search
-    window repair), phase-bench scheduling, dynamic cut-off grade optimization
-    (backward dynamic programming and balancing cut-offs), grade-binned
-    stockpiles, linear blending constraints, and multi-destination routing.
+    window repair), schedule-driven phase generation, phase-bench scheduling,
+    dynamic cut-off grade optimization (backward dynamic programming and
+    balancing cut-offs), grade-binned stockpiles with an optional successive-LP
+    mixing pass, linear blending constraints, and multi-destination routing.
   - `underground`: activity scheduling of development segments and stopes with
     finish-to-start precedence and lags, resource and advance rate limits,
     primary/secondary stope sequencing, backfill cure delays, and strategic
     period scheduling of stopes.
   - `stochastic`: two-stage stochastic production scheduling over attribute
-    realizations with first-stage extraction and recourse destination/deviation
-    penalties, streamed in block-major chunks.
-  - `shortterm`: short-term operational scheduling (monthly to weekly, by
-    polygon or bench) with precedence, equipment rate limits, and target blends.
+    realizations with first-stage extraction, recourse destination/deviation
+    penalties with geological-risk discounting, and an optional lower-tail CVaR
+    term or constraint on period cash flow, streamed in block-major chunks.
+  - `shortterm`: short-term operational scheduling across discrete calendar
+    buckets (months, weeks, shifts) with an availability calendar, nested so
+    short-term totals reconcile with the parent long-term period, by polygon,
+    bench, or underground activity with precedence, equipment rate limits, and
+    target blends.
   - `report`: period summaries (tonnes, grade, contained and recovered metal,
     discounted cash flow, stockpile inventories, LP gap).
   - `py`: `pyo3` (`abi3-py311`) bindings built with `maturin`.
@@ -121,8 +134,10 @@ Planned repository layout (arrives in Milestone 1):
 
 - Never add AI attribution or co-author trailers (`Co-Authored-By`, "Generated
   with Claude Code") to commits or PR descriptions.
-- Never add `boitata`, `transiograms`, or the sibling planning library as a build or
-  runtime dependency; exchange data through NumPy arrays.
+- Never add `boitata`, `transiograms`, or the sibling `mineplanning` Python
+  package as a Python build or runtime dependency; exchange Python data through
+  NumPy arrays (`minescheduling` depends on `mineplanning`'s pure-Rust solver
+  crates at the Rust workspace level only, with no C or C++ solver dependency).
 - Never commit client data, proprietary mine schedules, or files over 1 MB.
 - Never introduce thread-count-dependent outputs, unseeded randomness, or
   hardcoded RAM ceilings.

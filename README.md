@@ -6,8 +6,11 @@ first milestone, and it has zero dependency on `boitata`.
 
 ## Ecosystem and data flow
 
-`minescheduling` is standalone and exchanges data with its sibling libraries through
-NumPy arrays:
+`minescheduling` is standalone at the Python package level and exchanges data
+with its sibling libraries through NumPy arrays. At the Rust level, it depends
+on the shared pure-Rust solver crates published from the `mineplanning`
+workspace (precedence graph and Tarjan cycle check, Hochbaum pseudoflow maximum
+closure, simplex, and branch-and-bound), with no C or C++ solver dependency:
 
 - **Block models**: block coordinates, tonnages, densities, and grades enter as
   NumPy arrays from `boitata` or `orebodies`.
@@ -24,7 +27,10 @@ NumPy arrays:
 
 - **Rust workspace**: `crates/core`, `crates/openpit`, `crates/underground`,
   `crates/stochastic`, `crates/shortterm`, `crates/report`, and `crates/py`,
-  using `rayon` for thread-count-independent parallelism.
+  depending at the Rust crate level on the in-house solver crates from the
+  `mineplanning` workspace (precedence graph, pseudoflow maximum closure,
+  simplex, branch-and-bound) and using `rayon` for thread-count-independent
+  parallelism.
 - **Python bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
 - **Runtime dependencies**: `numpy` is the only required runtime dependency.
   `matplotlib` is an optional extra (`pip install "minescheduling[plot]"`).
@@ -79,12 +85,17 @@ The Python package follows `boitata`'s conventions:
      (continuous grades from `boitata`, categories from `transiograms`) streamed in
      block-major chunks without holding an $N \times S$ matrix in memory.
    - First-stage extraction sequence shared across scenarios, with second-stage
-     recourse destination routing, stockpile reclaim, and discounted surplus or
-     shortfall penalties.
+     recourse destination routing, stockpile reclaim, and expected discounted
+     value minus deviation penalties on ore, grade, and metal targets with
+     geological-risk discounting, plus an optional lower-tail CVaR term or
+     constraint on period cash flow.
 5. **Short-term scheduling**:
-   - Operational scheduling from monthly down to weekly periods by grade-control
-     polygon or bench block, respecting precedence, dig-line accessibility,
-     equipment rate capacities, and plant feed blend targets.
+   - Operational scheduling across discrete calendar buckets (months, weeks,
+     shifts) with an availability calendar, by grade-control polygon, bench
+     block, or underground activity, nested so short-term totals reconcile
+     exactly with the parent long-term period while respecting precedence,
+     dig-line accessibility, equipment rate capacities, and plant feed blend
+     targets.
 
 ### Underground
 
@@ -135,10 +146,15 @@ worked example, and the runnable acceptance check below.
 ### M1: Core scheduling DAG, mass-balance engine, and strategic open-pit DBS
 
 - **Scope**: initialize the Rust workspace, `pyo3` skeleton, `mise.toml` tasks,
-  precedence DAG validator (Tarjan strongly connected components cycle check),
-  period discounting, and strategic open-pit direct block and phase-bench
-  scheduling with mining and processing capacities using the Bienstock-Zuckerberg
-  LP relaxation, TopoSort rounding, and 2-period window local search.
+  period discounting, and mass/metal balance checks; wire the shared pure-Rust
+  solver crates from `mineplanning` (precedence graph with Tarjan strongly
+  connected components cycle check, Hochbaum pseudoflow maximum closure,
+  in-house simplex, and in-house branch-and-bound); implement strategic open-pit
+  direct block and phase-bench scheduling with mining and processing capacities
+  using the Bienstock-Zuckerberg LP relaxation, TopoSort rounding, and 2-period
+  window local search solved via the in-house MIP solver, plus schedule-driven
+  phase generation (expected extraction time $\bar t_b$, 1D dynamic-programming
+  clustering, and morphological width deferral).
 - **Acceptance check**:
   ```sh
   mise exec -- uv run --no-sync pytest python/tests/test_m1_openpit_dbs.py
@@ -147,7 +163,8 @@ worked example, and the runnable acceptance check below.
   processing capacities; total tonnes and metal mined over all periods equal the
   extracted subset of pit reserves; the reported LP relaxation bound is never
   below the schedule NPV; and on a small block model below the exact threshold,
-  the schedule NPV matches the exact integer optimum.
+  the schedule NPV matches the exact integer optimum from the in-house
+  branch-and-bound solver.
 
 ### M2: Underground development and stope activity scheduling with sequencing
 
@@ -172,7 +189,8 @@ worked example, and the runnable acceptance check below.
   grade policy (mining, milling, and refining limiting and balancing cut-offs),
   grade-binned stockpiles with DP bin-edge selection, conservative bin-edge
   linear blending bounds ($G_{\min}$, $G_{\max}$), and the optional successive-LP
-  mixing pass with reported $\Delta V$ error bounds.
+  mixing pass (solved with the in-house simplex solver) with reported $\Delta V$
+  approximation error bounds.
 - **Acceptance check**:
   ```sh
   mise exec -- uv run --no-sync pytest python/tests/test_m3_stockpiles_blending.py
@@ -186,8 +204,9 @@ worked example, and the runnable acceptance check below.
 
 - **Scope**: couple underground stope extraction, level development opening, and
   backfill capacities into the multi-period strategic NPV optimizer (BZ
-  relaxation with completion constraints, TopoSort rounding, and window repair)
-  with destination routing and head-grade blending.
+  relaxation with completion constraints, TopoSort rounding, and window repair
+  using the in-house simplex and branch-and-bound crates) with destination
+  routing and head-grade blending.
 - **Acceptance check**:
   ```sh
   mise exec -- uv run --no-sync pytest python/tests/test_m4_underground_strategic.py
@@ -195,14 +214,16 @@ worked example, and the runnable acceptance check below.
   Every period satisfies development, hoisting, backfill, and active-level
   limits as well as primary/secondary stope precedence; the reported LP upper
   bound is at least the schedule NPV; and on a small multi-level stope instance,
-  the strategic schedule matches the exact branch-and-bound MIP optimum.
+  the strategic schedule matches the exact in-house branch-and-bound MIP optimum.
 
 ### M5: Two-stage stochastic production scheduling (open pit and underground)
 
 - **Scope**: implement block-major chunked streaming of attribute realizations
   (grades from `boitata`, categories from `transiograms`), per-scenario economic and
-  recourse destination evaluation, two-stage stochastic scheduling with
-  geological-risk discounting on target deviations, and seeded thread-independent
+  recourse destination evaluation, two-stage stochastic scheduling maximizing
+  expected discounted value minus deviation penalties on ore, grade, and metal
+  targets with geological-risk discounting, plus an optional lower-tail CVaR
+  objective term or constraint on period cash flow, and seeded thread-independent
   parallel evaluation across scenarios.
 - **Acceptance check**:
   ```sh
@@ -210,46 +231,57 @@ worked example, and the runnable acceptance check below.
   ```
   Running $S$ identical realizations with $p_s = 1/S$ produces the same LP bound
   and schedule objective as a deterministic $S = 1$ run; recourse destination
-  evaluation is never below first-stage destination evaluation; and the same
-  integer `seed` produces bit-identical stochastic schedules across Rayon thread
-  counts of 1, 2, and 8.
+  evaluation is never below first-stage destination evaluation; the optional
+  period cash-flow CVaR term matches the Rockafellar-Uryasev lower-tail mean at
+  $\alpha \in (0, 1]$; and the same integer `seed` produces bit-identical
+  stochastic schedules across Rayon thread counts of 1, 2, and 8.
 
 ### M6: Short-term scheduling, period reports, and matplotlib plots
 
-- **Scope**: implement short-term polygon and bench scheduling (monthly to
-  weekly) with equipment rate limits and blend targets; build the unified period
-  reporting tables (`to_polars`, `to_pandas`, `to_pyarrow`) and `minescheduling.plot`
-  functions (period tonnage/grade charts, stockpile profiles, cash-flow curves,
-  and underground Gantt charts); add end-to-end integration examples with
-  `boitata`, `transiograms`, and the sibling planning library.
+- **Scope**: implement short-term polygon, bench, and underground activity
+  scheduling across discrete calendar buckets (months, weeks, shifts) with an
+  availability calendar, equipment rate limits, and blend targets, nested so
+  short-term bucket totals reconcile exactly with the parent long-term period;
+  build the unified period reporting tables (`to_polars`, `to_pandas`,
+  `to_pyarrow`) and `minescheduling.plot` functions (period tonnage/grade charts,
+  stockpile profiles, cash-flow curves, and underground Gantt charts); add
+  end-to-end integration examples with `boitata`, `transiograms`, and
+  `mineplanning`.
 - **Acceptance check**:
   ```sh
   mise run verify && mise exec -- uv run --no-sync pytest python/tests/test_m6_shortterm_reports.py
   ```
-  Short-term schedules satisfy polygon precedence, equipment capacities, and
-  mass/metal conservation against the input polygons; report tables sum to total
-  scheduled tonnes, metal, and discounted cash flow; and all plotting functions
-  return `(fig, ax)` without error.
+  Short-term schedules satisfy polygon and activity precedence, equipment
+  capacities scaled by the availability calendar, and exact mass, metal, and
+  period-total reconciliation against the input polygons and parent long-term
+  period; report tables sum to total scheduled tonnes, metal, and discounted
+  cash flow; and all plotting functions return `(fig, ax)` without error.
 
-## Open decisions
+## Decisions
 
-Each of the following open decisions will be settled by an interview with the
-author before its milestone starts:
+The owner settled the following architectural and algorithmic decisions on
+2026-11-19:
 
-1. **LP/MIP solver backend (before M1)**: decide whether to embed HiGHS as a
-   dependency, build an in-house simplex and branch-and-bound solver for master
-   and window subproblems, or support both behind a common solver trait.
-2. **How stockpile grade is modelled (before M3)**: confirm whether grade-binned
-   stockpiles with conservative edges and an optional successive-LP mixing pass
-   are the sole stockpile representation, or whether explicit parcel tracking or
-   alternative mixing modes are exposed.
-3. **Risk measure for stochastic schedules (before M5)**: choose between
-   expected discounted deviation penalties with geological-risk discounting, an
-   explicit lower-tail CVaR constraint or objective term on period cash flows or
-   feed targets, or both.
-4. **Time granularity of the short-term module (before M6)**: settle whether the
-   short-term scheduler operates on discrete calendar buckets (months, weeks,
-   shifts) or continuous event-driven timestamps with calendar availability.
+1. **In-house pure-Rust LP/MIP solver**: the LP and MIP solver is in-house only
+   (pure Rust, with no HiGHS or other C/C++ solver dependency).
+2. **Shared solver crates in `mineplanning`**: the shared solver building blocks
+   (precedence graph, Hochbaum pseudoflow maximum closure, simplex, and
+   branch-and-bound) live in the `mineplanning` workspace and are published as
+   Rust crates. `minescheduling` depends on them as Rust crates only, while the
+   `minescheduling` Python package remains standalone and exchanges data with
+   sibling Python packages through NumPy arrays.
+3. **Stockpile grade modelling**: each stockpile is modelled as fixed grade bins
+   with conservative bin-edge coefficients so the schedule model stays linear,
+   followed by an optional successive-LP mixing pass under perfect mixing,
+   reported as an approximation alongside the $\Delta V$ error bound.
+4. **Risk treatment in stochastic scheduling**: stochastic schedules maximize
+   expected discounted value minus deviation penalties on ore, grade, and metal
+   targets with geological-risk discounting, plus an optional lower-tail CVaR
+   term or constraint on period cash flow.
+5. **Short-term time model**: the short-term scheduler operates on discrete
+   calendar buckets (months, weeks, shifts) with an availability calendar,
+   nested within long-term periods so short-term totals reconcile exactly with
+   the long-term period.
 
 ## Performance
 
