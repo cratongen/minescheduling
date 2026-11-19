@@ -239,15 +239,15 @@ author before its milestone starts:
 1. **LP/MIP solver backend (before M1)**: decide whether to embed HiGHS as a
    dependency, build an in-house simplex and branch-and-bound solver for master
    and window subproblems, or support both behind a common solver trait.
-3. **How stockpile grade is modelled (before M3)**: confirm whether grade-binned
+2. **How stockpile grade is modelled (before M3)**: confirm whether grade-binned
    stockpiles with conservative edges and an optional successive-LP mixing pass
    are the sole stockpile representation, or whether explicit parcel tracking or
    alternative mixing modes are exposed.
-4. **Risk measure for stochastic schedules (before M5)**: choose between
+3. **Risk measure for stochastic schedules (before M5)**: choose between
    expected discounted deviation penalties with geological-risk discounting, an
    explicit lower-tail CVaR constraint or objective term on period cash flows or
    feed targets, or both.
-5. **Time granularity of the short-term module (before M6)**: settle whether the
+4. **Time granularity of the short-term module (before M6)**: settle whether the
    short-term scheduler operates on discrete calendar buckets (months, weeks,
    shifts) or continuous event-driven timestamps with calendar availability.
 
