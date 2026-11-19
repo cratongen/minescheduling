@@ -14,6 +14,7 @@ The first-stage extraction sequence $x_{i,t} = y_{i,t} - y_{i,t-1}$ is shared ac
 
 ```python
 from typing import Callable, Iterable, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from minescheduling import DestinationRule, Horizon, StockpileSpec
@@ -75,6 +76,7 @@ class StochasticScheduleResult:
     def resolved_penalties(self) -> dict[str, tuple[float, float]]: ...
     @property
     def warnings(self) -> list[tuple[int, str, str]]: ...
+    def to_table(self) -> mt.Table: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -90,6 +92,8 @@ def schedule_stochastic(
     destinations: Sequence[DestinationRule],
     target_rows: Sequence[TargetDeviationRow],
     *,
+    block_model: mt.BlockModel | mt.Grid | None = None,
+    density_column: str = "density",
     realizations: Mapping[str, NDArray[np.float64]] | None = None,  # shape (N, S)
     tonnes: NDArray[np.float64] | None = None,
     domains: NDArray[np.int32] | None = None,
@@ -102,6 +106,7 @@ def schedule_stochastic(
     bz_rel_tol: float = 1e-6,
     alpha_points: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
     window_periods: int = 2,
+    max_window_free_vars: int = 2000,
     exact_threshold_unit_periods: int = 2000,
     max_memory_bytes: int | None = None,
     seed: int = 42,
@@ -202,8 +207,9 @@ subject to:
    $$y_{i,t} - y_{j,t} \le 0 \quad \forall (i, j) \in \mathcal{E},\ \forall t; \qquad y_{i,t-1} - y_{i,t} \le 0 \quad \forall i, t; \qquad y_{i,T-1} \le 1$$
 2. **Second-stage surplus rows**:
    $$\sum_{i=0}^{N-1} q_{r,i,s} x_{i,t} - d^+_{r,t,s} \le U_{r,t} \quad \forall r, t, s$$
-3. **Second-stage shortfall rows (in non-negative BZ $\le$ form via $z_{r,t,s} = L_{r,t} - d^-_{r,t,s}$)**:
+3. **Second-stage shortfall rows (in non-negative BZ $\le$ form via $z_{r,t,s} = L_{r,t} - d^-_{r,t,s} \in [0, L_{r,t}]$)**:
    $$z_{r,t,s} - \sum_{i=0}^{N-1} q_{r,i,s} x_{i,t} \le 0, \qquad 0 \le z_{r,t,s} \le L_{r,t} \quad \forall r, t, s$$
+   where substituting $d^-_{r,t,s} = L_{r,t} - z_{r,t,s}$ into $\text{CF}_{t,s}$ contributes $+\gamma_t c^-_r (z_{r,t,s} - L_{r,t})$, so maximizing cash flow rewards increasing $z_{r,t,s}$ toward $L_{r,t}$ while keeping $(y \equiv 0, z \equiv 0)$ trivially LP-feasible.
 4. **Period cash-flow CVaR rows and optional floor $\varepsilon^{\text{cvar}}_t$**:
    $$\eta_t - \text{CF}_{t,s}(x, d^\pm) - u_{t,s} \le 0 \quad \forall t, s, \qquad \eta_t - \frac{1}{\alpha} \sum_{s=0}^{S-1} p_s u_{t,s} \ge \varepsilon^{\text{cvar}}_t$$
 
@@ -215,8 +221,9 @@ Iterate once through the realization chunks. Verify $\sum_{s=0}^{S-1} p_s = 1$ w
 #### Step 2: Block-Major Streamed Bienstock-Zuckerberg LP Relaxation
 All second-stage variables ($d^\pm_{r,t,s}, r^{(s)}_{k,j,d,t}, \eta_t, u_{t,s}$) are continuous and appear only in the side constraints and objective; the closure constraints involve $y_{i,t}$ alone.
 
-1. Dualize the surplus, shortfall, stockpile, and CVaR side constraints with dual multipliers $\mu^+_{r,t,s} \ge 0$, $\mu^-_{r,t,s} \ge 0$, and $\nu_{t,s} \ge 0$. Dual feasibility bounds the multipliers inside the penalty and CVaR risk envelopes:
-   $$0 \le \mu^\pm_{r,t,s} \le \left((1 - \lambda_{\text{cvar}}) p_s + \nu_{t,s}\right)\gamma_t c^\pm_r, \qquad 0 \le \nu_{t,s} \le \frac{\lambda_{\text{cvar}} p_s}{\alpha}, \qquad \sum_{s=0}^{S-1} \nu_{t,s} = \lambda_{\text{cvar}}$$
+1. Dualize the surplus, shortfall, stockpile, and CVaR side constraints with dual multipliers $\mu^+_{r,t,s} \ge 0$, $\mu^-_{r,t,s} \ge 0$, and $\nu_{t,s} \ge 0$. Dual feasibility bounds the multipliers inside the penalty and CVaR risk envelopes (with optional CVaR floor multiplier $\xi_t \ge 0$ when `floor_per_period` is active, replacing $\lambda_{\text{cvar}}$ by $\lambda_{\text{cvar}} + \xi_t$):
+   $$0 \le \mu^\pm_{r,t,s} \le \left((1 - \lambda_{\text{cvar}}) p_s + \nu_{t,s}\right)\gamma_t c^\pm_r, \qquad 0 \le \nu_{t,s} \le \frac{(\lambda_{\text{cvar}} + \xi_t) p_s}{\alpha}, \qquad \sum_{s=0}^{S-1} \nu_{t,s} = \lambda_{\text{cvar}} + \xi_t$$
+   To keep the restricted master LP compact for `mineplanning`'s pure-Rust simplex solver when $S = 50$ to $100$ realizations (where instantiating $R \cdot T \cdot S + T \cdot S \approx 3{,}000$ explicit scenario rows in every simplex solve would slow basis factorizations), the master solver uses L-shaped / Benders aggregation over the scenario subproblems: for any master candidate $\alpha$, each scenario's deviation $d^\pm_{r,t,s}$, period cash flow $\text{CF}_{t,s}$, Value-at-Risk quantile $\eta_t$, and dual multipliers $(\mu^\pm_{r,t,s}, \nu_{t,s})$ are evaluated directly in $O(S \log S + S R T)$ time and added as aggregate multi-cuts to the master LP of size $O(m + R T)$.
 2. **Single sequential pass over chunks**: To assemble the pricing node weights $w_{i,t}(\mu, \nu)$ and master partition aggregates for iteration `iter`:
    - Initialize $w_{i,t} = 0$ for $(i, t) \in \{0..N-1\} \times \{0..T-1\}$ and partition aggregates $Q_{k,r,t,s} = 0$ for cell $k \in \{0..m-1\}$.
    - Stream each chunk $C$ of $n_{\text{chunk}}$ blocks (`chunk_blocks = 8192`). Within the chunk, partition blocks across Rayon threads by fixed block index sub-ranges and accumulate across scenarios $s = 0..S-1$ in fixed deterministic index order:
@@ -228,7 +235,7 @@ All second-stage variables ($d^\pm_{r,t,s}, r^{(s)}_{k,j,d,t}, \eta_t, u_{t,s}$)
 
 #### Step 3: TopoSort Rounding and 2-Period Window Repair
 1. Round $y^{\text{LP}}_{i,t}$ at each $\beta \in \text{alpha\_points}$, evaluating the exact two-stage objective (including per-scenario deviations and period cash-flow CVaR) across all scenarios in a block-major pass, and keep the best schedule.
-2. Run single-block moves and 2-period window MIP repair (solved via `mineplanning`'s pure-Rust branch-and-bound solver). Because the partition aggregates of fixed outside-window blocks are accumulated once per window sweep, each window MIP evaluates in memory without re-streaming unchanged blocks.
+2. Run single-block moves and 2-period window MIP repair (solved via `mineplanning`'s pure-Rust branch-and-bound solver, restricting free binary variables per window to at most `max_window_free_vars = 2000` boundary blocks). Because the partition aggregates of fixed outside-window blocks are accumulated once per window sweep, each window MIP evaluates in memory without re-streaming unchanged blocks.
 
 ### 3.4 Complexity and Numerical Robustness Notes
 
@@ -307,9 +314,9 @@ Validation problems (performance numbers not measured):
 
 ### References
 
-- Boland, N., Dumitrescu, I., and Froyland, G. (2008). A multistage stochastic programming approach to open pit mine production scheduling with uncertain geology. Optimization Online preprint.
+- Boland, N., Dumitrescu, I., and Froyland, G. (2008). A multistage stochastic programming approach to open pit mine production scheduling with uncertain geology. Optimization Online preprint (2008/10/2123).
 - Dimitrakopoulos, R., and Ramazan, S. (2004). Uncertainty-based production scheduling in open pit mining. *SME Transactions*, 316, 106-112.
--Dimitrakopoulos, R. (2011). Stochastic optimization for strategic mine planning: A decade of developments. *Journal of Mining Science*, 47(2), 138-150.
+- Dimitrakopoulos, R. (2011). Stochastic optimization for strategic mine planning: A decade of developments. *Journal of Mining Science*, 47(2), 138-150.
 - Lamghari, A., and Dimitrakopoulos, R. (2012). A diversified Tabu search approach for the open-pit mine production scheduling problem with metal uncertainty. *European Journal of Operational Research*, 222(3), 642-652.
 - Montiel, L., and Dimitrakopoulos, R. (2015). Optimizing mining complexes with multiple processing and transportation alternatives: An uncertainty-based approach. *European Journal of Operational Research*, 247(1), 166-178.
 - Ramazan, S., and Dimitrakopoulos, R. (2013). Production scheduling with uncertain supply: a new solution to the open pit mining problem. *Optimization and Engineering*, 14(2), 361-380.
@@ -319,9 +326,9 @@ Validation problems (performance numbers not measured):
 ## 8. Risks and What is Deliberately Left Out
 
 ### Risks
-- **Master Problem Row Growth with Many Scenarios and Stockpile Bins**: With $S$ scenarios, $T$ periods, and $\sum_k J_k$ stockpile bins, second-stage side rows grow linearly with $S$. Mitigation: target rows without stockpile coupling collapse into active dual pricing weights in a single chunk pass, and the in-house dual simplex solver exploits the block-diagonal scenario structure of the deviation variables $d^\pm_{r,t,s}$ and $u_{t,s}$ via bounded-variable dual updates without instantiating dense $S \times S$ basis blocks.
+- **Master Problem Row Growth with Many Scenarios and Stockpile Bins**: With $S$ scenarios, $T$ periods, and $\sum_k J_k$ stockpile bins, second-stage side rows grow linearly with $S$. Mitigation: target rows without stockpile coupling collapse into active dual pricing weights in a single chunk pass, and the in-house dual simplex solver exploits the block-diagonal scenario structure of the deviation variables $d^\pm_{r,t,s}$ and $u_{t,s}$ via L-shaped / Benders multi-cut aggregation and bounded-variable dual updates without instantiating dense $S \times S$ basis blocks.
 
 ### Deliberately Left Out of M5
-- **Pre-computed EBV realization caches and int32 `rmult` truncation**: Excluded (Shield 2 in `03-stochastic-planning.md`); the solver always streams raw attributes in `float64` and evaluates destination recourse on the fly.
+- **Pre-computed EBV realization caches and int32 `rmult` truncation**: Excluded; the solver always streams raw attributes in `float64` and evaluates destination recourse on the fly.
 - **Inverse-CDF independent histogram sampling of block grades**: Excluded because independent per-block sampling destroys spatial correlation across adjacent SMU blocks.
 - **Genetic algorithms with fixed populations or hidden weights**: Excluded in favour of the BZ LP relaxation bound and Rockafellar-Uryasev CVaR formulation.

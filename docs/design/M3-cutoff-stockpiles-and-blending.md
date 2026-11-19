@@ -14,6 +14,7 @@ Milestone 3 expands open-pit strategic scheduling with three coupled capabilitie
 
 ```python
 from typing import Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from minescheduling import CapacityLimit, DestinationRule, Horizon
@@ -48,6 +49,7 @@ class LaneCutoffSchedule:
     def npv_lane_fixed_point(self) -> float: ...
     @property
     def npv_breakeven(self) -> float: ...
+    def to_table(self) -> mt.Table: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -101,6 +103,7 @@ class StockpileScheduleResult:
     def v_mix(self) -> float | None: ...
     @property
     def lp_upper_bound(self) -> float: ...
+    def to_table(self) -> mt.Table: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -115,9 +118,6 @@ def optimize_lane_cutoffs(
 ) -> LaneCutoffSchedule: ...
 
 def schedule_openpit_stockpiles_blending(
-    coords: NDArray[np.float64],
-    tonnes: NDArray[np.float64],
-    attributes: Mapping[str, NDArray[np.float64]],
     precedence_arcs: NDArray[np.uint32],
     horizon: Horizon,
     destinations: Sequence[DestinationRule],
@@ -125,10 +125,16 @@ def schedule_openpit_stockpiles_blending(
     capacities: Sequence[CapacityLimit],
     blending: Sequence[BlendingConstraint] = (),
     *,
+    block_model: mt.BlockModel | mt.Grid | None = None,
+    density_column: str = "density",
+    coords: NDArray[np.float64] | None = None,
+    tonnes: NDArray[np.float64] | None = None,
+    attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
     run_mixing_pass: bool = False,
     slp_max_iters: int = 50,
     slp_initial_trust_radius: float = 0.1,
     slp_rel_tol: float = 1e-6,
+    max_window_free_vars: int = 2000,
     seed: int = 42,
 ) -> StockpileScheduleResult: ...
 ```
@@ -182,15 +188,18 @@ At sequence position $R \in [0, R_{\text{tot}}]$ and candidate cut-off grade $g_
 - Binding rock extraction rate per period: $Q(g_c) = \min\left(M,\ \frac{H}{x(g_c)},\ \frac{K}{q(g_c)}\right)$
 
 #### Backward Bellman Equation for $V(R)$
-Because the opportunity cost $O_t = d \cdot V_t$ depends on all future cut-offs, a single forward pass with unrefreshed $V_t$ is stale. The engine first solves the 1D backward dynamic program over discretized remaining reserve $R$:
+Because the opportunity cost $O_t = d \cdot V_t$ depends on all future cut-offs, a single forward pass with unrefreshed $V_t$ is stale. The engine first solves the 1D backward dynamic program over discretized remaining reserve $R$. Let $\tau(R, g_c) = \min\left(1,\ \frac{R}{Q(g_c)}\right) \in (0, 1]$ be the duration in years required to exhaust the current step of $\min(R, Q(g_c))$ rock tonnes at extraction rate $Q(g_c)$, with exact fractional-period discount factor $(1 + d)^{-\tau(R, g_c)}$:
 
-$$V(R) = \max\left(0,\ \max_{g_c} \frac{\left( Q(g_c)\,[s\,q(g_c) - c\,x(g_c) - m] - F \right)\phi + V(R - \phi\,Q(g_c))}{1 + d}\right), \quad \phi = \min\left(1, \frac{R}{Q(g_c)}\right)$$
+$$V(R) = \max\left(0,\ \max_{g_c} \frac{\left( Q(g_c)\,[s\,q(g_c) - c\,x(g_c) - m] - F \right)\tau(R, g_c) + V(R - \tau(R, g_c)\,Q(g_c))}{(1 + d)^{\tau(R, g_c)}}\right)$$
 
 with boundary condition $V(0) = 0$. Using $V_t = V(R_t)$ at each period $t$, define total time cost $T_t = F + d \cdot V_t$ and evaluate Lane's three limiting and three balancing cut-offs (Lane 1964, 1988):
 
-$$g_m = \frac{c}{y s}, \qquad g_h = \frac{c + T_t / H}{y s}, \qquad g_k = \frac{c}{y(s - T_t / K)}$$
+$$g_m = \frac{c}{y s}, \qquad g_h = \frac{c + T_t / H}{y s}, \qquad g_k = \begin{cases} \dfrac{c}{y(s - T_t / K)} & \text{if } s > T_t / K \\ +\infty & \text{if } s \le T_t / K \end{cases}$$
 $$x(g_{mh}) = \frac{H}{M}, \qquad \bar g(g_{hk})\,y = \frac{K}{H}, \qquad x(g_{mk})\,\bar g(g_{mk})\,y = \frac{K}{M}$$
-$$g^*(t) = \operatorname{median}(g_m, g_{mh}, g_h, g_{hk}, g_k, g_{mk})$$
+$$G_{mh} = \operatorname{clamp}(g_{mh}, g_m, g_h), \qquad G_{hk} = \operatorname{clamp}(g_{hk}, g_h, g_k), \qquad G_{mk} = \operatorname{clamp}(g_{mk}, g_m, g_k)$$
+$$g^*(t) = \operatorname{median}(G_{mh}, G_{hk}, G_{mk})$$
+
+Notice the explicit guard on $g_k$ when $T_t / K \ge s$ (refining cannot cover time cost at any grade, so $g_k = +\infty$) and the pairwise clamping of the three candidate optima $(G_{mh}, G_{hk}, G_{mk})$ before taking the 3-value median (Lane 1988, Chapter 5).
 
 The engine also runs Lane's iterative forward-backward fixed point to convergence and reports both $V_{\text{DP}}$ and $V_{\text{Lane}}$ side by side.
 
@@ -206,7 +215,12 @@ $$\ell^q_{kj} = \min_{i \in \text{bin}(k,j)} g^q_i, \qquad u^q_{kj} = \max_{i \i
 If a bin contains zero eligible blocks, drop the empty bin and report it in provenance.
 
 #### Linear Variables, Cumulative Mass Balance, and Conservative Edge Rule
-Let $w_{i,d,t} \in [0, 1]$ be the fraction of block $i$ routed to destination $d$ in period $t$, and $r_{k,j,d,t} \ge 0$ be the tonnage reclaimed from bin $j$ of stockpile $k$ to processing destination $d$ in period $t$. Because Bienstock-Zuckerberg decomposition accepts only inequality side constraints, no explicit inventory variable or equality row is added. Instead, closing inventory is the linear expression:
+Let $y_{i,t} \in [0, 1]$ be the cumulative fraction of block $i$ extracted by period $t$ ($x_{i,t} = y_{i,t} - y_{i,t-1}$), $w_{i,d,t} \in [0, 1]$ be the fraction of block $i$ routed to destination $d \in \mathcal{D}(i)$ in period $t$ (where a block $i$ with primary grade $g^0_i$ is eligible for at most one fixed bin $j(i)$ per stockpile $k$, and $\sum_{d \in \mathcal{D}(i)} w_{i,d,t} = x_{i,t}$), and $r_{k,j,d,t} \ge 0$ be the tonnage reclaimed from bin $j$ of stockpile $k$ to processing destination $d$ in period $t$.
+
+In the Bienstock-Zuckerberg decomposition:
+- Given dual multipliers $\mu^*$ on the capacity, stockpile, and blending side constraints, the Lagrangian reduced value of routing unit $i$ to destination $d \in \mathcal{D}(i)$ in period $t$ is $\tilde v_{i,d,t}(\mu^*)$. Because $\sum_{d \in \mathcal{D}(i)} w_{i,d,t} = x_{i,t}$ with $w_{i,d,t} \ge 0$, optimal destination selection in the pricing subproblem sets $d^*_{i,t}(\mu^*) = \arg\max_{d \in \mathcal{D}(i)} \tilde v_{i,d,t}(\mu^*)$ for each $(i, t)$, reducing the pricing subproblem to a standard $N \cdot T$-node maximum-weight closure problem on $y_{i,t}$ solved by Hochbaum pseudoflow.
+- In the restricted master problem (RMP), each partition cell $P_m$ aggregates block extraction $\alpha_m$ and allows destination split variables $w_{m,d}$ across the eligible destinations of cell $P_m$, while the continuous reclaim variables $r_{k,j,d,t}$ ($K \cdot J \cdot |\mathcal{D}_{\text{proc}}| \cdot T$ variables total) live directly in the RMP solved by `mineplanning`'s in-house simplex solver.
+- Closing inventory is the linear expression:
 
 $$s_{k,j,t} = \sum_{\tau=0}^t \sum_{i \in \text{bin}(k,j)} M_i\, w_{i,\text{stock}_k,\tau} - \sum_{\tau=0}^t \sum_{d \in \mathcal{D}_{\text{proc}}} r_{k,j,d,\tau}$$
 
@@ -228,14 +242,16 @@ Because any convex combination of material inside $[\ell^q_{kj}, u^q_{kj}]$ rema
 $$0 \le V_{\text{true}}(P) - V_{\text{bin}}(P) \le \Delta V(P) = \sum_{t=0}^{T-1} \delta_t \sum_{k,j,d,q} |c_{q,d}|\, h^q_{kj}\, r_{k,j,d,t}$$
 
 #### Optional Successive-LP (SLP) Mixing Pass
-When `run_mixing_pass=True`:
+When `run_mixing_pass=True`, the extraction sequence $x_{i,t}$ from $P_{\text{bin}}$ is held fixed while destination routing and stockpile bin reclaims are refined over aggregate period-bin groups (keeping the SLP subproblem to $< 1{,}000$ variables and rows for the in-house simplex solver):
 
-1. Initialize $P^{(0)} = P_{\text{bin}}$ (the feasible grade-binned schedule), simulate forward perfect mixing inside each bin ($M_{kj,t}$ tonnes, $Q^q_{kj,t}$ attribute mass, mixed grade $\bar g^q_{kj,t} = Q^q_{kj,t} / M_{kj,t}$, falling back to conservative edge when $M_{kj,t} < 10^{-6}\text{ t}$), and set $V^{(0)} = V_{\text{true}}(P^{(0)})$ and trust radius $\Delta_{\text{trust}} = 0.1 \times H^{\max}$.
+1. Initialize $P^{(0)} = P_{\text{bin}}$ (the feasible grade-binned schedule), simulate forward perfect mixing inside each bin ($M_{kj,t}$ available pre-reclaim tonnes, $Q^q_{kj,t}$ pre-reclaim attribute mass, mixed grade $\bar g^q_{kj,t} = Q^q_{kj,t} / M_{kj,t}$, falling back to conservative edge when $M_{kj,t} < 10^{-6}\text{ t}$), and set $V^{(0)} = V_{\text{true}}(P^{(0)})$ and trust radius $\Delta_{\text{trust}} = 0.1 \times H^{\max}$.
 2. For iteration $\nu = 1, \dots, 50$:
-   - Linearize the bilinear reclaimed attribute mass $(Q^q_{kj,t} / M_{kj,t})\, r_{k,j,d,t}$ by first-order Taylor expansion around $(M^{(\nu-1)}, Q^{(\nu-1)}, r^{(\nu-1)})$.
-   - Add $L_\infty$ trust-region bounds $|r_{k,j,d,t} - r^{(\nu-1)}_{k,j,d,t}| \le \Delta_{\text{trust}}$ and solve the resulting LP with `mineplanning`'s pure-Rust simplex solver.
+   - Linearize the bilinear reclaimed attribute mass $f(M, Q, r) = (Q^q_{kj,t} / M_{kj,t})\, r_{k,j,d,t}$ by first-order Taylor expansion around $(M^{(\nu-1)}_{kj,t}, Q^{q,(\nu-1)}_{kj,t}, r^{(\nu-1)}_{k,j,d,t})$ with $\bar g^{q,(\nu-1)}_{kj,t} = Q^{q,(\nu-1)}_{kj,t} / M^{(\nu-1)}_{kj,t}$:
+     $$\widehat{Q}^{\text{rec},(\nu)}_{k,j,d,q,t} = \bar g^{q,(\nu-1)}_{kj,t}\, r_{k,j,d,t} + \frac{r^{(\nu-1)}_{k,j,d,t}}{M^{(\nu-1)}_{kj,t}} \left( Q^q_{kj,t} - \bar g^{q,(\nu-1)}_{kj,t}\, M_{kj,t} \right)$$
+     where pre-reclaim mass $M_{kj,t} = s_{k,j,t-1} + I_{k,j,t}$ and pre-reclaim attribute mass $Q^q_{kj,t} = Q^{\text{close},q}_{k,j,t-1} + Q^{\text{in},q}_{k,j,t}$ are linear functions of the period inflow and prior reclaim variables.
+   - Add $L_\infty$ trust-region bounds $|r_{k,j,d,t} - r^{(\nu-1)}_{k,j,d,t}| \le \Delta_{\text{trust}}$ and $|I_{k,j,t} - I^{(\nu-1)}_{k,j,t}| \le \Delta_{\text{trust}}$ and solve the resulting compact LP with `mineplanning`'s pure-Rust simplex solver.
    - Evaluate the candidate flow $P_{\text{cand}}$ under exact forward mixing. If $V_{\text{true}}(P_{\text{cand}}) > V^{(\nu-1)}$ and all true blending rows hold within $10^{-9}$, accept $P^{(\nu)} = P_{\text{cand}}$ and $V^{(\nu)} = V_{\text{true}}(P_{\text{cand}})$; otherwise halve $\Delta_{\text{trust}} \leftarrow \Delta_{\text{trust}} / 2$.
-   - Stop when relative gain $(V^{(\nu)} - V^{(\nu-1)}) / \max(1, |V^{(\nu-1)}|) < 10^{-6}$.
+   - Stop when relative gain $(V^{(\nu)} - V^{(\nu-1)}) / \max(1, |V^{(\nu-1)}|) < 10^{-6}$ or $\Delta_{\text{trust}} < 10^{-6} H^{\max}$.
 3. Guarantee: $V_{\text{mix}} \ge V_{\text{true}}(P_0) \ge V_{\text{bin}}$.
 
 ### 3.3 Complexity and Numerical Robustness Notes
@@ -310,22 +326,22 @@ Test file: `python/tests/test_m3_stockpiles_blending.py`.
 
 Validation instances (performance numbers not measured):
 
-- **MineLib PCPSP instances with blending and multi-destination routing**: `Marvin` (copper and gold grades, mill vs waste routing), `McLaughlin` ($2{,}140{,}342$ blocks), and synthetic multi-bin stockpile extensions of `Newman1` and `Zuck_small` following Bley et al. (2012) and Moreno et al. (2017).
+- **MineLib PCPSP instances with blending and multi-destination routing**: `Marvin` (copper and gold grades, mill vs waste routing), pit-restricted `McLaughlin` ($2{,}140{,}342$ blocks total, restricted to the ultimate-pit envelope so the time-expanded closure graph fits within a 30 GB RAM budget), and synthetic multi-bin stockpile extensions of `Newman1` and `Zuck_small` following Bley et al. (2012) and Moreno et al. (2017).
 
 ### References
 
 - Asad, M. W. A., and Topal, E. (2011). Net present value maximization model for optimum cut-off grade policy of open pit mining operations. *Journal of the Southern African Institute of Mining and Metallurgy*, 111(11), 741-750.
-- Bley, A., Boland, N., Froyland, G., and Zuckerberg, M. (2012). Solving mixed integer nonlinear programming problems for mine production planning with stockpiling. Optimization Online preprint (and *Computers & Operations Research* stockpile LP relaxation formulations).
+- Bley, A., Boland, N., Froyland, G., and Zuckerberg, M. (2012). Solving mixed integer nonlinear programming problems for mine production planning with stockpiling. Optimization Online preprint (2012/08/3579).
 - Dagdelen, K., and Kawahata, K. (2008). Value creation through strategic mine planning and cutoff-grade optimization. *Mining Engineering*, 60(1), 39-45.
 - Lane, K. F. (1964). Choosing the optimum cut-off grade. *Quarterly of the Colorado School of Mines*, 59(4), 811-829.
 - Lane, K. F. (1988). *The Economic Definition of Ore: Cut-Off Grades in Theory and Practice*. Mining Journal Books, London.
-- Moreno, E., Rezakhah, S., Newman, A., and Ferreira, F. (2017). Linear models for stockpiling in open-pit mine production scheduling problems. *European Journal of Operational Research*, 260(1), 212-221.
-- Rezakhah, S., Moreno, E., and Newman, A. (2020). Practical performance of an open-pit mine scheduling model considering blending and stockpiling. *Computers & Operations Research*, 115, 104638.
+- Moreno, E., Rezakhah, M., Newman, A., and Ferreira, F. (2017). Linear models for stockpiling in open-pit mine production scheduling problems. *European Journal of Operational Research*, 260(1), 212-221.
+- Rezakhah, M., Moreno, E., and Newman, A. (2020). Practical performance of an open-pit mine scheduling model considering blending and stockpiling. *Computers & Operations Research*, 115, 104638.
 
 ## 8. Risks and What is Deliberately Left Out
 
 ### Risks
-- **Bilinear Non-Convexity in the SLP Mixing Pass**: The successive-LP pass solves a local linear approximation of bilinear mixing $(Q/M)r$ and can converge to a stationary point depends on the initial trust region. Mitigation: the SLP starts from the certified feasible grade-binned schedule $P_0$, accepts a step only when exact forward simulation confirms both feasibility and objective gain, and always reports $V_{\text{bin}}$, $V_{\text{true}}(P_0)$, $\Delta V(P_0)$, and $V_{\text{mix}}$ as an explicit approximation breakdown.
+- **Bilinear Non-Convexity in the SLP Mixing Pass**: The successive-LP pass solves a local linear approximation of bilinear mixing $(Q/M)r$ and can converge to a stationary point that depends on the initial trust region. Mitigation: the SLP starts from the certified feasible grade-binned schedule $P_0$, accepts a step only when exact forward simulation confirms both feasibility and objective gain, and always reports $V_{\text{bin}}$, $V_{\text{true}}(P_0)$, $\Delta V(P_0)$, and $V_{\text{mix}}$ as an explicit approximation breakdown.
 
 ### Deliberately Left Out of M3
 - **Individual parcel tracking (FIFO/LIFO) inside the optimizer**: Excluded by the 2026-11-19 decision; conservative bin edges guarantee physical feasibility for any reclaim rule (FIFO, LIFO, or full mixing) while keeping the schedule linear.

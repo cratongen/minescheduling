@@ -4,7 +4,7 @@
 
 Milestone 4 unifies underground stope extraction, level development opening, backfill curing, multi-destination routing, grade-binned surface stockpiles, and plant head-grade blending into the multi-period strategic NPV optimizer. Whereas M2 schedules detailed development and stope activities along fixed extraction chains, M4 solves the strategic life-of-mine trade-off: deciding which levels to open in which years, when to extract primary and secondary stopes across multiple levels and lenses, and how to route extracted stope material through surface ROM stockpiles and processing plants to meet head-grade blending bounds.
 
-You pass the stope reserve table, level-access development segments and capital opening costs, primary/secondary shared faces, and curing lags from `mineplanning` as NumPy arrays, together with destinations, stockpiles, and blending rules from M3. The engine solves the full-horizon strategic LP relaxation via Bienstock-Zuckerberg decomposition coupled with `mineplanning`'s pure-Rust simplex solver, applies finish-to-start TopoSort rounding, and repairs the integer schedule with multi-period window branch-and-bound (or solves small multi-level instances to exact MIP optimality via `mineplanning`'s pure-Rust branch-and-bound solver).
+You pass the stope reserve table (`mt.Table` from `mineplanning` M4 `StopeSelectionResult.by_stope` or NumPy arrays), level-access development segments and capital opening costs (from `mineplanning` M6 `DevelopmentLayout` or `LevelOpeningSpec`), primary/secondary shared faces, and curing lags, together with destinations, stockpiles, and blending rules from M3. The engine solves the full-horizon strategic LP relaxation via Bienstock-Zuckerberg decomposition coupled with `mineplanning`'s pure-Rust simplex solver, applies finish-to-start TopoSort rounding, and repairs the integer schedule with multi-period window branch-and-bound (or solves small multi-level instances to exact MIP optimality via `mineplanning`'s pure-Rust branch-and-bound solver).
 
 ## 2. Python API and Usage Sketch
 
@@ -12,6 +12,7 @@ You pass the stope reserve table, level-access development segments and capital 
 
 ```python
 from typing import Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from minescheduling import (
@@ -29,7 +30,7 @@ class LevelOpeningSpec:
         level_id: NDArray[np.int32],
         capital_cost: NDArray[np.float64],
         access_metres: NDArray[np.float64],
-        predecessor_levels: NDArray[np.int32] | None = None,  # shape (E_lvl, 2)
+        predecessor_levels: NDArray[np.int32] | None = None,  # shape (E_lvl, 2): [succ_level, pred_level]
         max_levels_opened_per_period: int | None = None,
     ) -> None: ...
 
@@ -58,7 +59,7 @@ class UndergroundStrategicScheduleResult:
     def exact_optimal(self) -> bool: ...
     @property
     def column_names(self) -> tuple[str, ...]: ...
-    def to_table(self) -> dict[str, NDArray[np.float64]]: ...
+    def to_table(self) -> mt.Table: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -68,21 +69,23 @@ class UndergroundStrategicScheduleResult:
 
 def schedule_underground_strategic(
     horizon: Horizon,
-    stope_id: NDArray[np.uint32],
-    stope_coords: NDArray[np.float64],  # shape (M, 3) centroids
-    stope_level: NDArray[np.int32],
-    stope_tonnes: NDArray[np.float64],
-    stope_attributes: Mapping[str, NDArray[np.float64]],
-    stope_mining_cost_per_t: NDArray[np.float64],
-    stope_backfill_m3: NDArray[np.float64],
-    stope_backfill_cost_per_m3: NDArray[np.float64],
-    stope_cure_lag_periods: NDArray[np.uint16],
-    shared_stope_faces: NDArray[np.uint32],
-    vertical_stope_arcs: NDArray[np.uint32],
     levels: LevelOpeningSpec,
     destinations: Sequence[DestinationRule],
     capacities: UndergroundCapacity,
     *,
+    stope_table: mt.Table | None = None,
+    stope_id: NDArray[np.uint32] | None = None,
+    stope_coords: NDArray[np.float64] | None = None,  # shape (M, 3) centroids
+    stope_level: NDArray[np.int32] | None = None,
+    stope_tonnes: NDArray[np.float64] | None = None,
+    stope_attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
+    stope_mining_cost_per_t: NDArray[np.float64] | None = None,
+    stope_backfill_m3: NDArray[np.float64] | None = None,
+    stope_backfill_cost_per_m3: NDArray[np.float64] | None = None,
+    stope_cure_lag_periods: NDArray[np.uint16] | None = None,
+    stope_cure_lag_days: NDArray[np.float64] | None = None,
+    shared_stope_faces: NDArray[np.uint32] | None = None,
+    vertical_stope_arcs: NDArray[np.uint32] | None = None,
     stockpiles: Sequence[StockpileSpec] = (),
     blending: Sequence[BlendingConstraint] = (),
     stope_drive_metres: NDArray[np.float64] | None = None,
@@ -94,6 +97,7 @@ def schedule_underground_strategic(
     run_mixing_pass: bool = False,
     exact_threshold_stope_periods: int = 2000,
     window_periods: int = 2,
+    max_window_free_vars: int = 600,
     seed: int = 42,
 ) -> UndergroundStrategicScheduleResult: ...
 ```
@@ -165,9 +169,11 @@ $$\max \sum_{t=0}^{T-1} \delta_t \left[ \sum_{m=0}^{M-1} \sum_{d \in \mathcal{D}
 
 1. **Level-to-Level and Level-to-Stope Precedence**:
    $$Y_{\ell,t} \le Y_{\ell',t} \quad \forall (\ell, \ell') \in \mathcal{E}_{\text{lvl}}, \qquad W^{\text{prod}}_{m,t} \le Y_{\ell(m),t} \quad \forall m, t$$
+   where $(\ell, \ell') \in \mathcal{E}_{\text{lvl}}$ means level $\ell$ depends on predecessor level $\ell'$.
 2. **Stope Production-to-Backfill and Primary-to-Secondary Sequencing**:
-   $$c^{\text{prod}}_{m,t} \le W^{\text{prod}}_{m,t}, \qquad W^{\text{fill}}_{m,t} \le c^{\text{prod}}_{m,t}, \qquad c^{\text{fill}}_{m,t} \le W^{\text{fill}}_{m,t}$$
-   $$W^{\text{prod}}_{n,t} \le c^{\text{fill}}_{m,\,t - L_{\text{cure}}(m)} \quad \forall (m, n) \in \mathcal{E}_{\text{P5}} \cup \mathcal{E}_{\text{P6}}$$
+   $$c^{\text{prod}}_{m,t} \le W^{\text{prod}}_{m,t}, \qquad W^{\text{fill}}_{m,t} \le c^{\text{prod}}_{m,t-1}, \qquad c^{\text{fill}}_{m,t} \le W^{\text{fill}}_{m,t}$$
+   $$W^{\text{prod}}_{n,t} \le c^{\text{fill}}_{m,\,t - 1 - L_{\text{cure}}(m)} \quad \forall (n, m) \in \mathcal{E}_{\text{P5}} \cup \mathcal{E}_{\text{P6}}$$
+   where $(n, m) \in \mathcal{E}_{\text{P5}} \cup \mathcal{E}_{\text{P6}}$ means secondary/successor stope $n$ depends on primary/predecessor stope $m$, and the $-1 - L_{\text{cure}}(m)$ offset enforces strict finish-to-start separation ($t_{\text{start}}(n) \ge t_{\text{finish}}(\text{fill}_m) + 1 + L_{\text{cure}}(m)$).
 3. **Development, Hoisting, and Backfill Capacities**:
    $$\sum_{\ell=0}^{L-1} D^{\text{acc}}_\ell \Delta Y_{\ell,t} + \sum_{m=0}^{M-1} D^{\text{drv}}_m x_{m,t} \le U^{\text{dev}}_t$$
    $$\sum_{m=0}^{M-1} M_m x_{m,t} \le U^{\text{hoist}}_t, \qquad \sum_{m=0}^{M-1} V^{\text{fill}}_m \Delta W^{\text{fill}}_{m,t} \le U^{\text{fill}}_t$$
@@ -179,9 +185,9 @@ $$\max \sum_{t=0}^{T-1} \delta_t \left[ \sum_{m=0}^{M-1} \sum_{d \in \mathcal{D}
 ### 3.2 Step-by-Step Algorithm
 
 1. **Pre-Solve Validation and CPM Preprocessing**: Validate bipartite primary/secondary colouring across shared faces and run Tarjan's SCC cycle check on the combined level-and-stope graph. Compute CPM earliest completion periods $ES_\ell, ES_{p(m)}, ES_{b(m)}$ and fix unreachable early variables to zero.
-2. **BZ LP Relaxation over the Coupled Closure Graph**: In the LP relaxation, the precedence inequalities $c \le W \le Y$ and $W^{\text{prod}}_{n,t} \le c^{\text{fill}}_{m,t-L}$ form a directed closure DAG on the time-expanded nodes $(Y_{\ell,t}, W^{\text{prod}}_{m,t}, c^{\text{prod}}_{m,t}, W^{\text{fill}}_{m,t}, c^{\text{fill}}_{m,t})$. Dualize the periodic capacity, stockpile, concurrency, and blending side constraints into the BZ master problem (solved by `mineplanning`'s in-house simplex solver) and price the closure graph via Hochbaum pseudoflow to obtain certified upper bound $V_{\text{LP}}$.
+2. **BZ LP Relaxation over the Coupled Closure Graph**: In the LP relaxation, the precedence inequalities $c \le W \le Y$ and $W^{\text{prod}}_{n,t} \le c^{\text{fill}}_{m,t-1-L}$ form a directed closure DAG on the time-expanded nodes $(Y_{\ell,t}, W^{\text{prod}}_{m,t}, c^{\text{prod}}_{m,t}, W^{\text{fill}}_{m,t}, c^{\text{fill}}_{m,t})$. Dualize the periodic capacity, rate-cap, stockpile, concurrency, and blending side constraints into the BZ master problem (solved by `mineplanning`'s in-house simplex solver) and price the closure graph via Hochbaum pseudoflow to obtain certified upper bound $V_{\text{LP}}$.
 3. **Exact Small-Instance Branch-and-Bound**: When $M \cdot T \le \text{exact\_threshold\_stope\_periods}$ (default $2{,}000$), pass the complete formulation to `mineplanning`'s pure-Rust branch-and-bound solver (with clique inequalities on touching primary/secondary stopes and knapsack cover cuts on level capacities) to compute the exact MIP optimum.
-4. **TopoSort Finish-to-Start Rounding and $k$-Period Window Repair**: Above the exact threshold, order levels and stopes by expected completion time $\bar t$, round across $\beta \in \{0.1, \dots, 0.9\}$ enforcing integer level openings $Y_{\ell,t} \in \{0, 1\}$ and finish-to-start backfill cure lags, solve the destination/stockpile routing LP for fixed extraction, and run sliding 2-period window branch-and-bound repair. If `run_mixing_pass=True`, execute the M3 successive-LP mixing pass on the surface ROM stockpile bins.
+4. **TopoSort Finish-to-Start Rounding and $k$-Period Window Repair**: Above the exact threshold (for example $M = 500$ stopes over $T = 24$ periods, where $12{,}000$ stope-periods is too large for a monolithic in-house branch-and-bound solve), order levels and stopes by expected completion time $\bar t$, round across $\beta \in \{0.1, \dots, 0.9\}$ enforcing integer level openings $Y_{\ell,t} \in \{0, 1\}$ and finish-to-start backfill cure lags, solve the destination/stockpile routing LP for fixed extraction, and run sliding 2-period window branch-and-bound repair capped at `max_window_free_vars = 600` boundary binaries per window. If `run_mixing_pass=True`, execute the M3 successive-LP mixing pass on the surface ROM stockpile bins.
 
 ### 3.3 Complexity and Numerical Robustness Notes
 
@@ -251,21 +257,22 @@ Test file: `python/tests/test_m4_underground_strategic.py`.
 
 Validation instances (performance numbers not measured):
 
-- **Multi-level sublevel stoping and poly-metallic blending benchmark problems**: Trout (1995) 55-stope copper-lead-zinc schedule, Little, Knights, and Topal (2013) integrated stope and schedule test cases, and Carlyle and Eurek (2007) poly-metallic underground scheduling instances.
+- **Multi-level sublevel stoping and poly-metallic blending benchmark problems**: Trout (1995) 55-stope copper-lead-zinc schedule, Carlyle and Eaves (2001) Stillwater underground development and stope scheduling model, and Little, Knights, and Topal (2013) integrated stope and schedule test cases.
 
 ### References
 
-- Carlyle, W. M., and Eurek, K. (2007). Accommodating complex sequencing constraints in underground mine production scheduling. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 116(4), 183-190. (Venue details to verify).
+- Carlyle, W. M., and Eaves, B. C. (2001). Underground planning at Stillwater Mining Company. *Interfaces*, 31(4), 50-60.
 - Copland, T., and Nehring, M. (2016). Integrated optimization of stope boundary selection and scheduling for sublevel stoping operations. *Journal of the Southern African Institute of Mining and Metallurgy*, 116(12), 1135-1142.
 - Little, J., Knights, P., and Topal, E. (2013). Integrated optimization of underground mine design and scheduling. *Journal of the Southern African Institute of Mining and Metallurgy*, 113(10), 775-785.
 - Martinez, M. A., and Newman, A. M. (2011). A solution approach for optimizing long- and short-term production scheduling at LKAB's Kiruna mine. *European Journal of Operational Research*, 211(1), 184-197.
 - Nehring, M., Topal, E., and Knights, P. (2010). Dynamic short term production scheduling and machine allocation in underground mining using mathematical programming. *Mining Technology*, 119(4), 212-220.
+- Newman, A. M., Rubio, E., Caro, R., Weintraub, A., and Eurek, K. (2010). A review of operations research in mine planning. *Interfaces*, 40(3), 222-245.
 - Trout, L. P. (1995). Underground mine production scheduling using mixed integer programming. In *Proceedings of the 25th International Symposium on the Application of Computers and Operations Research in the Mineral Industries (APCOM 1995)*, pp. 395-400. Australasian Institute of Mining and Metallurgy.
 
 ## 8. Risks and What is Deliberately Left Out
 
 ### Risks
-- **Coupling Between Level Capital Costs and Stope Selection**: As documented in `06-underground-stopes-and-development.md` Section 1.6, a level's development cost can make an entire level sub-economic. Mitigation: `mineplanning` performs iterative level-cost feedback during stope selection, and `minescheduling` M4 includes explicit binary level-opening variables $Y_{\ell,t}$ so any level whose discounted cash flow cannot cover $C^{\text{lvl}}_\ell$ is deferred or dropped.
+- **Coupling Between Level Capital Costs and Stope Selection**: As documented in `mineplanning` `docs/design/M4-solver-conflict-graph-and-stope-selection.md` and `docs/design/M6-underground-development-and-dubins.md`, a level's development cost can make an entire level sub-economic. Mitigation: `mineplanning` performs iterative level-cost feedback during stope selection, and `minescheduling` M4 includes explicit binary level-opening variables $Y_{\ell,t}$ so any level whose discounted cash flow cannot cover $C^{\text{lvl}}_\ell$ is deferred or dropped.
 
 ### Deliberately Left Out of M4
 - **Dynamic stope boundary reshaping inside the scheduler**: Stope shapes and conflict-clique selection belong to `mineplanning` (M2/M4); `minescheduling` takes the selected stope set (or candidate scenario sets) as fixed geometric inputs.
