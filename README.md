@@ -311,6 +311,15 @@ The owner settled the following architectural and algorithmic decisions on
    nested within long-term periods so short-term totals reconcile exactly with
    the long-term period.
 
+**Design approval (2026-11-19).** The owner approved the design documents in
+`docs/design/` after the critical review in `docs/design/REVIEW.md`. The open
+points of that review are settled with its recommended answers: a hard bound
+that rounding cannot meet raises `InfeasibleSchedule` unless soft penalties are
+requested; curing lags in days round up to whole periods in strategic schedules;
+open-pit scheduling works at parent-block or SMU level and rejects unaggregated
+sub-blocks. Implementation may start from M1 once the solver crates exist in
+`mineplanning`.
+
 ## Performance
 
 No performance numbers are stated before the code exists. Every number reported
