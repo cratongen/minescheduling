@@ -5,7 +5,7 @@
 Reviewed all seven design documents in `docs/design/` (`00-architecture.md` and `M1` through `M6`), `README.md`, and `AGENTS.md` against:
 1. Web verification of every cited paper, book, and benchmark dataset (authors, year, title, journal/venue, volume, issue, pages, and technical claim).
 2. Mathematical and algorithmic soundness (variable definitions, constraints, recurrences, units, edge cases, complexity, realistic scale boundaries for the in-house pure-Rust solver stack, and acceptance test falsifiability).
-3. Family consistency with `mineplanning` (`/home/user/Projects/mineplanning`) and `minetypes` (`/home/user/Projects/cratongen/minetypes/docs/design/00-architecture.md`) plus the owner interview decisions of 2026-11-19.
+3. Family consistency with `mineplanning` (`../mineplanning`) and `minetypes` (`../minetypes/docs/design/00-architecture.md`) plus the owner interview decisions of 2026-11-19.
 
 ---
 

@@ -17,9 +17,9 @@ convention: `origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest, 3D
 arrays shaped `(nz, ny, nx)`) or raw NumPy arrays (from `boitata` or
 `orebodies`), pits, phases, stopes, and development networks as `mt.BlockModel`,
 `mt.Table`, `mt.Mesh`, `mt.Polylines`, or arrays from the sibling planning
-library (`/home/user/Projects/mineplanning`), and equally probable realizations
+library (`../mineplanning`), and equally probable realizations
 (continuous grades from `boitata` or `orebodies`, categorical domains from
-`transiograms` at `/home/user/Projects/transiograms`) for stochastic production
+`transiograms` at `../transiograms`) for stochastic production
 schedules. Operations are exposed as functions in `minescheduling` rather than
 methods on `minetypes` types, and period or activity summary reports return
 `mt.Table`. The primary user is the author for mine planning and resource work,

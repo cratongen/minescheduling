@@ -29,10 +29,10 @@ branch-and-bound), with no C or C++ solver dependency:
   assignments, bench-phase panels, underground stope reserve tables and solids,
   and development centrelines or segment tables enter as `mt.BlockModel`,
   `mt.Table`, `mt.Mesh`, `mt.Polylines`, or NumPy arrays from the sibling
-  planning library (`/home/user/Projects/mineplanning`).
+  planning library (`../mineplanning`).
 - **Equally probable realizations**: simulated grade realizations from `boitata`
   or `orebodies` and categorical lithology or facies realizations from
-  `transiograms` (`/home/user/Projects/transiograms`) enter as block-major
+  `transiograms` (`../transiograms`) enter as block-major
   arrays, `mt.BlockModel` columns, or chunked stores for stochastic production
   scheduling.
 
@@ -147,7 +147,7 @@ The Python package follows `boitata` and `minetypes` conventions:
 
 - **Pit and stope shape optimization**: ultimate pit shells, nested shells,
   pushback geometry, parametric pit design, and mineable stope shape generation
-  live in the sibling planning library (`/home/user/Projects/mineplanning`).
+  live in the sibling planning library (`../mineplanning`).
 - **Fleet dispatch and equipment simulation**: shift-level haulage simulation,
   truck-shovel queuing, and real-time dispatch are out of scope.
 - **Financial modelling beyond discounted cash flow**: corporate tax structures,
