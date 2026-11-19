@@ -1,16 +1,15 @@
-# <name> (working name: `mine-scheduling`)
+# minescheduling
 
 ## Purpose
 
-`<name>` (working name: `mine-scheduling`; final package, crate, and import
-alias names will be chosen later together with the sibling libraries) is a
+`minescheduling` is a
 Rust-core, Python-exposed library for open-pit and underground mine production
 scheduling, committed equally from the start. It is standalone with zero
 dependency on `boitata`. It accepts block models as NumPy arrays (from `boitata`
-or `curupira`), pits, phases, stopes, and development networks as arrays from the
-sibling planning library (`/home/user/Projects/mine-planning`), and equally
+or `orebodies`), pits, phases, stopes, and development networks as arrays from the
+sibling planning library (`/home/user/Projects/mineplanning`), and equally
 probable realizations (continuous grades from `boitata`, categorical domains from
-`varvite` at `/home/user/Projects/varvite`) for stochastic production schedules.
+`transiograms` at `/home/user/Projects/transiograms`) for stochastic production schedules.
 The primary user is the author for mine planning and resource work, and the
 package is published as open source under the MIT license.
 
@@ -36,7 +35,7 @@ mise run compat     # (planned) install check across pip, uv, pixi, and conda
 
 Planned repository layout (arrives in Milestone 1):
 
-- `crates/` - Rust workspace, directory `crates/<short>`, crate `<name>-<short>`:
+- `crates/` - Rust workspace, directory `crates/<short>`, crate `minescheduling-<short>`:
   - `core`: time horizons, periods, discount factors, precedence DAGs (with
     Tarjan cycle checks), destinations, economic evaluation functions, seeded RNG
     streams, memory budgets, and mass/metal balance checks.
@@ -57,8 +56,8 @@ Planned repository layout (arrives in Milestone 1):
   - `report`: period summaries (tonnes, grade, contained and recovered metal,
     discounted cash flow, stockpile inventories, LP gap).
   - `py`: `pyo3` (`abi3-py311`) bindings built with `maturin`.
-- `python/<name>/` - Python package imported as `import <name>` (`__init__.py`,
-  `_<name>.pyi` stub, `plot.py`, `datasets.py`, `checks.py`, `errors.py`,
+- `python/minescheduling/` - Python package imported as `import minescheduling` (`__init__.py`,
+  `_minescheduling.pyi` stub, `plot.py`, `datasets.py`, `checks.py`, `errors.py`,
   `_containers.py`).
 - `python/tests/` - pytest suite and property tests.
 - `examples/` - numbered script examples rendered into documentation.
@@ -79,9 +78,9 @@ Planned repository layout (arrives in Milestone 1):
   optional arguments, `.x`/`.y`/`.z` coordinate views and `.column_names` on
   spatial containers, `to_polars`/`to_pandas`/`to_pyarrow` on period and
   activity report tables, `to_json`/`from_json` and `copyreg` pickle support on
-  Rust types, `<name>.plot` functions accepting `ax=None` and returning
+  Rust types, `minescheduling.plot` functions accepting `ax=None` and returning
   `(fig, ax)`, `numpy` as the sole required runtime dependency, and `matplotlib`
-  gated behind `<name>[plot]`.
+  gated behind `minescheduling[plot]`.
 - Seeded, reproducible randomness everywhere: every stochastic or randomized
   heuristic takes an explicit integer `seed` and produces bit-identical output
   across runs.
@@ -122,9 +121,7 @@ Planned repository layout (arrives in Milestone 1):
 
 - Never add AI attribution or co-author trailers (`Co-Authored-By`, "Generated
   with Claude Code") to commits or PR descriptions.
-- Never fix a permanent package name, crate name, or import alias until the
-  naming decision is settled across the sibling libraries; use `<name>`.
-- Never add `boitata`, `varvite`, or the sibling planning library as a build or
+- Never add `boitata`, `transiograms`, or the sibling planning library as a build or
   runtime dependency; exchange data through NumPy arrays.
 - Never commit client data, proprietary mine schedules, or files over 1 MB.
 - Never introduce thread-count-dependent outputs, unseeded randomness, or

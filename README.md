@@ -1,28 +1,23 @@
-# <name> (working name: `mine-scheduling`)
+# minescheduling
 
-> **Working name notice:** `mine-scheduling` is a temporary working name only.
-> This charter does not fix a Python package name, Rust crate name, or import
-> alias; `<name>` marks every place where the final identifier will go once it
-> is chosen together with the sibling libraries.
-
-`<name>` is a Rust-core, Python-exposed library for mine production scheduling.
+`minescheduling` is a Rust-core, Python-exposed library for mine production scheduling.
 It covers open-pit and underground scheduling with equal commitment from the
 first milestone, and it has zero dependency on `boitata`.
 
 ## Ecosystem and data flow
 
-`<name>` is standalone and exchanges data with its sibling libraries through
+`minescheduling` is standalone and exchanges data with its sibling libraries through
 NumPy arrays:
 
 - **Block models**: block coordinates, tonnages, densities, and grades enter as
-  NumPy arrays from `boitata` or `curupira`.
+  NumPy arrays from `boitata` or `orebodies`.
 - **Pits, phases, stopes, and development**: ultimate pits, pushback phase
   assignments, bench-phase panels, underground stope shapes, and development
   centrelines or segments enter as arrays from the sibling planning library
-  (`/home/user/Projects/mine-planning`).
+  (`/home/user/Projects/mineplanning`).
 - **Equally probable realizations**: simulated grade realizations from `boitata`
-  and categorical lithology or facies realizations from `varvite`
-  (`/home/user/Projects/varvite`) enter as block-major arrays or chunked stores
+  and categorical lithology or facies realizations from `transiograms`
+  (`/home/user/Projects/transiograms`) enter as block-major arrays or chunked stores
   for stochastic production scheduling.
 
 ## Stack
@@ -32,7 +27,7 @@ NumPy arrays:
   using `rayon` for thread-count-independent parallelism.
 - **Python bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
 - **Runtime dependencies**: `numpy` is the only required runtime dependency.
-  `matplotlib` is an optional extra (`pip install "<name>[plot]"`).
+  `matplotlib` is an optional extra (`pip install "minescheduling[plot]"`).
 - **Tooling and testing**: `mise` for task execution and toolchain pinning, `uv`
   for Python environments, `proptest` for property-based invariants, `criterion`
   for benchmarks, and `mkdocs` for documentation.
@@ -41,7 +36,7 @@ NumPy arrays:
 
 The Python package follows `boitata`'s conventions:
 
-- Flat top-level exports under `import <name>`, with keyword-only optional
+- Flat top-level exports under `import minescheduling`, with keyword-only optional
   arguments and `.pyi` type stubs.
 - Spatial and tabular result containers expose `.coords` as a `(n, 3)` `float64`
   NumPy array where applicable, `.x`, `.y`, and `.z` 1D views, `.column_names`,
@@ -51,7 +46,7 @@ The Python package follows `boitata`'s conventions:
   serialization.
 - Errors inherit from a single base exception with `InvalidInput` and
   `MissingColumn` subclasses.
-- Plotting functions in `<name>.plot` accept `ax=None`, create a figure when
+- Plotting functions in `minescheduling.plot` accept `ax=None`, create a figure when
   `ax` is omitted, and return `(fig, ax)`.
 
 ## Committed scope
@@ -81,7 +76,7 @@ The Python package follows `boitata`'s conventions:
      deleterious attributes at each plant destination.
 4. **Stochastic scheduling over realizations**:
    - Two-stage stochastic integer programming over equally probable realizations
-     (continuous grades from `boitata`, categories from `varvite`) streamed in
+     (continuous grades from `boitata`, categories from `transiograms`) streamed in
      block-major chunks without holding an $N \times S$ matrix in memory.
    - First-stage extraction sequence shared across scenarios, with second-stage
      recourse destination routing, stockpile reclaim, and discounted surplus or
@@ -116,7 +111,7 @@ The Python package follows `boitata`'s conventions:
   destination, head grades, contained and recovered metal, stockpile inflows,
   reclaims, and closing balances, discounted cash flows, cumulative NPV, and LP
   optimality gaps.
-- Static `matplotlib` charts in `<name>.plot`: period tonnage and grade bars,
+- Static `matplotlib` charts in `minescheduling.plot`: period tonnage and grade bars,
   stockpile inventory profiles, cumulative NPV curves, and Gantt charts for
   underground development and stope schedules.
 
@@ -124,7 +119,7 @@ The Python package follows `boitata`'s conventions:
 
 - **Pit and stope shape optimization**: ultimate pit shells, nested shells,
   pushback geometry, parametric pit design, and mineable stope shape generation
-  live in the sibling planning library (`/home/user/Projects/mine-planning`).
+  live in the sibling planning library (`/home/user/Projects/mineplanning`).
 - **Fleet dispatch and equipment simulation**: shift-level haulage simulation,
   truck-shovel queuing, and real-time dispatch are out of scope.
 - **Financial modelling beyond discounted cash flow**: corporate tax structures,
@@ -205,7 +200,7 @@ worked example, and the runnable acceptance check below.
 ### M5: Two-stage stochastic production scheduling (open pit and underground)
 
 - **Scope**: implement block-major chunked streaming of attribute realizations
-  (grades from `boitata`, categories from `varvite`), per-scenario economic and
+  (grades from `boitata`, categories from `transiograms`), per-scenario economic and
   recourse destination evaluation, two-stage stochastic scheduling with
   geological-risk discounting on target deviations, and seeded thread-independent
   parallel evaluation across scenarios.
@@ -223,10 +218,10 @@ worked example, and the runnable acceptance check below.
 
 - **Scope**: implement short-term polygon and bench scheduling (monthly to
   weekly) with equipment rate limits and blend targets; build the unified period
-  reporting tables (`to_polars`, `to_pandas`, `to_pyarrow`) and `<name>.plot`
+  reporting tables (`to_polars`, `to_pandas`, `to_pyarrow`) and `minescheduling.plot`
   functions (period tonnage/grade charts, stockpile profiles, cash-flow curves,
   and underground Gantt charts); add end-to-end integration examples with
-  `boitata`, `varvite`, and the sibling planning library.
+  `boitata`, `transiograms`, and the sibling planning library.
 - **Acceptance check**:
   ```sh
   mise run verify && mise exec -- uv run --no-sync pytest python/tests/test_m6_shortterm_reports.py
@@ -241,10 +236,7 @@ worked example, and the runnable acceptance check below.
 Each of the following open decisions will be settled by an interview with the
 author before its milestone starts:
 
-1. **Final name (before M1)**: choose the final Python package name, Rust crate
-   prefix, and two-letter import alias to replace `<name>` and `mine-scheduling`,
-   coordinated with `mine-planning` and the existing libraries.
-2. **LP/MIP solver backend (before M1)**: decide whether to embed HiGHS as a
+1. **LP/MIP solver backend (before M1)**: decide whether to embed HiGHS as a
    dependency, build an in-house simplex and branch-and-bound solver for master
    and window subproblems, or support both behind a common solver trait.
 3. **How stockpile grade is modelled (before M3)**: confirm whether grade-binned
@@ -262,11 +254,11 @@ author before its milestone starts:
 ## Performance
 
 No performance numbers are stated before the code exists. Every number reported
-for `<name>` will come from a benchmark we run on the same machine and in the
+for `minescheduling` will come from a benchmark we run on the same machine and in the
 same session using `criterion` (Rust) and interleaved rounds reporting medians
 and machine load (Python).
 
-| Workload | Dataset | `<name>` | Baseline |
+| Workload | Dataset | `minescheduling` | Baseline |
 |---|---|---|---|
 | Strategic open-pit DBS LP relaxation (BZ) | 200k blocks, 15 periods, 3 capacities | not measured | not measured |
 | TopoSort rounding + 2-period window repair | 200k blocks, 15 periods | not measured | not measured |
