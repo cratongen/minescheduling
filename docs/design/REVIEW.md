@@ -5,7 +5,7 @@
 Reviewed all seven design documents in `docs/design/` (`00-architecture.md` and `M1` through `M6`), `README.md`, and `AGENTS.md` against:
 1. Web verification of every cited paper, book, and benchmark dataset (authors, year, title, journal/venue, volume, issue, pages, and technical claim).
 2. Mathematical and algorithmic soundness (variable definitions, constraints, recurrences, units, edge cases, complexity, realistic scale boundaries for the in-house pure-Rust solver stack, and acceptance test falsifiability).
-3. Family consistency with `mineplanning` (`../mineplanning`) and `minetypes` (`../minetypes/docs/design/00-architecture.md`) plus the owner interview decisions of 2026-11-19.
+3. Family consistency with `mineplanning` (`../mineplanning`), the family grid rule in `../minetypes/docs/design/00-architecture.md` section 3.3, and the owner interview decisions of 2026-11-19. Section 6 records the 2026-11-22 protocol decision.
 
 ---
 
@@ -44,12 +44,14 @@ Checked the in-house pure-Rust solver stack (`mineplanning-solver`: pseudoflow, 
 2. **MineLib `McLaughlin` ($2{,}140{,}342$ blocks, $73.1\text{M}$ arcs, $T = 20$ periods in `M3`)**: A 20-period time-expanded graph on the full 2.14M-block model has $42.8\text{M}$ nodes and $1.5\text{B}$ arcs ($\sim 37\text{ GB}$ at 24 B/arc), exceeding a 30 GB machine's 70% RAM budget. Documented in `00-architecture.md` and `M3` that `McLaughlin` must be restricted to its ultimate-pit block envelope before multi-period BZ scheduling.
 3. **Two-stage stochastic master LP on $50$ to $100$ realizations (`M5`)**: Instantiating $R \cdot T \cdot S + T \cdot S \approx 3{,}000$ explicit scenario rows in the simplex basis at every BZ iteration would bottleneck the in-house simplex solver. Specified L-shaped / Benders multi-cut aggregation in `00-architecture.md` and `M5` so per-scenario deviations $d^\pm_{r,t,s}$ and VaR quantiles $\eta_t$ are evaluated in closed form in $O(S \log S + S R T)$ time, keeping the master LP at $O(m + R T)$ rows.
 
-### 2.4 Consistency with `minetypes` and `mineplanning`
+### 2.4 Grid convention and sibling handoff (2026-11-19)
 
-Updated `README.md`, `AGENTS.md`, `00-architecture.md`, and `M1` through `M6` so that:
-- `minetypes` (`import minetypes as mt`, version range `>=0.1,<0.2`) is a required dependency at both the Rust and Python levels alongside `numpy`.
-- The canonical grid convention is documented identically to `minetypes/docs/design/00-architecture.md`: `origin = (x0, y0, z0)` at the **minimum corner** of cell `(0, 0, 0)`, linear index running $x$ fastest then $y$ then $z$ slowest ($p = i_x + n_x(i_y + n_y i_z)$), and 3D array views shaped `(nz, ny, nx)`.
-- Scheduling functions accept `mt.BlockModel`, `mt.Grid`, `mt.Table`, and `mt.Polylines` at zero copy (while keeping raw NumPy array arguments working), expose all operations as module-level functions in `minescheduling`, and return tabular period and activity reports as `mt.Table` (replacing the duplicate `PeriodReportTable` class in `M6`).
+The 2026-11-19 pass aligned the grid rule with `../minetypes/docs/design/00-architecture.md` section 3.3, and that rule stays:
+- `origin = (x0, y0, z0)` at the **minimum corner** of cell `(0, 0, 0)`, linear index running $x$ fastest then $y$ then $z$ slowest ($p = i_x + n_x(i_y + n_y i_z)$), and 3D array views shaped `(nz, ny, nx)`.
+- Scheduling functions stay module-level functions in `minescheduling`. Raw NumPy array arguments stay accepted.
+- Tabular period and activity reports are one `table` shape. `M6` no longer defines a separate `PeriodReportTable` class.
+
+Section 6 replaces the shared-container import from that pass with the protocol.
 
 ---
 
@@ -77,6 +79,23 @@ All references remaining in `docs/design/` were confirmed on the web. The one un
 2. **Converting underground curing lags from days (`mineplanning`) to discrete periods (`minescheduling`)**:
    - *Question*: `mineplanning` M4 stores `cure_lag_days: float64` on stope tables, whereas `minescheduling` M2/M4 operates on discrete periods of duration $\Delta_t$. When `cure_lag_days` is not an exact multiple of the period duration (for example a 14-day paste backfill cure lag in a monthly $\Delta_t = 30.44$-day schedule), should the period lag round up ($\lceil \text{days} / \text{period\_days} \rceil$) or allow intra-period fractional start after curing?
    - *Recommended answer*: **Round up to integer period lag $L_{\text{cure}} = \lceil \text{cure\_lag\_days} / (365.25 \cdot \Delta_t) \rceil$ in strategic/monthly schedules, and resolve exact day/shift lags in M6 short-term buckets**. Rounding up in coarse strategic periods is conservative for geotechnical safety and preserves the binary completion closure structure $W_{n,t} \le c_{m,t - 1 - L}$.
-3. **Sub-blocked `mt.BlockModel` precedence in open-pit DBS (`M1`)**:
-   - *Question*: `minetypes.BlockModel` supports `"regular"`, `"masked"`, and `"subblocked"` layouts. Should open-pit DBS in `minescheduling` M1 schedule sub-blocks directly on a sub-block precedence graph, or schedule at the parent-block / SMU level after regularizing sub-blocks in `boitata` / `mineplanning`?
-   - *Recommended answer*: **Schedule at the parent-block / SMU level (regular or masked `mt.BlockModel`, or parent-aggregated sub-blocks), and reject unaggregated sub-block models in `schedule_openpit_dbs` with a clear message pointing to SMU regularization or design-fraction weighting**. Sub-blocks along geological contacts represent geometry resolution rather than selective mining units (SMUs) and would explode the time-expanded graph with thin slivers below minimum mining width.
+3. **Sub-blocked `block_model` precedence in open-pit DBS (`M1`)**:
+   - *Question*: A `block_model` protocol object supports layouts `"regular"`, `"masked"`, and `"subblocked"`. Should open-pit DBS in `minescheduling` M1 schedule sub-blocks directly on a sub-block precedence graph, or schedule at the parent-block / SMU level after regularizing sub-blocks in `boitata` / `mineplanning`?
+   - *Recommended answer*: **Schedule at the parent-block / SMU level (layout `regular` or `masked`, or parent-aggregated sub-blocks), and reject an unaggregated `subblocked` layout in `schedule_openpit_dbs` with a clear message pointing to SMU regularization or design-fraction weighting**. Sub-blocks along geological contacts represent geometry resolution rather than selective mining units (SMUs) and would explode the time-expanded graph with thin slivers below minimum mining width. The owner took this answer on 2026-11-19. `00-architecture.md` section 4.2 records it.
+
+---
+
+## 6. Protocol handoff (2026-11-22)
+
+The owner decided on 2026-11-22 that libraries exchange data through the `__minetypes__` protocol (version 1), Arrow for tables, and plain NumPy. This entry updates `README.md`, `00-architecture.md`, and `M1` through `M6`.
+
+- `numpy` is the only required runtime dependency. `matplotlib` stays behind `minescheduling[plot]`.
+- Entry points accept an object whose `__minetypes__()` dict has an accepted `kind`, then raw C-contiguous NumPy arrays. Accepted kinds are `block_model`, `grid`, `table`, `mesh`, and `polylines`.
+- Schedule and report results produce kind `table` (`__minetypes__` and `__arrow_c_stream__`). `to_block_model` produces kind `block_model` and leaves the caller's object unchanged.
+- Grade and domain realizations enter as `block_model` protocol columns (one 1D column per scenario) or as block-major arrays of shape `(N, S)`, including chunked `(n_chunk, S)` stores.
+- The `pyo3` boundary reads those arrays with `PyReadonlyArray` and builds its own views.
+- Rust depends on `mineplanning-core` and `mineplanning-solver`. Python does not import the `mineplanning` package.
+- The 2026-11-19 grid rule stays. `origin` is the minimum corner of cell `(0, 0, 0)`, the linear index runs $x$ fastest, and 3D views have shape `(nz, ny, nx)`. A CRS or length-unit clash raises `InvalidInput` and names the key.
+- Open-pit DBS schedules parent blocks or SMUs and rejects an unaggregated `subblocked` layout.
+
+`AGENTS.md` is local. This entry does not change it.

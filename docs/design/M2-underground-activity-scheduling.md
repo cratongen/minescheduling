@@ -2,7 +2,7 @@
 
 ## 1. Purpose and User-Facing Workflow
 
-Milestone 2 delivers underground activity and stope sequencing. You pass in selected stope shapes and reserves (from `mineplanning` M4 `StopeSelectionResult.by_stope` as an `mt.Table` or NumPy arrays) and 3D decline, level access, and footwall ore drive development segments (from `mineplanning` M6 `DevelopmentLayout.segments` as an `mt.Table`, `mt.Polylines`, or NumPy arrays), together with a first-match advance and production rate table, per-stope backfill curing lags, and period resource capacities (development jumbo metres, hoisting/mill ore tonnes, backfill plant cubic metres, and maximum active stopes per level).
+Milestone 2 delivers underground activity and stope sequencing. You pass in selected stope shapes and reserves (from `mineplanning` M4 `StopeSelectionResult.by_stope` as a `table` protocol object or NumPy arrays) and 3D decline, level access, and footwall ore drive development segments (from `mineplanning` M6 `DevelopmentLayout.segments` as a `table` or `polylines` protocol object, or NumPy arrays), together with a first-match advance and production rate table, per-stope backfill curing lags, and period resource capacities (development jumbo metres, hoisting/mill ore tonnes, backfill plant cubic metres, and maximum active stopes per level).
 
 The engine builds the complete finish-to-start activity network (rules P1 through P6), assigns or validates primary and secondary stope sequences across touching faces via bipartite two-colouring (rejecting odd cycles with a clear diagnostic), validates the full network for cycles using Tarjan's strongly connected components check, and schedules all activities across discrete periods using the shared Bienstock-Zuckerberg LP relaxation with completion binaries, finish-to-start rounding repair, and critical-path (CPM) forward/backward verification.
 
@@ -11,10 +11,12 @@ The engine builds the complete finish-to-start activity network (rules P1 throug
 ### 2.1 Signatures
 
 ```python
-from typing import Mapping, Sequence
-import minetypes as mt
+from typing import Mapping, Protocol, Sequence
 import numpy as np
 from numpy.typing import NDArray
+
+class ProtocolObject(Protocol):
+    def __minetypes__(self) -> dict: ...
 from minescheduling import Horizon
 
 class RateEntry:
@@ -64,7 +66,8 @@ class UndergroundActivityScheduleResult:
     def gap_rel(self) -> float: ...
     @property
     def column_names(self) -> tuple[str, ...]: ...
-    def to_table(self) -> mt.Table: ...
+    def __minetypes__(self) -> dict: ...  # kind "table"
+    def __arrow_c_stream__(self) -> object: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -84,8 +87,8 @@ def schedule_underground_activities(
     rate_table: Sequence[RateEntry],
     capacities: UndergroundCapacity,
     *,
-    dev_table: mt.Table | None = None,
-    stope_table: mt.Table | None = None,
+    dev_table: ProtocolObject | None = None,  # kind "table" or "polylines"
+    stope_table: ProtocolObject | None = None,  # kind "table"
     precedence_arcs: NDArray[np.uint32] | None = None,  # combined (E_ug, 2) from mineplanning.DevelopmentLayout
     dev_segment_id: NDArray[np.uint32] | None = None,
     dev_kind: NDArray[np.uint8] | None = None,  # 0=Decline, 1=LevelAccess, 2=OreDrive
@@ -96,7 +99,7 @@ def schedule_underground_activities(
     stope_id: NDArray[np.uint32] | None = None,
     stope_level: NDArray[np.int32] | None = None,
     stope_tonnes: NDArray[np.float64] | None = None,
-    stope_attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
+    stope_attributes: Mapping[str, NDArray[np.float64]] | ProtocolObject | None = None,  # arrays, or kind "table"
     stope_net_value: NDArray[np.float64] | None = None,
     stope_backfill_m3: NDArray[np.float64] | None = None,
     stope_backfill_cost: NDArray[np.float64] | None = None,

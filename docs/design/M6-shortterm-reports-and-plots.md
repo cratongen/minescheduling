@@ -5,7 +5,7 @@
 Milestone 6 completes the operational and reporting layer of `minescheduling` with three deliverables:
 
 1. **Nested discrete-bucket short-term scheduling**: Per the 2026-11-19 decision, the short-term scheduler operates on discrete calendar buckets (months, weeks, shifts) equipped with an equipment and plant availability calendar. Because it uses the same discrete-period mathematical machinery as the long-term scheduler, short-term plans nest inside and reconcile exactly with the parent long-term strategic period: short-term bucket durations sum to the parent period duration, and short-term extracted tonnages, destination deliveries, and stockpile flows reconcile with the long-term period targets. It supports both open-pit grade-control polygons / bench blocks (with dig-line precedence and shovel/plant rate capacities) and underground short-term development and stope buckets.
-2. **Unified reporting tables (`crates/report`)**: Generates period-by-period summary tables as `minetypes.Table` (`mt.Table`: mined rock tonnes, ore tonnes by destination, head grades, contained and recovered metal, stockpile inflows, reclaims, and closing bin balances, discounted cash flows, cumulative NPV, and LP optimality gap) and activity Gantt tables (`mt.Table`), with zero-copy or dictionary conversions to `polars`, `pandas`, and `pyarrow`.
+2. **Unified reporting tables (`crates/report`)**: Generates period-by-period summary tables as protocol kind `table` (mined rock tonnes, ore tonnes by destination, head grades, contained and recovered metal, stockpile inflows, reclaims, and closing bin balances, discounted cash flows, cumulative NPV, and LP optimality gap) and activity Gantt tables of the same kind, with Arrow exports to `polars`, `pandas`, and `pyarrow`.
 3. **Static `matplotlib` visualization (`minescheduling.plot`)**: Plotting functions accepting `ax=None` and returning `(fig, ax)` for period tonnage and head-grade bar/line charts, stockpile bin inventory profiles, cumulative NPV and cash-flow curves (with stochastic P10/P50/P90 and CVaR bands), and underground development/stope Gantt charts.
 
 ## 2. Python API and Usage Sketch
@@ -13,10 +13,12 @@ Milestone 6 completes the operational and reporting layer of `minescheduling` wi
 ### 2.1 Signatures
 
 ```python
-from typing import Mapping, Sequence
-import minetypes as mt
+from typing import Mapping, Protocol, Sequence
 import numpy as np
 from numpy.typing import NDArray
+
+class ProtocolObject(Protocol):
+    def __minetypes__(self) -> dict: ...
 from minescheduling import BlendingConstraint, DestinationRule, StockpileSpec
 
 class AvailabilityCalendar:
@@ -82,7 +84,8 @@ class ShortTermScheduleResult:
     def gap_abs(self) -> float: ...
     @property
     def gap_rel(self) -> float: ...
-    def to_table(self) -> mt.Table: ...
+    def __minetypes__(self) -> dict: ...  # kind "table"
+    def __arrow_c_stream__(self) -> object: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -96,11 +99,11 @@ def schedule_shortterm(
     destinations: Sequence[DestinationRule],
     equipment_limits: Sequence[EquipmentRateLimit],
     *,
-    block_model: mt.BlockModel | mt.Grid | None = None,
-    polygons_table: mt.Table | None = None,
+    block_model: ProtocolObject | None = None,  # kind "block_model" or "grid"
+    polygons_table: ProtocolObject | None = None,  # kind "table"
     coords: NDArray[np.float64] | None = None,
     tonnes: NDArray[np.float64] | None = None,
-    attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
+    attributes: Mapping[str, NDArray[np.float64]] | ProtocolObject | None = None,  # arrays, or kind "table"
     blending: Sequence[BlendingConstraint] = (),
     stockpiles: Sequence[StockpileSpec] = (),
     parent_targets: Sequence[ParentPeriodTarget] = (),
@@ -112,18 +115,18 @@ def schedule_shortterm(
 
 def summarize_period_schedule(
     schedule: object,  # OpenPitScheduleResult | StockpileScheduleResult | UndergroundStrategicScheduleResult | ShortTermScheduleResult
-) -> mt.Table: ...
+) -> ProtocolObject: ...  # kind "table"
 
 # python/minescheduling/plot.py
 def plot_period_tonnage_grade(
-    report: mt.Table,
+    report: ProtocolObject,  # kind "table"
     *,
     grade_attribute: str | None = None,
     ax: object | None = None,
 ) -> tuple[object, object]: ...
 
 def plot_stockpile_inventory(
-    report: mt.Table,
+    report: ProtocolObject,  # kind "table"
     *,
     stockpile_name: str | None = None,
     by_bin: bool = True,
@@ -131,7 +134,7 @@ def plot_stockpile_inventory(
 ) -> tuple[object, object]: ...
 
 def plot_cumulative_npv(
-    report: mt.Table,
+    report: ProtocolObject,  # kind "table"
     *,
     show_lp_bound: bool = True,
     ax: object | None = None,
@@ -232,7 +235,7 @@ Let $p \in \{0, \dots, P-1\}$ index short-term extraction units (grade-control p
 1. **Pre-Solve Availability and Reconciliation Feasibility Check**: Run Tarjan's SCC cycle check on $\mathcal{E}_{\text{st}}$. For each parent period $t$, check that $\sum_{b \in \mathcal{B}_t} U_{e,b} \ge \sum_{p:\,\tau(p)=t} M_p$ before solving. Fix $y_{p,b} = 0$ for all $b < \min \mathcal{B}_{\tau(p)}$ and $y_{p,b} = 1$ for all $b \ge \max \mathcal{B}_{\tau(p)}$.
 2. **Bienstock-Zuckerberg LP Relaxation on the Bucket-Expanded Graph**: Because the bucket model has the exact same mathematical structure as the long-term PCPSP, solve the LP relaxation via the shared BZ engine in `minescheduling-core` (pricing on the bucket-expanded closure graph with Hochbaum pseudoflow and solving the master LP with `mineplanning`'s pure-Rust simplex solver).
 3. **TopoSort Bucket Rounding and Window MIP Repair**: Round to discrete buckets (or solve directly via `mineplanning`'s pure-Rust branch-and-bound solver when active polygon-buckets $\le 2{,}000$), followed by sliding 2-bucket window branch-and-bound repair capped at `max_window_free_vars = 400` active boundary polygon-buckets per window.
-4. **Report Aggregation**: `minescheduling_report::summarize` aggregates block/polygon/stope flows into structured columnar arrays, wraps them in an immutable `mt.Table` with units preserved, verifies the mass and metal balance invariant per bucket and per parent period, and computes cumulative cash flows and optimality gaps.
+4. **Report Aggregation**: `minescheduling_report::summarize` aggregates block/polygon/stope flows into structured columnar arrays, returns an immutable protocol object of kind `table` with units preserved, verifies the mass and metal balance invariant per bucket and per parent period, and computes cumulative cash flows and optimality gaps.
 
 ### 3.3 Complexity and Numerical Robustness Notes
 
@@ -286,15 +289,15 @@ crates/
 │       ├── reconciliation.rs # Parent-period window clamping and reconciliation checks
 │       └── scheduler.rs      # Short-term polygon/bench/activity BZ + B&B driver
 ├── report/
-│   ├── Cargo.toml            # depends on minescheduling-core, minetypes
+│   ├── Cargo.toml            # depends on minescheduling-core
 │   └── src/
 │       ├── lib.rs
-│       ├── table.rs          # mt.Table period summary column builders, balance check
+│       ├── table.rs          # period summary column builders, balance check
 │       └── gantt.rs          # Underground activity Gantt table builder
 └── py/
     └── src/
         ├── shortterm.rs      # pyo3 bindings for schedule_shortterm
-        └── report.rs         # pyo3 bindings returning mt.Table
+        └── report.rs         # pyo3 bindings returning a table protocol object
 python/minescheduling/
 ├── __init__.py
 ├── _minescheduling.pyi
@@ -315,14 +318,14 @@ Test file: `python/tests/test_m6_shortterm_reports.py`.
    - Set $\alpha_{3,\text{shovel}} = 0.0$ in bucket 3 and verify zero tonnes are mined in bucket 3.
    - Set $\alpha_{b,\text{shovel}} = 0.05$ across all buckets of Year 0 under `strict_reconciliation=True` and verify `schedule_shortterm` raises `InfeasibleSchedule` naming `"shovel_fleet"`, parent period `0`, required tonnage, and available capacity.
 3. **Report Table Conversions and Conservation (`test_report_tables_and_dataframe_exports`, `seed=42`)**:
-   - Verify `summarize_period_schedule` returns an `mt.Table` that exports matching tables via `.to_dict()`, `.to_polars()`, `.to_pandas()`, and `.to_pyarrow()`, and verify `mt.write` / `mt.read` (`.mtz`), `to_json()` / `from_json()`, and `pickle.dumps()` / `pickle.loads()` round-trip identically.
+   - Verify `summarize_period_schedule` returns an object whose `__minetypes__()` dict has `"protocol": 1` and `"kind": "table"`, that those columns match `.to_polars()`, `.to_pandas()`, and `.to_pyarrow()`, and that `to_json()` / `from_json()` and `pickle.dumps()` / `pickle.loads()` round-trip.
 4. **Matplotlib Plotting Contract (`test_plot_functions_return_fig_ax`, `seed=42`)**:
    - Call `plot_period_tonnage_grade`, `plot_stockpile_inventory`, `plot_cumulative_npv`, and `plot_underground_gantt` both with `ax=None` and with a pre-created `matplotlib.axes.Axes`. Verify each returns `(fig, ax)` without error and creates the expected artists.
 5. **Per-Bucket and Per-Period Mass and Metal Balance (`test_m6_mass_and_metal_balance`)**:
    - For every bucket $b \in \{0, \dots, B-1\}$ and every parent period $t \in \{0, \dots, T-1\}$, assert:
      $$\sum_{p=0}^{P-1} M_p x_{p,b} = \sum_{d \in \mathcal{D}} M_{d,b} \le U_{\text{mine},b} + 10^{-9}$$
      $$\sum_{b \in \mathcal{B}_t} \sum_{p=0}^{P-1} M_p x_{p,b} = M^{\text{LT}}_t, \qquad \sum_{b \in \mathcal{B}_t} \sum_{p=0}^{P-1} M_p g^q_p x_{p,b} = Q^{\text{LT}}_{q,t}$$
-     and verify that the `mt.Table` report column sums equal total scheduled rock tonnes, ore tonnes, contained metal, recovered metal, closing stockpile inventory, and discounted NPV within relative tolerance $10^{-9}$.
+     and verify that the `table` protocol columns sum to total scheduled rock tonnes, ore tonnes, contained metal, recovered metal, closing stockpile inventory, and discounted NPV within relative tolerance $10^{-9}$.
 
 ## 7. Published Benchmark Problems and References
 

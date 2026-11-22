@@ -7,15 +7,14 @@
 The library obeys three boundary rules set on 2026-11-19:
 
 1. **In-house pure-Rust solver stack shared from `mineplanning`**: `minescheduling` links zero C or C++ solver libraries (no HiGHS, no COIN-OR, no GLPK). The low-level optimization engines (directed acyclic precedence graph with Tarjan cycle detection, Hochbaum pseudoflow maximum-weight closure, revised dual/primal simplex, and LP-based branch-and-bound) live in the `mineplanning` Rust workspace (`mineplanning-core` and `mineplanning-solver`) and are published as pure-Rust crates. `minescheduling` depends on those crates at the Cargo level.
-2. **Required `minetypes` dependency and function-based API**: At the Python level, `minescheduling` requires `minetypes` (`import minetypes as mt`, version range `>=0.1,<0.2`) and `numpy` (with `matplotlib` as an optional `minescheduling[plot]` extra). At the Rust level, it links the `minetypes` layout crate (`BlockModelView`, `Grid`, `Geometry`, `TableView`, `PolylinesView`). Block models, grids, meshes, strings, and tables are `minetypes` containers (`mt.BlockModel`, `mt.Grid`, `mt.Mesh`, `mt.Polylines`, `mt.Table`) read at zero copy via `PyReadonlyArray::as_slice()`, while raw C-contiguous NumPy arrays remain accepted at every boundary. Because `minetypes` types are shared across all eight libraries in the `cratongen` family, all scheduling and reporting operations are exposed as top-level functions in `minescheduling` rather than methods on `minetypes` classes.
-3. **No cross-sibling Python runtime coupling**: The compiled Python wheel (`minescheduling._minescheduling`, built with `pyo3` using `abi3-py311` and `maturin`) bundles the compiled Rust code into a single binary extension and never imports `boitata`, `orebodies`, `transiograms`, `wireframes`, or the `mineplanning` Python package at runtime. (`orebodies` is used only as a development dependency for seeded examples and tests.)
+2. **Protocol handoff and function API**: `numpy` is the only required Python runtime dependency. `matplotlib` is the optional extra `minescheduling[plot]`. Callers pass an object that implements `__minetypes__` (protocol version 1) or raw C-contiguous NumPy arrays. Accepted kinds are `block_model`, `grid`, `table`, `mesh`, and `polylines`. The `pyo3` boundary reads those arrays with `PyReadonlyArray::as_slice()` and builds its own views. Scheduling and reporting operations are top-level functions in `minescheduling`. Results produce kind `table` through `__minetypes__` and `__arrow_c_stream__`.
+3. **No cross-sibling Python runtime coupling**: The compiled Python wheel (`minescheduling._minescheduling`, built with `pyo3` using `abi3-py311` and `maturin`) bundles the compiled Rust code into a single binary extension. Its required runtime package is `numpy`. It does not import `boitata`, `orebodies`, `transiograms`, `wireframes`, or the `mineplanning` Python package. (`orebodies` is a development extra for seeded examples and tests.)
 
 ## 2. Crate Graph and Responsibilities
 
-The Cargo workspace under `crates/` contains seven crates, each named `minescheduling-<short>`, and imports `minetypes` plus the solver crates from `mineplanning`:
+The Cargo workspace under `crates/` contains seven crates, each named `minescheduling-<short>`. It depends on the solver crates from `mineplanning`:
 
 ```
-  minetypes (Geometry, Grid, BlockModelView, TableView, PolylinesView, CRS/unit guards)
   mineplanning-core (EconomicModel, Destination, CutoffPolicy, MemoryBudget, RNG)
   mineplanning-solver (PrecedenceGraph, Tarjan SCC, Hochbaum pseudoflow,
                        SimplexSolver, BranchAndBoundSolver)
@@ -108,48 +107,51 @@ All core Rust types are immutable value structs or validated builders that seria
 
 - `BlockSchedule`: Stores extraction fractions $x_{i,t} \in [0, 1]$ and destination routing fractions $w_{i,d,t} \in [0, 1]$ in sparse or dense row-major format, integer rounded periods `period: Vec<Option<u16>>` (`None` for unmined), stockpile bin reclaims $r_{k,j,d,t} \ge 0$, derived closing bin inventories $s_{k,j,t} \ge 0$, objective value (NPV), Bienstock-Zuckerberg LP upper bound $V_{\text{LP}}$, absolute and relative optimality gap, and a `Provenance` record echoing all solver parameters and seeds.
 
-## 4. `minetypes` Contract, Grid Convention, and Sibling Interoperability
+## 4. Protocol Handoff, Grid Convention, and Sibling Interoperability
 
-All Python entry points accept `minetypes` containers (`mt.BlockModel`, `mt.Grid`, `mt.Table`, `mt.Polylines`, `mt.Mesh`) directly at zero copy via `PyReadonlyArray::as_slice()`, as well as raw C-contiguous NumPy `ndarray` buffers (`PyReadonlyArray1`, `PyReadonlyArray2`, `PyReadonlyArray3`). Non-contiguous slices are rejected with `InvalidInput` or copied explicitly at the boundary if `allow_copy=True` is passed. All operations are exposed as top-level functions in `minescheduling` rather than methods on `minetypes` classes, and tabular reports return `mt.Table`.
+Every Python entry point accepts, in order, a `minescheduling` result, then any object whose `__minetypes__()` dict has an accepted kind, then raw C-contiguous NumPy arrays (`PyReadonlyArray1`, `PyReadonlyArray2`, `PyReadonlyArray3`). The call checks dtype, shape, and contiguity, and it does not mutate the caller's arrays. A non-contiguous slice raises `InvalidInput`, or is copied at the boundary when `allow_copy=True`. Operations are top-level functions. Tabular reports produce protocol kind `table` and `__arrow_c_stream__`.
 
-### 4.1 Canonical Grid and Block-Model Convention (`minetypes`)
+`__minetypes__` returns a plain dict. Every dict carries `protocol` (int, `1`; a higher major version raises `InvalidInput`), `kind`, `columns` (1D arrays, one row per element), `units`, `categories`, `crs`, and `length_unit`. Kind-specific keys are the stored fields of that kind: a `grid` carries `origin`, `size`, `count`, and `rotation`; a `block_model` adds `layout` of `regular`, `masked` (`index`), or `subblocked` (`parent`, `offset`, `scale`); a `mesh` carries `coords` `(V, 3)` float64 and `triangles` `(F, 3)` uint32; a `polylines` object carries `coords`, `part_offsets`, `feature_offsets`, and `closed`. A producer returns its stored arrays as read-only views and does not build coordinates that the grid already implies.
 
-Every grid and block model in `minescheduling` follows the family-wide `minetypes` convention:
+### 4.1 Canonical Grid and Block-Model Convention
+
+Every grid and block model in `minescheduling` follows the family protocol rule:
 - **`origin = (x0, y0, z0)` is the minimum corner of cell `(0, 0, 0)`** in world coordinates (the pivot point about which `rotation = (azimuth, dip, rake)` is applied). The centroid of parent cell $(i_x, i_y, i_z)$ sits at fractional offset $(0.5, 0.5, 0.5)$:
   $$\mathbf{c}(i_x, i_y, i_z) = \mathbf{o} + \mathbf{F}^{\mathsf{T}} \begin{bmatrix} (i_x + 0.5)\Delta x \\ (i_y + 0.5)\Delta y \\ (i_z + 0.5)\Delta z \end{bmatrix}$$
 - **Cell count tuple is `count = (nx, ny, nz)`** and **cell size tuple is `size = (dx, dy, dz)`**.
 - **1D linear cell index runs $x$ fastest, then $y$, then $z$ slowest**:
   $$p(i_x, i_y, i_z) = i_x + n_x (i_y + n_y i_z) = (i_z n_y + i_y) n_x + i_x, \qquad 0 \le p < N = n_x n_y n_z$$
-- **3D C-contiguous NumPy array views have shape `(nz, ny, nx)`**, so 1D `(N,)` attribute arrays in $x$-fastest order reshape to `(nz, ny, nx)` (`model.array(name)`) and back at zero copy.
-- **Missing values**: `NaN` for `float64`/`float32` continuous attributes, `-1` for `int32`/`int64` category or index codes, with zero separate validity mask arrays. Air or unmined blocks in regular grids carry `density == 0.0` (or `NaN`) or are omitted via `"masked"` `mt.BlockModel` (`index: uint64[N]`).
-- **CRS and unit checks**: When an `mt.BlockModel` or `mt.Table` carries `crs`, `length_unit`, or column `units`, `minescheduling` checks compatibility via `mt.same_crs` and `mt.same_length_unit` (raising `mt.CrsMismatchError` or `mt.UnitMismatchError` on mismatch) and propagates units to output `mt.Table` reports.
+- **3D C-contiguous NumPy array views have shape `(nz, ny, nx)`**, so 1D `(N,)` attribute arrays in $x$-fastest order reshape to `(nz, ny, nx)` and back with the same memory.
+- **Missing values**: `NaN` for `float64`/`float32` continuous attributes, `-1` for `int32`/`int64` category or index codes, with zero separate validity mask arrays. Air or unmined blocks in regular grids carry `density == 0.0` (or `NaN`) or are omitted via layout `"masked"` (`index` of dtype uint64, length $N$).
+- **CRS and unit checks**: When a `block_model`, `grid`, or `table` carries `crs`, `length_unit`, or column `units`, `minescheduling` compares the labels and copies them onto output `table` reports. A clash raises `InvalidInput` and names the key (`crs` or `length_unit`). The library does not convert CRS or units.
 
 ### 4.2 Inputs from `boitata` and `orebodies`
 
-- **Block model**: `block_model: mt.BlockModel | mt.Grid | None = None` (regular, masked, or sub-blocked, reading `block_model.coords`, `block_model.volumes`, `block_model["density"]`, and grade columns from `block_model.attributes` at zero copy), or raw arrays:
+- **Block model**: `block_model` is any object whose `__minetypes__()` kind is `block_model` or `grid` (layout `regular`, `masked`, or `subblocked`). The scheduler reads geometry from `origin`, `size`, `count`, and `rotation`, and it reads `density` and grade columns from `columns`, as read-only views. Raw arrays remain accepted:
   - `coords: NDArray[np.float64]` of shape `(N, 3)` with columns `[x, y, z]` representing block centroids in metres.
   - `tonnes: NDArray[np.float64]` of shape `(N,)` in metric tonnes ($t_i \ge 0$), or `density: NDArray[np.float64]` of shape `(N,)` in $\text{t/m}^3$ paired with `block_volume: float | NDArray[np.float64]`.
-  - `attributes: Mapping[str, NDArray[np.float64]] | mt.Table`, mapping each attribute name (for example `"cu_pct"`, `"au_gpt"`, `"as_ppm"`) to a 1D `float64` array of shape `(N,)` (or 3D `(nz, ny, nx)` view on a regular grid).
-- **Simulated grade realizations**: Streamed or passed in block-major layout as `realizations: Mapping[str, NDArray[np.float64]]` of `(N, S)` arrays (or `(N, S, A)` / chunked `(n_chunk, S)` via `RealizationChunk`), where $N$ is block count, $S$ is realization count, and $A$ is attribute count.
+  - `attributes: Mapping[str, NDArray[np.float64]]` or a protocol object of kind `table`, mapping each attribute name (for example `"cu_pct"`, `"au_gpt"`, `"as_ppm"`) to a 1D `float64` array of shape `(N,)` (or a 3D `(nz, ny, nx)` view on a regular grid).
+- **Open-pit direct block scheduling** accepts layout `regular` or `masked`, and a `subblocked` model only after the caller has aggregated it to parent blocks or SMUs. An unaggregated `subblocked` model raises `InvalidInput` and names `layout`.
+- **Simulated grade realizations**: one 1D column per scenario on the `block_model` protocol object, or a block-major `realizations: Mapping[str, NDArray[np.float64]]` of shape `(N, S)` (chunked `(n_chunk, S)` via `RealizationChunk`). $N$ is the block count and $S$ is the realization count. The solver streams those arrays and does not allocate an $N \times S$ matrix for the whole attribute set at once when the caller supplies chunks.
 
 ### 4.3 Inputs from `transiograms`
 
-- **Categorical domain realizations**: `domain_realizations: NDArray[np.int32]` of shape `(N, S)` or chunked `(n_chunk, S)` (with optional `mt.Categories` metadata, where `-1` denotes missing/air) containing integer lithology, facies, or alteration codes simulated by Markov chains, T-PROGS, or Markov chain random fields. Used by the economic function to select domain-dependent recoveries, processing costs, or destination eligibility per scenario.
+- **Categorical domain realizations**: one `int32` column per scenario on the `block_model` protocol object (`categories` names the codes; `-1` is missing or air), or `domain_realizations: NDArray[np.int32]` of shape `(N, S)` or chunked `(n_chunk, S)`. The economic function uses the codes to select domain-dependent recoveries, processing costs, or destination eligibility per scenario.
 
 ### 4.4 Handoff from `mineplanning`
 
-`mineplanning` and `minescheduling` exchange `minetypes` objects (`mt.BlockModel`, `mt.Table`, `mt.Mesh`, `mt.Polylines`) and C-contiguous NumPy arrays with matching column names and conventions:
+`mineplanning` and `minescheduling` exchange `__minetypes__` objects (kinds `block_model`, `table`, `mesh`, `polylines`) and C-contiguous NumPy arrays with matching column names and the grid rule above. Python does not import the other package. Rust depends on `mineplanning-core` and `mineplanning-solver`.
 
 - **Precedence arcs**: `precedence_arcs: NDArray[np.uint32]` of shape `(E, 2)` from `mineplanning.PrecedenceGraph.arcs`, where row `[i, j]` (`[from_block, to_predecessor]`) states that unit `i` depends on predecessor `j` ($y_{i,t} \le y_{j,t}$ in cumulative extraction). Zero-based indexing in `[0, N)`.
-- **Ultimate pit, nested shells, and pushback phases**: `PitResult.mask` (`bool_` of shape `(N,)`), `NestedShellsResult.shell_of_block` (`int32` of shape `(N,)`), and `PushbackResult.phase_of_block` (`int32` of shape `(N,)` where `-1` indicates blocks outside all phases and `0..K-1` indicates pushback phase index), plus `PushbackResult.by_panel` (`mt.Table` of bench-phase panels) or stored directly as columns on `mt.BlockModel`.
+- **Ultimate pit, nested shells, and pushback phases**: `PitResult.mask` (`bool_` of shape `(N,)`), `NestedShellsResult.shell_of_block` (`int32` of shape `(N,)`), and `PushbackResult.phase_of_block` (`int32` of shape `(N,)` where `-1` indicates blocks outside all phases and `0..K-1` indicates pushback phase index), plus `PushbackResult.by_panel` (kind `table`, bench-phase panels) or the same columns stored on a `block_model`.
 - **Design inclusion fractions**: `DesignedPit.block_fractions` (`float64` of shape `(N,)` with values $f_i \in [0, 1]$ from `mineplanning` M7 shell-versus-design reconciliation computed via `wireframes` solid-block clipping), scaling each block's tonnage and metal to the designed pit solid.
 - **Underground stope selection and reserves (`mineplanning` M4 `StopeSelectionResult`)**:
-  - `stope_table: mt.Table` (from `StopeSelectionResult.by_stope`, or passed as parallel 1D arrays of length $M$): `stope_id` (`int64`/`uint32`), `level` (`int32`), `tonnes` (`float64`), grade columns, `value` (`float64`), `backfill_m3` (`float64`), `cure_lag_days` (`float64`) or `cure_lag_periods` (`uint16`), and optional `primary` (`bool_`).
+  - `stope_table` of kind `table` (from `StopeSelectionResult.by_stope`, or passed as parallel 1D arrays of length $M$): `stope_id` (`int64`/`uint32`), `level` (`int32`), `tonnes` (`float64`), grade columns, `value` (`float64`), `backfill_m3` (`float64`), `cure_lag_days` (`float64`) or `cure_lag_periods` (`uint16`), and optional `primary` (`bool_`).
   - `shared_stope_faces: NDArray[np.uint32]` of shape `(F, 2)` listing touching stope pairs $(m, n)$ with $d_{mn} = 0$ in `fill` mode (extracted from `mineplanning` M4 `ConflictGraph` / touching boundary check).
-  - `stope_solids: Sequence[mt.Mesh] | None` (optional 3D closed stope meshes from `StopeSelectionResult.to_solids()`).
+  - `stope_solids`: a sequence of kind `mesh`, or omitted (closed stope meshes from `StopeSelectionResult.to_solids()`).
 - **Underground development layout (`mineplanning` M6 `DevelopmentLayout`)**:
-  - `dev_segments: mt.Table` (from `DevelopmentLayout.segments`, or passed as parallel 1D arrays of length $D$): `segment_id` (`int64`/`uint32`), `kind` (`int32` category code or `uint8`: `0 = Decline`, `1 = LevelAccess`, `2 = OreDrive`), `level` (`int32`), `from_node` (`int64`), `to_node` (`int64`), `length_m` (`float64`), `target_stope_id` (`int64`, `-1` for non-stope segments).
-  - `precedence_arcs: NDArray[np.uint32]` of shape `(E_ug, 2)` from `DevelopmentLayout.precedence_arcs` (or split into `dev_precedence_arcs` and `dev_to_stope_arcs`), plus `level_opening_costs: dict[int, float]` from `DevelopmentLayout.level_opening_costs` and centrelines as `mt.Polylines` from `DevelopmentLayout.to_polylines()`.
+  - `dev_segments` of kind `table` (from `DevelopmentLayout.segments`, or passed as parallel 1D arrays of length $D$): `segment_id` (`int64`/`uint32`), `kind` (`int32` category code or `uint8`: `0 = Decline`, `1 = LevelAccess`, `2 = OreDrive`), `level` (`int32`), `from_node` (`int64`), `to_node` (`int64`), `length_m` (`float64`), `target_stope_id` (`int64`, `-1` for non-stope segments).
+  - `precedence_arcs: NDArray[np.uint32]` of shape `(E_ug, 2)` from `DevelopmentLayout.precedence_arcs` (or split into `dev_precedence_arcs` and `dev_to_stope_arcs`), plus `level_opening_costs: dict[int, float]` from `DevelopmentLayout.level_opening_costs` and centrelines as kind `polylines` from `DevelopmentLayout.to_polylines()`.
 
 ## 5. Error Hierarchy
 
@@ -158,7 +160,7 @@ All Rust crates return `Result<T, SchedulingError>`, which maps in `crates/py` t
 | Python Exception | Rust Variant | Trigger Condition |
 |---|---|---|
 | `MineschedulingError` | (base class) | Catch-all base class for the package. |
-| `InvalidInput` | `SchedulingError::InvalidInput(String)` | Array shape mismatch, non-finite values (`NaN`, `Inf`), negative tonnages or capacities, precedence arc index out of `[0, N)`, cycle detected by Tarjan SCC (message lists the cycle nodes), $\sum_s p_s \ne 1$, $W_{pb} < W_m$, or memory estimate exceeding the RAM budget. |
+| `InvalidInput` | `SchedulingError::InvalidInput(String)` | Array shape mismatch, non-finite values (`NaN`, `Inf`), negative tonnages or capacities, precedence arc index out of `[0, N)`, cycle detected by Tarjan SCC (message lists the cycle nodes), $\sum_s p_s \ne 1$, $W_{pb} < W_m$, a CRS or length-unit label clash (the message names `crs` or `length_unit`), an unsupported `__minetypes__` major version, or memory estimate exceeding the RAM budget. |
 | `MissingColumn` | `SchedulingError::MissingColumn(String)` | Required attribute column absent from the input dictionary or table, or rate filter matching no entry in the underground rate table. |
 | `InfeasibleSchedule` | `SchedulingError::InfeasibleSchedule { period: u16, row: String, violation: f64 }` | Hard capacity, head-grade blending, or finish-to-start precedence constraint remains violated after TopoSort rounding and local-search repair, or phase clustering bounds $[L, U]$ admit no $K$-partition. |
 | `SolverError` | `SchedulingError::SolverError(String)` | Numerical breakdown in the in-house simplex basis factorization after reinversion, or branch-and-bound termination with no feasible integer solution when hard rows are present. |

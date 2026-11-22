@@ -4,17 +4,19 @@
 
 Milestone 4 unifies underground stope extraction, level development opening, backfill curing, multi-destination routing, grade-binned surface stockpiles, and plant head-grade blending into the multi-period strategic NPV optimizer. Whereas M2 schedules detailed development and stope activities along fixed extraction chains, M4 solves the strategic life-of-mine trade-off: deciding which levels to open in which years, when to extract primary and secondary stopes across multiple levels and lenses, and how to route extracted stope material through surface ROM stockpiles and processing plants to meet head-grade blending bounds.
 
-You pass the stope reserve table (`mt.Table` from `mineplanning` M4 `StopeSelectionResult.by_stope` or NumPy arrays), level-access development segments and capital opening costs (from `mineplanning` M6 `DevelopmentLayout` or `LevelOpeningSpec`), primary/secondary shared faces, and curing lags, together with destinations, stockpiles, and blending rules from M3. The engine solves the full-horizon strategic LP relaxation via Bienstock-Zuckerberg decomposition coupled with `mineplanning`'s pure-Rust simplex solver, applies finish-to-start TopoSort rounding, and repairs the integer schedule with multi-period window branch-and-bound (or solves small multi-level instances to exact MIP optimality via `mineplanning`'s pure-Rust branch-and-bound solver).
+You pass the stope reserve table (a `table` protocol object from `mineplanning` M4 `StopeSelectionResult.by_stope`, or NumPy arrays), level-access development segments and capital opening costs (from `mineplanning` M6 `DevelopmentLayout` or `LevelOpeningSpec`), primary/secondary shared faces, and curing lags, together with destinations, stockpiles, and blending rules from M3. The engine solves the full-horizon strategic LP relaxation via Bienstock-Zuckerberg decomposition coupled with `mineplanning`'s pure-Rust simplex solver, applies finish-to-start TopoSort rounding, and repairs the integer schedule with multi-period window branch-and-bound (or solves small multi-level instances to exact MIP optimality via `mineplanning`'s pure-Rust branch-and-bound solver).
 
 ## 2. Python API and Usage Sketch
 
 ### 2.1 Signatures
 
 ```python
-from typing import Mapping, Sequence
-import minetypes as mt
+from typing import Mapping, Protocol, Sequence
 import numpy as np
 from numpy.typing import NDArray
+
+class ProtocolObject(Protocol):
+    def __minetypes__(self) -> dict: ...
 from minescheduling import (
     BlendingConstraint,
     DestinationRule,
@@ -59,7 +61,8 @@ class UndergroundStrategicScheduleResult:
     def exact_optimal(self) -> bool: ...
     @property
     def column_names(self) -> tuple[str, ...]: ...
-    def to_table(self) -> mt.Table: ...
+    def __minetypes__(self) -> dict: ...  # kind "table"
+    def __arrow_c_stream__(self) -> object: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -73,12 +76,12 @@ def schedule_underground_strategic(
     destinations: Sequence[DestinationRule],
     capacities: UndergroundCapacity,
     *,
-    stope_table: mt.Table | None = None,
+    stope_table: ProtocolObject | None = None,  # kind "table"
     stope_id: NDArray[np.uint32] | None = None,
     stope_coords: NDArray[np.float64] | None = None,  # shape (M, 3) centroids
     stope_level: NDArray[np.int32] | None = None,
     stope_tonnes: NDArray[np.float64] | None = None,
-    stope_attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
+    stope_attributes: Mapping[str, NDArray[np.float64]] | ProtocolObject | None = None,  # arrays, or kind "table"
     stope_mining_cost_per_t: NDArray[np.float64] | None = None,
     stope_backfill_m3: NDArray[np.float64] | None = None,
     stope_backfill_cost_per_m3: NDArray[np.float64] | None = None,

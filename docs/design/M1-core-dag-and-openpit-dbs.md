@@ -2,19 +2,21 @@
 
 ## 1. Purpose and User-Facing Workflow
 
-Milestone 1 builds the foundation of `minescheduling`: the Rust workspace, `pyo3` bindings, `mise` tasks, time horizon and discounting engine, mass and metal balance verifier, and the strategic open-pit scheduler. It connects to `minetypes` (`import minetypes as mt`) for spatial and tabular containers and to the pure-Rust solver crates published by `mineplanning` (`mineplanning-core` and `mineplanning-solver`: precedence DAG with Tarjan cycle detection, Hochbaum pseudoflow maximum-weight closure, revised simplex, and branch-and-bound) with zero C or C++ solver dependencies.
+Milestone 1 builds the foundation of `minescheduling`: the Rust workspace, `pyo3` bindings, `mise` tasks, time horizon and discounting engine, mass and metal balance verifier, and the strategic open-pit scheduler. Spatial and tabular inputs arrive through the `__minetypes__` protocol or as raw NumPy arrays. The milestone links the pure-Rust solver crates published by `mineplanning` (`mineplanning-core` and `mineplanning-solver`: precedence DAG with Tarjan cycle detection, Hochbaum pseudoflow maximum-weight closure, revised simplex, and branch-and-bound) with zero C or C++ solver dependencies.
 
-In a strategic open-pit workflow, you take an `mt.BlockModel` or `mt.Grid` (or raw coordinate, tonnage, and grade NumPy arrays from `boitata` or `orebodies`, following the canonical `minetypes` grid convention: `origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest, 3D arrays shaped `(nz, ny, nx)`) and a transitively reduced slope-precedence arc array (from `mineplanning`), define the multi-period horizon, discount rate, economic destination function, and period mining and processing capacities, and call the module-level function `ms.schedule_openpit_dbs(...)`. The engine solves the full-horizon Linear Programming (LP) relaxation by Bienstock-Zuckerberg (BZ) decomposition, rounds the fractional cumulative schedule via TopoSort threshold rounding, and refines integer period assignments with 2-period window local search solved by the in-house branch-and-bound solver. From the fractional LP solution, you can also generate schedule-driven pushback phases (via expected extraction time $\bar t_b$, 1D dynamic-programming clustering, and morphological minimum-width deferral) and schedule phase-bench panels.
+In a strategic open-pit workflow, you take a `block_model` or `grid` protocol object (or raw coordinate, tonnage, and grade NumPy arrays from `boitata` or `orebodies`; `origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest, 3D arrays shaped `(nz, ny, nx)`) and a transitively reduced slope-precedence arc array (from `mineplanning`), define the multi-period horizon, discount rate, economic destination function, and period mining and processing capacities, and call the module-level function `ms.schedule_openpit_dbs(...)`. The engine solves the full-horizon Linear Programming (LP) relaxation by Bienstock-Zuckerberg (BZ) decomposition, rounds the fractional cumulative schedule via TopoSort threshold rounding, and refines integer period assignments with 2-period window local search solved by the in-house branch-and-bound solver. From the fractional LP solution, you can also generate schedule-driven pushback phases (via expected extraction time $\bar t_b$, 1D dynamic-programming clustering, and morphological minimum-width deferral) and schedule phase-bench panels.
 
 ## 2. Python API and Usage Sketch
 
 ### 2.1 Signatures
 
 ```python
-from typing import Mapping, Sequence
-import minetypes as mt
+from typing import Mapping, Protocol, Sequence
 import numpy as np
 from numpy.typing import NDArray
+
+class ProtocolObject(Protocol):
+    def __minetypes__(self) -> dict: ...
 
 class Horizon:
     def __init__(
@@ -80,8 +82,9 @@ class OpenPitScheduleResult:
     def gap_rel(self) -> float: ...
     @property
     def column_names(self) -> tuple[str, ...]: ...
-    def to_table(self) -> mt.Table: ...
-    def to_block_model(self, base: mt.BlockModel | mt.Grid) -> mt.BlockModel: ...
+    def __minetypes__(self) -> dict: ...  # kind "table"
+    def __arrow_c_stream__(self) -> object: ...
+    def to_block_model(self, base: ProtocolObject) -> dict: ...  # kind "block_model"; leaves base unchanged
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -111,11 +114,11 @@ def schedule_openpit_dbs(
     destinations: Sequence[DestinationRule],
     capacities: Sequence[CapacityLimit],
     *,
-    block_model: mt.BlockModel | mt.Grid | None = None,
+    block_model: ProtocolObject | None = None,  # kind "block_model" or "grid"
     density_column: str = "density",
     coords: NDArray[np.float64] | None = None,
     tonnes: NDArray[np.float64] | None = None,
-    attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
+    attributes: Mapping[str, NDArray[np.float64]] | ProtocolObject | None = None,  # arrays, or kind "table"
     sinking_rate_benches_per_period: int | None = None,
     bz_rel_tol: float = 1e-6,
     bz_max_iters: int = 200,
@@ -131,7 +134,7 @@ def generate_schedule_phases(
     dbs_result: OpenPitScheduleResult,
     precedence_arcs: NDArray[np.uint32],
     *,
-    block_model: mt.BlockModel | mt.Grid | None = None,
+    block_model: ProtocolObject | None = None,  # kind "block_model" or "grid"
     tonnes: NDArray[np.float64] | None = None,
     grid_dims: tuple[int, int, int] | None = None,
     block_size: tuple[float, float, float] | None = None,
@@ -149,11 +152,11 @@ def schedule_phase_benches(
     destinations: Sequence[DestinationRule],
     capacities: Sequence[CapacityLimit],
     *,
-    block_model: mt.BlockModel | mt.Grid | None = None,
+    block_model: ProtocolObject | None = None,  # kind "block_model" or "grid"
     density_column: str = "density",
     coords: NDArray[np.float64] | None = None,
     tonnes: NDArray[np.float64] | None = None,
-    attributes: Mapping[str, NDArray[np.float64]] | mt.Table | None = None,
+    attributes: Mapping[str, NDArray[np.float64]] | ProtocolObject | None = None,  # arrays, or kind "table"
     bench_lag: int = 2,
     sinking_rate_benches_per_period: int | None = None,
     seed: int = 42,

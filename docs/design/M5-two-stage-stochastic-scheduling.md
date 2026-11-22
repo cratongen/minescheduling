@@ -2,7 +2,7 @@
 
 ## 1. Purpose and User-Facing Workflow
 
-Milestone 5 implements two-stage stochastic production scheduling over equally probable geological realizations (continuous grade realizations from `boitata` or `orebodies`, and categorical lithology or facies realizations from `transiograms`) for both open-pit and underground mines.
+Milestone 5 implements two-stage stochastic production scheduling over equally probable geological realizations (continuous grade realizations from `boitata` or `orebodies`, and categorical lithology or facies realizations from `transiograms`) for both open-pit and underground mines. Grade and domain realizations enter as columns on a `block_model` protocol object (one 1D column per scenario) or as block-major NumPy arrays of shape `(N, S)`.
 
 Per the 2026-11-19 decision, the stochastic objective maximizes expected discounted cash flow minus deviation penalties on ore, grade, and metal targets discounted at the geological-risk discount rate $r_g$ (default $r_g = d$), plus an optional lower-tail Conditional Value-at-Risk ($\text{CVaR}_\alpha$) objective term or floor constraint on period cash flow using the Rockafellar-Uryasev linear formulation.
 
@@ -13,10 +13,12 @@ The first-stage extraction sequence $x_{i,t} = y_{i,t} - y_{i,t-1}$ is shared ac
 ### 2.1 Signatures
 
 ```python
-from typing import Callable, Iterable, Mapping, Sequence
-import minetypes as mt
+from typing import Callable, Iterable, Mapping, Protocol, Sequence
 import numpy as np
 from numpy.typing import NDArray
+
+class ProtocolObject(Protocol):
+    def __minetypes__(self) -> dict: ...
 from minescheduling import DestinationRule, Horizon, StockpileSpec
 
 class TargetDeviationRow:
@@ -76,7 +78,8 @@ class StochasticScheduleResult:
     def resolved_penalties(self) -> dict[str, tuple[float, float]]: ...
     @property
     def warnings(self) -> list[tuple[int, str, str]]: ...
-    def to_table(self) -> mt.Table: ...
+    def __minetypes__(self) -> dict: ...  # kind "table"
+    def __arrow_c_stream__(self) -> object: ...
     def to_polars(self) -> object: ...
     def to_pandas(self) -> object: ...
     def to_pyarrow(self) -> object: ...
@@ -92,11 +95,11 @@ def schedule_stochastic(
     destinations: Sequence[DestinationRule],
     target_rows: Sequence[TargetDeviationRow],
     *,
-    block_model: mt.BlockModel | mt.Grid | None = None,
+    block_model: ProtocolObject | None = None,  # kind "block_model" or "grid"; one 1D column per scenario
     density_column: str = "density",
-    realizations: Mapping[str, NDArray[np.float64]] | None = None,  # shape (N, S)
+    realizations: Mapping[str, NDArray[np.float64]] | None = None,  # block-major (N, S) when columns are not on block_model
     tonnes: NDArray[np.float64] | None = None,
-    domains: NDArray[np.int32] | None = None,
+    domains: NDArray[np.int32] | None = None,  # block-major (N, S) int32; -1 is missing. Or a column on block_model.
     chunk_supplier: Callable[[], Iterable[RealizationChunk]] | None = None,
     scenario_probabilities: NDArray[np.float64] | None = None,
     stockpiles: Sequence[StockpileSpec] = (),
