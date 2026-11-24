@@ -5,7 +5,7 @@
 Reviewed all seven design documents in `docs/design/` (`00-architecture.md` and `M1` through `M6`), `README.md`, and `AGENTS.md` against:
 1. Web verification of every cited paper, book, and benchmark dataset (authors, year, title, journal/venue, volume, issue, pages, and technical claim).
 2. Mathematical and algorithmic soundness (variable definitions, constraints, recurrences, units, edge cases, complexity, realistic scale boundaries for the in-house pure-Rust solver stack, and acceptance test falsifiability).
-3. Family consistency with `mineplanning` (`../mineplanning`), the family grid rule in `../minetypes/docs/design/00-architecture.md` section 3.3, and the owner interview decisions of 2026-11-19. Section 6 records the 2026-11-22 protocol decision.
+3. Family consistency with `mineplanning` (`../mineplanning`), the family grid rule (`origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest linear index, `(nz, ny, nx)` 3D views), and the owner interview decisions of 2026-11-19. Section 6 records the 2026-11-22 protocol decision.
 
 ---
 
@@ -46,7 +46,7 @@ Checked the in-house pure-Rust solver stack (`mineplanning-solver`: pseudoflow, 
 
 ### 2.4 Grid convention and sibling handoff (2026-11-19)
 
-The 2026-11-19 pass aligned the grid rule with `../minetypes/docs/design/00-architecture.md` section 3.3, and that rule stays:
+The 2026-11-19 pass aligned the grid rule with the family protocol convention, and that rule stays:
 - `origin = (x0, y0, z0)` at the **minimum corner** of cell `(0, 0, 0)`, linear index running $x$ fastest then $y$ then $z$ slowest ($p = i_x + n_x(i_y + n_y i_z)$), and 3D array views shaped `(nz, ny, nx)`.
 - Scheduling functions stay module-level functions in `minescheduling`. Raw NumPy array arguments stay accepted.
 - Tabular period and activity reports are one `table` shape. `M6` no longer defines a separate `PeriodReportTable` class.
