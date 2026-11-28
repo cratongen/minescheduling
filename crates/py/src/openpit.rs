@@ -27,7 +27,7 @@ fn frozen2<'py>(
     Ok(array)
 }
 
-fn read_arcs(arcs: &PyReadonlyArray2<i64>, n: usize) -> PyResult<Vec<(u32, u32)>> {
+pub(crate) fn read_arcs(arcs: &PyReadonlyArray2<i64>, n: usize) -> PyResult<Vec<(u32, u32)>> {
     let shape = arcs.shape();
     if shape[1] != 2 {
         return Err(invalid(format!(
@@ -49,7 +49,7 @@ fn read_arcs(arcs: &PyReadonlyArray2<i64>, n: usize) -> PyResult<Vec<(u32, u32)>
     Ok(out)
 }
 
-fn read_blocks(
+pub(crate) fn read_blocks(
     coords: &PyReadonlyArray2<f64>,
     tonnes: &PyReadonlyArray1<f64>,
     attributes: &BTreeMap<String, PyReadonlyArray1<f64>>,

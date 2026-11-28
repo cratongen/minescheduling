@@ -5,8 +5,8 @@ underground mines period by period. A Rust core does the work and Python calls
 it. NumPy is the only required dependency, and the LP and MIP solvers are the
 pure-Rust crates of the `mineplanning` workspace, with no C or C++ solver.
 
-Release 0.1 covers strategic open-pit scheduling and underground activity
-scheduling:
+Release 0.1 covers strategic open-pit scheduling, cut-off policy, stockpiles
+and blending, and underground activity scheduling:
 
 - `ms.Horizon` holds period lengths and end-of-period discount factors
   `(1 + d) ** -tau_t`.
@@ -20,6 +20,13 @@ scheduling:
   phases that honour minimum mining and pushback widths.
 - `ms.schedule_phase_benches` schedules the (phase, bench) panels of a phase
   design with a bench lag between pushbacks.
+- `ms.optimize_lane_cutoffs` finds the cut-off policy of an ordered reserve
+  under mining, milling, and refining capacities by an exact backward dynamic
+  program, next to Lane's limiting and balancing cut-offs.
+- `ms.schedule_openpit_stockpiles_blending` routes mined blocks to
+  destinations and grade-binned stockpiles (`ms.StockpileSpec`) under
+  head-grade limits (`ms.BlendingConstraint`). It reports the binned value,
+  the true mixed value with its error bound, and LP upper bounds.
 - `ms.schedule_underground_activities` schedules development segments, stope
   production, and backfill with finish-to-start lags, rate tables, period
   capacities, and primary/secondary stope sequencing. It also reports an LP
@@ -49,7 +56,9 @@ exports to Arrow, polars, pandas, and pyarrow. `period_table()` gives tonnes
 and metal by destination, cash flow, and discounted cash flow per period.
 `to_block_model(base)` returns a new block model dict with the schedule
 columns and leaves `base` alone. Every Rust-backed type supports
-`to_json`/`from_json` and pickling.
+`to_json`/`from_json` and pickling. `StockpileScheduleResult` and
+`LaneCutoffSchedule` are protocol kind `table` with one row per period and
+per reserve step.
 
 ## Performance
 

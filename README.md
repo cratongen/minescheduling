@@ -257,6 +257,19 @@ worked example, and the runnable acceptance check below.
   per bin, mined mass and metal equal mill feed plus waste plus closing
   stockpile inventory within `1e-9` relative tolerance, mill feed meets all
   head-grade bounds under true mixed grades, and $V_{\text{bin}} \le V_{\text{true}}(P) \le V_{\text{bin}} + \Delta V(P)$ holds.
+- **Status**: done: `ms.optimize_lane_cutoffs`, `ms.stockpile_bin_edges`,
+  `ms.schedule_openpit_stockpiles_blending`, `ms.LaneConfig`,
+  `ms.StockpileSpec`, and `ms.BlendingConstraint` ship with stubs, docs, an
+  example, and the acceptance test, which checks the cut-off DP against brute
+  force over every threshold policy, the bin edges against exhaustive
+  enumeration, a closed-form stockpile instance, the joint LP bound against
+  brute force over extraction schedules, and per-period mass and metal balances
+  recomputed in NumPy. Departures recorded in design section 9: the joint LP is
+  solved directly with the simplex solver rather than by decomposition, the
+  cut-off outputs are per reserve step, `cutoff_grid` is dropped because the
+  candidate cut-offs are exact, `routing_fractions` has shape (N, S), and the
+  function adds `period`, `alpha_points`, `max_memory_bytes`, and
+  `v_mix_upper_bound`. Performance not measured.
 
 ### M4: Underground strategic period scheduling of stopes and levels
 

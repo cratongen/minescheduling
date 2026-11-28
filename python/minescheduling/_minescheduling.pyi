@@ -438,6 +438,317 @@ class _UndergroundSchedule:
     @staticmethod
     def from_json(data: str) -> _UndergroundSchedule: ...
 
+class LaneConfig:
+    """Prices, costs, capacities, and discounting of Lane's cut-off model.
+
+    Grades are metal units per tonne, prices are per metal unit, and capacities are per
+    year. Every argument is keyword-only.
+
+    Parameters
+    ----------
+    price, selling_cost
+        Metal price and selling cost per metal unit; ``price > selling_cost``.
+    milling_cost_per_t, mining_cost_per_t
+        Cost per tonne milled and per tonne of rock mined.
+    fixed_cost_per_year
+        Time cost ``F`` per year.
+    recovery
+        Mill recovery in (0, 1].
+    mining_capacity_tpy
+        Finite rock tonnes per year ``M``.
+    milling_capacity_tpy, refining_capacity_py
+        Ore tonnes ``H`` and metal units ``K`` per year; ``inf`` for no limit.
+    discount_rate
+        Annual discount rate ``d >= 0``.
+
+    Raises
+    ------
+    InvalidInput
+        Negative or non-finite costs, ``price <= selling_cost``, recovery outside (0, 1], or
+        non-positive capacities.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> cfg = ms.LaneConfig(price=10.0, selling_cost=1.0, milling_cost_per_t=4.0, mining_cost_per_t=1.0,
+    ...                     fixed_cost_per_year=50.0, recovery=0.9, mining_capacity_tpy=100.0,
+    ...                     milling_capacity_tpy=50.0, refining_capacity_py=float("inf"), discount_rate=0.1)
+    >>> cfg.milling_capacity_tpy
+    50.0
+    """
+
+    def __init__(
+        self,
+        *,
+        price: float,
+        selling_cost: float,
+        milling_cost_per_t: float,
+        mining_cost_per_t: float,
+        fixed_cost_per_year: float,
+        recovery: float,
+        mining_capacity_tpy: float,
+        milling_capacity_tpy: float,
+        refining_capacity_py: float,
+        discount_rate: float,
+    ) -> None: ...
+    @property
+    def price(self) -> float: ...
+    @property
+    def selling_cost(self) -> float: ...
+    @property
+    def milling_cost_per_t(self) -> float: ...
+    @property
+    def mining_cost_per_t(self) -> float: ...
+    @property
+    def fixed_cost_per_year(self) -> float: ...
+    @property
+    def recovery(self) -> float: ...
+    @property
+    def mining_capacity_tpy(self) -> float: ...
+    @property
+    def milling_capacity_tpy(self) -> float: ...
+    @property
+    def refining_capacity_py(self) -> float: ...
+    @property
+    def discount_rate(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> LaneConfig: ...
+
+class _LaneCutoffSchedule:
+    """Rust result of ``optimize_lane_cutoffs``; use ``LaneCutoffSchedule``."""
+
+    def columns(self) -> list[tuple[str, NDArray[np.float64]]]: ...
+    @property
+    def config(self) -> LaneConfig: ...
+    @property
+    def npv_dp(self) -> float: ...
+    @property
+    def npv_lane_fixed_point(self) -> float: ...
+    @property
+    def npv_lane_one_pass(self) -> float: ...
+    @property
+    def npv_breakeven(self) -> float: ...
+    @property
+    def mine_life_years_dp(self) -> float: ...
+    @property
+    def lane_iterations(self) -> int: ...
+    @property
+    def lane_converged(self) -> bool: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _LaneCutoffSchedule: ...
+
+class StockpileSpec:
+    """A grade-binned stockpile.
+
+    Blocks whose binning grade lies in ``[min_grade, max_grade]`` may enter it. Bins come
+    from ``bin_edges`` or are cut from the eligible blocks by ``edge_method`` (``"dp"``, the
+    least ``sum_j h_j m_j``, or ``"quantile"``). Stockpiled tonnes pay the mining cost of the
+    first reclaim destination when mined, ``holding_cost_per_t`` per tonne of closing
+    inventory each period, and ``reclaim_cost_per_t`` plus the destination's processing cost
+    when reclaimed.
+
+    Parameters
+    ----------
+    name
+        Unique name, distinct from every destination.
+    binning_attribute
+        Attribute the bins split.
+    num_bins
+        Number of bins when ``bin_edges`` is None.
+    bin_edges
+        Increasing edges ``a_0 < ... < a_J``.
+    edge_method
+        ``"dp"`` or ``"quantile"``.
+    min_grade, max_grade
+        Eligible grade range. None for ``min_grade`` is the grade at which reclaiming to
+        the cheapest matching reclaim destination pays; None for ``max_grade`` is no limit.
+    max_capacity_tonnes
+        Closing inventory limit; None for no limit.
+    holding_cost_per_t, reclaim_cost_per_t
+        Costs per tonne.
+    reclaim_destinations
+        Processing destinations it feeds.
+
+    Raises
+    ------
+    InvalidInput
+        Empty names, ``num_bins < 1``, edges that do not increase, negative costs or
+        capacity, or no reclaim destination.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.StockpileSpec("lg", "cu", num_bins=3).num_bins
+    3
+    """
+
+    def __init__(
+        self,
+        name: str,
+        binning_attribute: str,
+        *,
+        num_bins: int = 4,
+        bin_edges: Sequence[float] | None = None,
+        edge_method: str = "dp",
+        min_grade: float | None = None,
+        max_grade: float | None = None,
+        max_capacity_tonnes: float | None = None,
+        holding_cost_per_t: float = 0.0,
+        reclaim_destinations: Sequence[str] = ("mill",),
+        reclaim_cost_per_t: float = 0.5,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def binning_attribute(self) -> str: ...
+    @property
+    def num_bins(self) -> int: ...
+    @property
+    def bin_edges(self) -> list[float] | None: ...
+    @property
+    def edge_method(self) -> str: ...
+    @property
+    def min_grade(self) -> float | None: ...
+    @property
+    def max_grade(self) -> float | None: ...
+    @property
+    def max_capacity_tonnes(self) -> float | None: ...
+    @property
+    def holding_cost_per_t(self) -> float: ...
+    @property
+    def reclaim_destinations(self) -> list[str]: ...
+    @property
+    def reclaim_cost_per_t(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> StockpileSpec: ...
+
+class BlendingConstraint:
+    """Head-grade bounds on the feed of a processing destination.
+
+    The feed is the direct tonnes plus the reclaimed tonnes. A hard bound
+    ``G_min <= A / P <= G_max`` enters as ``A - G_min P >= 0`` and ``A - G_max P <= 0``;
+    with ``soft_penalty_per_unit`` each side gets a deviation priced at that penalty per
+    unit of attribute mass, discounted.
+
+    Parameters
+    ----------
+    destination
+        Processing destination name.
+    attribute
+        Attribute the bounds apply to.
+    min_grade, max_grade
+        A float for every period, a sequence with one entry (None for no bound) per period,
+        or None.
+    soft_penalty_per_unit
+        Positive penalty that makes the bounds soft; None keeps them hard.
+
+    Raises
+    ------
+    InvalidInput
+        No bound given, or a penalty that is not positive.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.BlendingConstraint("mill", "as_ppm", max_grade=200.0).max_grade
+    [200.0]
+    """
+
+    def __init__(
+        self,
+        destination: str,
+        attribute: str,
+        *,
+        min_grade: float | Sequence[float | None] | None = None,
+        max_grade: float | Sequence[float | None] | None = None,
+        soft_penalty_per_unit: float | None = None,
+    ) -> None: ...
+    @property
+    def destination(self) -> str: ...
+    @property
+    def attribute(self) -> str: ...
+    @property
+    def min_grade(self) -> list[float | None]: ...
+    @property
+    def max_grade(self) -> list[float | None]: ...
+    @property
+    def soft_penalty_per_unit(self) -> float | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> BlendingConstraint: ...
+
+class _StockpileSchedule:
+    """Rust result of ``schedule_openpit_stockpiles_blending``; use ``StockpileScheduleResult``."""
+
+    @property
+    def num_blocks(self) -> int: ...
+    @property
+    def num_periods(self) -> int: ...
+    @property
+    def horizon(self) -> Horizon: ...
+    @property
+    def destination_names(self) -> list[str]: ...
+    @property
+    def destination_kinds(self) -> list[str]: ...
+    @property
+    def stockpile_names(self) -> list[str]: ...
+    @property
+    def sink_names(self) -> list[str]: ...
+    @property
+    def attribute_names(self) -> list[str]: ...
+    def attribute(self, name: str) -> NDArray[np.float64]: ...
+    @property
+    def tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def period(self) -> NDArray[np.int32]: ...
+    @property
+    def routing_fractions(self) -> NDArray[np.float64]: ...
+    @property
+    def bin_of(self) -> NDArray[np.int32]: ...
+    @property
+    def bin_edges(self) -> list[NDArray[np.float64]]: ...
+    @property
+    def bin_lower(self) -> NDArray[np.float64]: ...
+    @property
+    def bin_upper(self) -> NDArray[np.float64]: ...
+    @property
+    def bin_inflow_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def bin_reclaim_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def bin_closing_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def mixed_grade(self) -> NDArray[np.float64]: ...
+    @property
+    def cash_flow(self) -> NDArray[np.float64]: ...
+    @property
+    def v_bin(self) -> float: ...
+    @property
+    def v_true_of_binned_plan(self) -> float: ...
+    @property
+    def delta_v_bound(self) -> float: ...
+    @property
+    def v_mix(self) -> float | None: ...
+    @property
+    def v_mix_upper_bound(self) -> float: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def method(self) -> str: ...
+    @property
+    def toposort_threshold(self) -> float | None: ...
+    @property
+    def slp_iterations(self) -> int: ...
+    @property
+    def slp_accepted(self) -> int: ...
+    def verify_balance(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _StockpileSchedule: ...
+
 def _cluster_1d(
     values: Sequence[float], masses: Sequence[float], k: int, lower: float, upper: float
 ) -> tuple[list[int], float]:
@@ -527,3 +838,28 @@ def _schedule_underground_activities(
     max_memory_bytes: int | None,
     seed: int,
 ) -> _UndergroundSchedule: ...
+def _optimize_lane_cutoffs(
+    tonnes: NDArray[np.float64], grades: NDArray[np.float64], config: LaneConfig, num_steps: int
+) -> _LaneCutoffSchedule: ...
+def _bin_edges(
+    grades: NDArray[np.float64], tonnes: NDArray[np.float64], num_bins: int, method: str
+) -> tuple[list[float], float]: ...
+def _schedule_openpit_stockpiles_blending(
+    coords: NDArray[np.float64],
+    tonnes: NDArray[np.float64],
+    attributes: Mapping[str, NDArray[np.float64]],
+    arcs: NDArray[np.int64],
+    horizon: Horizon,
+    destinations: Sequence[DestinationRule],
+    stockpiles: Sequence[StockpileSpec],
+    capacities: Sequence[CapacityLimit],
+    blending: Sequence[BlendingConstraint],
+    period: NDArray[np.int32] | None,
+    alpha_points: Sequence[float],
+    run_mixing_pass: bool,
+    slp_max_iters: int,
+    slp_initial_trust_radius: float,
+    slp_rel_tol: float,
+    max_memory_bytes: int | None,
+    seed: int,
+) -> _StockpileSchedule: ...

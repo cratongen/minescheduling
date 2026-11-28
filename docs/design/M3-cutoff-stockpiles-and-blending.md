@@ -351,3 +351,72 @@ Validation instances (performance numbers not measured):
 - **Individual parcel tracking (FIFO/LIFO) inside the optimizer**: Excluded by the 2026-11-19 decision; conservative bin edges guarantee physical feasibility for any reclaim rule (FIFO, LIFO, or full mixing) while keeping the schedule linear.
 - **Category-exclusivity (`DoNotMix`) or `FillControl` binary variables on stockpiles**: Excluded because binary stockpile flags destroy the Bienstock-Zuckerberg LP structure.
 - **Unbounded period-start average grade approximation (`MixedStockpile` in receding-horizon schedulers)**: Excluded because intra-period inflow alters stockpile grade with an unquantified error.
+
+## 9. Departures in the Implementation
+
+- **Joint LP**: the in-house simplex solver solves the joint LP over cumulative
+  extraction fractions `y_it`, routing fractions, reclaim, closing inventory, and
+  soft deviations directly, with no Bienstock-Zuckerberg decomposition or
+  pseudoflow pricing. `lp_upper_bound` is its value with conservative edges, an
+  upper bound on `v_bin` of every schedule with the same bins. Its size goes into
+  the memory estimate, so a large model raises `InvalidInput` against
+  `max_memory_bytes` before the LP is built. TopoSort rounds the fractions at each
+  `alpha_points` threshold, `total_tonnes` limits are repaired by delaying
+  successor cones, and a routing LP with the periods fixed values each rounding;
+  the best wins (`method == "lp_toposort"`). When no rounding meets the mining
+  limits, the M1 block engine schedules best-destination values
+  (`method == "dbs_fallback"`). `max_window_free_vars` is dropped.
+- **Fixed periods**: the extra keyword `period` routes a given schedule (for
+  example `schedule_openpit_dbs(...).period`, `method == "fixed"`);
+  `lp_upper_bound` is then NaN.
+- **Upper relaxation**: `v_mix_upper_bound` is the routing LP of the final periods
+  with the edges swapped. Every mixed plan keeps its reclaimed grades inside the
+  edges, so it bounds `v_mix` from above. This gives the test of section 6.3 its
+  upper side: `V_bin(l) <= V_true(P0) <= V_mix <= V_bin(u)`.
+- **Lane outputs per reserve step**: the reserve is cut into equal rock steps,
+  and every array of `LaneCutoffSchedule` has one entry per step
+  (`cutoff_dp`, `cutoff_lane`, `remaining_npv_dp`, `start_year_dp`, the six
+  limiting and balancing cut-offs, and so on) instead of one per period. A step
+  lasts `tau = R / Q` years, discounted at its end. `cutoff_dp` is the lowest
+  grade milled (+inf when the step mills nothing, NaN once closed). The result
+  adds `npv_lane_one_pass`, `mine_life_years_dp`, `lane_iterations`, and
+  `lane_converged`.
+- **Exact candidates**: the DP tries every distinct parcel grade of a step plus
+  "mill nothing", which covers every threshold policy, so `cutoff_grid` is
+  dropped. Lane's cut-off clamps each balance between its two limits with a
+  3-value median, which also holds when `gk < gh`.
+- **Monotone decay**: the test does not check that the cut-off decays to
+  `g_marg`; with discrete parcels the exact DP cut-off is not monotone, and with
+  `F > 0` Lane's cut-off tends to `gh` at `T = F`, not to `gm`. The test checks
+  the `gm` and `gh` formulas, `cutoff_lane >= gm`, and an exact forward
+  simulation of the DP policy (to 1e-9, not the 2e-3 grid tolerance).
+- **Stockpile eligibility**: `StockpileSpec` adds `min_grade` and `max_grade`.
+  Without `min_grade` the floor is the grade at which reclaiming pays,
+  `(processing + reclaim) / (recovery * net_price)`, over reclaim destinations
+  paying for the binning attribute. Empty bins keep their place in the padded
+  arrays (NaN edges) instead of being dropped.
+- **Shapes**: `routing_fractions` has shape (N, S), one row per block over the
+  destinations and then the stockpiles, because each block has one period.
+  `bin_edges` is a list in stockpile order. The result adds `bin_of` (K, N),
+  `bin_lower` and `bin_upper` (K, J, Q), and `mixed_grade` (K, J, T, Q), the
+  perfect-mixing grade before reclaim (the member mean of an empty bin).
+- **Value terms**: each destination pays only for its `metal_attribute`;
+  other attributes enter blending and metal rows. Stockpiled tonnes pay the
+  mining cost of the first reclaim destination when mined, the holding cost on
+  closing inventory, and the reclaim and processing costs when reclaimed.
+  Inventory left at the end of the horizon has no value. `destination_tonnes:`
+  may name a stockpile, which bounds its inflow.
+- **Mixing pass**: the trust region bounds stockpile routing and reclaim; the
+  initial radius is `slp_initial_trust_radius` times the largest period feed.
+  A step is accepted when `V_true` rises and the worst hard violation at true
+  grades does not exceed that of `P0` (at least 1e-9). The reported flows and
+  `mixed_grade` belong to the final plan; `v_bin`, `v_true_of_binned_plan`, and
+  `delta_v_bound` belong to `P0`.
+- **Serialization**: NaN and infinite floats serialize as the strings `"NaN"`,
+  `"inf"`, and `"-inf"`, so `from_json(to_json(x))` is exact; result equality
+  compares the JSON forms so NaN entries compare equal.
+- **Acceptance tests**: besides the four tests of section 6, the file checks a
+  closed-form fixed-extraction instance (binned, true, bound, and relaxation
+  values by hand), `lp_upper_bound` against brute force over all two-period
+  schedules of a five-block pit, and input errors. Test 1 adds brute force over
+  every threshold policy on aligned stages.

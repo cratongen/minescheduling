@@ -5,17 +5,29 @@ import copyreg
 from minescheduling import datasets
 from minescheduling._containers import OpenPitScheduleResult, Table
 from minescheduling._minescheduling import (
+    BlendingConstraint,
     CapacityLimit,
     DestinationRule,
     Horizon,
+    LaneConfig,
     PhaseDesignResult,
     RateEntry,
+    StockpileSpec,
     UndergroundCapacity,
     __version__,
+    _LaneCutoffSchedule,
     _OpenPitSchedule,
+    _StockpileSchedule,
     _UndergroundSchedule,
 )
 from minescheduling._openpit import generate_schedule_phases, schedule_openpit_dbs, schedule_phase_benches
+from minescheduling._stockpile import (
+    LaneCutoffSchedule,
+    StockpileScheduleResult,
+    optimize_lane_cutoffs,
+    schedule_openpit_stockpiles_blending,
+    stockpile_bin_edges,
+)
 from minescheduling._underground import (
     UndergroundActivityScheduleResult,
     colour_primary_secondary_stopes,
@@ -30,30 +42,40 @@ from minescheduling.errors import (
 )
 
 for _cls in (
+    BlendingConstraint,
     CapacityLimit,
     DestinationRule,
     Horizon,
+    LaneConfig,
     PhaseDesignResult,
     RateEntry,
+    StockpileSpec,
     UndergroundCapacity,
+    _LaneCutoffSchedule,
     _OpenPitSchedule,
+    _StockpileSchedule,
     _UndergroundSchedule,
 ):
     copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
 del _cls
 
 __all__ = [
+    "BlendingConstraint",
     "CapacityLimit",
     "DestinationRule",
     "Horizon",
     "InfeasibleSchedule",
     "InvalidInput",
+    "LaneConfig",
+    "LaneCutoffSchedule",
     "MineschedulingError",
     "MissingColumn",
     "OpenPitScheduleResult",
     "PhaseDesignResult",
     "RateEntry",
     "SolverError",
+    "StockpileScheduleResult",
+    "StockpileSpec",
     "Table",
     "UndergroundActivityScheduleResult",
     "UndergroundCapacity",
@@ -61,7 +83,10 @@ __all__ = [
     "colour_primary_secondary_stopes",
     "datasets",
     "generate_schedule_phases",
+    "optimize_lane_cutoffs",
     "schedule_openpit_dbs",
+    "schedule_openpit_stockpiles_blending",
     "schedule_phase_benches",
     "schedule_underground_activities",
+    "stockpile_bin_edges",
 ]
