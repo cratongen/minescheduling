@@ -1,6 +1,7 @@
 """Rust extension of minescheduling. Import the public names from ``minescheduling``."""
 
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -749,6 +750,137 @@ class _StockpileSchedule:
     @staticmethod
     def from_json(data: str) -> _StockpileSchedule: ...
 
+class LevelOpeningSpec:
+    """Levels of an underground mine, their opening capital and access, and their order.
+
+    Parameters
+    ----------
+    level_id
+        Unique level ids; stopes name their level by id. A larger id is higher in the mine.
+    capital_cost
+        Capital spent in the period the level opens.
+    access_metres
+        Level access development, counted against the development limit of the opening
+        period.
+    predecessor_levels
+        ``(succ, pred)`` level id pairs: ``succ`` opens no earlier than ``pred``.
+    max_levels_opened_per_period
+        Most levels opened in one period; None for no limit.
+
+    Raises
+    ------
+    InvalidInput
+        Lengths that differ, a negative or non-finite value, a repeated id, an unknown id in
+        ``predecessor_levels``, or a cycle in the level order.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.LevelOpeningSpec([0, 1], [1e6, 2e6], [300.0, 300.0], [(1, 0)]).predecessor_levels
+    [(1, 0)]
+    """
+
+    def __init__(
+        self,
+        level_id: Sequence[int],
+        capital_cost: Sequence[float],
+        access_metres: Sequence[float],
+        predecessor_levels: Sequence[tuple[int, int]] = ...,
+        *,
+        max_levels_opened_per_period: int | None = None,
+    ) -> None: ...
+    @property
+    def level_id(self) -> list[int]: ...
+    @property
+    def capital_cost(self) -> list[float]: ...
+    @property
+    def access_metres(self) -> list[float]: ...
+    @property
+    def predecessor_levels(self) -> list[tuple[int, int]]: ...
+    @property
+    def max_levels_opened_per_period(self) -> int | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> LevelOpeningSpec: ...
+
+class _UndergroundStrategicSchedule:
+    """Rust-side strategic schedule; ``minescheduling.UndergroundStrategicScheduleResult`` wraps it."""
+
+    @property
+    def num_stopes(self) -> int: ...
+    @property
+    def num_periods(self) -> int: ...
+    @property
+    def num_levels(self) -> int: ...
+    @property
+    def stope_id(self) -> NDArray[np.uint32]: ...
+    @property
+    def stope_level(self) -> NDArray[np.int32]: ...
+    @property
+    def stope_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def stope_coords(self) -> NDArray[np.float64]: ...
+    @property
+    def stope_mining_cost(self) -> NDArray[np.float64]: ...
+    @property
+    def stope_backfill_cost(self) -> NDArray[np.float64]: ...
+    @property
+    def stope_backfill_m3(self) -> NDArray[np.float64]: ...
+    @property
+    def stope_drive_metres(self) -> NDArray[np.float64]: ...
+    @property
+    def stope_cure_lag_periods(self) -> NDArray[np.uint16]: ...
+    @property
+    def is_primary(self) -> NDArray[np.bool_]: ...
+    @property
+    def stope_period(self) -> NDArray[np.int32]: ...
+    @property
+    def fill_period(self) -> NDArray[np.int32]: ...
+    @property
+    def level_id(self) -> NDArray[np.int32]: ...
+    @property
+    def level_open_period(self) -> NDArray[np.int32]: ...
+    @property
+    def stope_arcs(self) -> NDArray[np.uint32]: ...
+    @property
+    def arc_lag_periods(self) -> NDArray[np.uint16]: ...
+    @property
+    def routing(self) -> _StockpileSchedule: ...
+    @property
+    def npv(self) -> float: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def exact_optimal(self) -> bool: ...
+    @property
+    def method(self) -> str: ...
+    @property
+    def mip_status(self) -> str | None: ...
+    @property
+    def seed(self) -> int: ...
+    @property
+    def drive_cost_per_m(self) -> float: ...
+    @property
+    def max_active_levels_per_period(self) -> int | None: ...
+    @property
+    def horizon(self) -> Horizon: ...
+    @property
+    def levels(self) -> LevelOpeningSpec: ...
+    @property
+    def capacities(self) -> UndergroundCapacity: ...
+    @property
+    def attribute_names(self) -> list[str]: ...
+    def attribute(self, name: str) -> NDArray[np.float64]: ...
+    def summary(self) -> dict[str, NDArray[Any]]: ...
+    def verify(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _UndergroundStrategicSchedule: ...
+
 def _cluster_1d(
     values: Sequence[float], masses: Sequence[float], k: int, lower: float, upper: float
 ) -> tuple[list[int], float]:
@@ -863,3 +995,36 @@ def _schedule_openpit_stockpiles_blending(
     max_memory_bytes: int | None,
     seed: int,
 ) -> _StockpileSchedule: ...
+def _schedule_underground_strategic(
+    horizon: Horizon,
+    levels: LevelOpeningSpec,
+    capacities: UndergroundCapacity,
+    destinations: Sequence[DestinationRule],
+    stockpiles: Sequence[StockpileSpec],
+    destination_limits: Sequence[CapacityLimit],
+    blending: Sequence[BlendingConstraint],
+    stope_id: NDArray[np.int64],
+    stope_coords: NDArray[np.float64],
+    stope_level: NDArray[np.int64],
+    stope_tonnes: NDArray[np.float64],
+    attributes: Mapping[str, NDArray[np.float64]],
+    stope_mining_cost_per_t: NDArray[np.float64],
+    stope_backfill_m3: NDArray[np.float64],
+    stope_backfill_cost_per_m3: NDArray[np.float64],
+    stope_drive_metres: NDArray[np.float64],
+    stope_cure_lag_periods: NDArray[np.int64],
+    shared_faces: NDArray[np.int64],
+    vertical_arcs: NDArray[np.int64],
+    primary_flags: NDArray[np.bool_] | None,
+    level_progression: str,
+    max_active_levels_per_period: int | None,
+    drive_cost_per_m: float,
+    run_mixing_pass: bool,
+    exact_threshold_stope_periods: int,
+    window_periods: int,
+    max_window_free_vars: int,
+    alpha_points: Sequence[float],
+    node_limit: int,
+    max_memory_bytes: int | None,
+    seed: int,
+) -> _UndergroundStrategicSchedule: ...

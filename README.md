@@ -286,6 +286,19 @@ worked example, and the runnable acceptance check below.
   limits as well as primary/secondary stope precedence; the reported LP upper
   bound is at least the schedule NPV; and on a small multi-level stope instance,
   the strategic schedule matches the exact in-house branch-and-bound MIP optimum.
+- **Status**: done: `ms.schedule_underground_strategic`, `ms.LevelOpeningSpec`, and
+  `ms.UndergroundStrategicScheduleResult` ship with stubs, docs, an example, and the
+  acceptance test, which checks the exact path against brute force over every stope
+  mining and fill period and every level opening (with the mill routing in closed
+  form), an unprofitable deep level left closed on both paths, the window heuristic
+  against the exact optimum and the LP bound with every rule rechecked in NumPy, and
+  per-period mass and metal balances with a stockpile. Departures recorded in design
+  section 9: the LP relaxation is solved directly with the simplex solver rather than
+  by decomposition, each stope is mined in one period, `rate_table` is dropped,
+  `stope_period` and `fill_period` replace the start and finish periods, routing
+  fractions have shape (M, S), the brute-force instance has 6 stopes over 4 periods,
+  and the function adds `destination_limits`, `alpha_points`, `node_limit`, and
+  `max_memory_bytes`. Performance not measured.
 
 ### M5: Two-stage stochastic production scheduling (open pit and underground)
 

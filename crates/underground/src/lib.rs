@@ -16,6 +16,7 @@ mod model;
 mod plan;
 pub mod rates;
 pub mod scheduler;
+pub mod strategic;
 
 pub use activity::{
     ActivityArc, ActivityKind, ActivityNetwork, ActivityNode, DevelopmentInput, LevelProgression,
@@ -27,4 +28,8 @@ pub use rates::{RateEntry, period_rates};
 pub use scheduler::{
     ActivitySettings, StopeAttributes, UndergroundCapacity, UndergroundSchedule,
     UndergroundSummary, schedule_underground_activities,
+};
+pub use strategic::{
+    LevelOpeningSpec, StrategicSettings, StrategicStopes, StrategicSummary,
+    UndergroundStrategicSchedule, schedule_underground_strategic,
 };

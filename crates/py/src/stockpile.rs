@@ -459,7 +459,7 @@ impl PyBlendingConstraint {
 
 #[pyclass(module = "minescheduling", name = "_StockpileSchedule", frozen)]
 pub struct PyStockpileSchedule {
-    inner: StockpileSchedule,
+    pub(crate) inner: StockpileSchedule,
 }
 
 #[pymethods]

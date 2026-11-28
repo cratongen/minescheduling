@@ -27,7 +27,7 @@ fn frozen2<'py, T: numpy::Element>(
     Ok(array)
 }
 
-fn ints<T: TryFrom<i64>>(arr: &PyReadonlyArray1<i64>, what: &str) -> PyResult<Vec<T>> {
+pub(crate) fn ints<T: TryFrom<i64>>(arr: &PyReadonlyArray1<i64>, what: &str) -> PyResult<Vec<T>> {
     arr.as_slice()?
         .iter()
         .enumerate()
@@ -37,7 +37,7 @@ fn ints<T: TryFrom<i64>>(arr: &PyReadonlyArray1<i64>, what: &str) -> PyResult<Ve
         .collect()
 }
 
-fn pairs(arr: &PyReadonlyArray2<i64>, what: &str) -> PyResult<Vec<(u32, u32)>> {
+pub(crate) fn pairs(arr: &PyReadonlyArray2<i64>, what: &str) -> PyResult<Vec<(u32, u32)>> {
     let shape = arr.shape();
     if shape[1] != 2 {
         return Err(invalid(format!(

@@ -39,10 +39,10 @@ fn bad(message: impl Into<String>) -> SchedulingError {
 }
 
 /// Inventory below this many tonnes has no defined mixed grade.
-pub(crate) const EMPTY_TONNES: f64 = 1e-6;
+pub const EMPTY_TONNES: f64 = 1e-6;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Bin {
+pub struct Bin {
     pub members: Vec<usize>,
     pub lower: Vec<f64>,
     pub upper: Vec<f64>,
@@ -50,7 +50,7 @@ pub(crate) struct Bin {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Pile {
+pub struct Pile {
     pub bin_of: Vec<i32>,
     pub bins: Vec<Bin>,
     pub edges: Vec<f64>,
@@ -62,7 +62,7 @@ pub(crate) struct Pile {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Blend {
+pub struct Blend {
     pub dest: usize,
     pub q: usize,
     pub lower: Vec<Option<f64>>,
@@ -71,7 +71,7 @@ pub(crate) struct Blend {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum CapKind {
+pub enum CapKind {
     Total,
     Dest(usize),
     Pile(usize),
@@ -79,7 +79,7 @@ pub(crate) enum CapKind {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Cap {
+pub struct Cap {
     pub kind: CapKind,
     pub upper: Vec<f64>,
     pub lower: Vec<f64>,
@@ -87,7 +87,7 @@ pub(crate) struct Cap {
 
 /// Validated inputs of the routing LP.
 #[derive(Clone, Debug)]
-pub(crate) struct Model {
+pub struct Model {
     pub tt: usize,
     pub df: Vec<f64>,
     pub tonnes: Vec<f64>,
@@ -103,14 +103,14 @@ pub(crate) struct Model {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Edges {
+pub enum Edges {
     Conservative,
     Optimistic,
 }
 
 /// Which way a grade-dependent term leans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Side {
+pub enum Side {
     /// A higher grade helps: payable value, lower bounds.
     Low,
     /// A higher grade hurts: upper bounds.
@@ -172,7 +172,7 @@ fn check_period_list(name: &str, upper: &[Option<f64>], tt: usize) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn prepare_model(
+pub fn prepare_model(
     blocks: &mut BlockInput,
     horizon: &Horizon,
     dests: &[DestinationRule],
@@ -397,7 +397,7 @@ pub(crate) fn prepare_model(
 }
 
 /// How mining periods enter the LP.
-pub(crate) enum Extraction<'a> {
+pub enum Extraction<'a> {
     /// Each block's period is given (-1 unmined).
     Fixed(&'a [i32]),
     /// Cumulative fractions `y[i, t]` are free under the precedence arcs `(i needs j)`.
@@ -406,7 +406,7 @@ pub(crate) enum Extraction<'a> {
 
 /// Linearization point of the successive-LP mixing pass: the bilinear reclaimed attribute
 /// mass `(A / P) r` becomes `g0 r + (r0 / P0)(A - g0 P)` around the current plan.
-pub(crate) struct Linearization<'a> {
+pub struct Linearization<'a> {
     pub plan: &'a Plan,
     /// Pre-reclaim tonnes `P0` per `sidx`.
     pub pre_tonnes: &'a [f64],
@@ -415,7 +415,7 @@ pub(crate) struct Linearization<'a> {
     pub trust: f64,
 }
 
-pub(crate) struct LpVars {
+pub struct LpVars {
     /// Per block: `(sink, period, column)`.
     pub w: Vec<Vec<(usize, usize, usize)>>,
     pub r: Vec<Option<usize>>,
@@ -445,7 +445,7 @@ fn lp_budget(m: &Model, ext: &Extraction, max_memory_bytes: Option<u64>) -> Resu
 
 /// Builds the routing LP: the conservative or optimistic binned model, or with `mix` the
 /// trust-region linearization of perfect mixing.
-pub(crate) fn build_lp(
+pub fn build_lp(
     m: &Model,
     ext: &Extraction,
     edges: Edges,
@@ -773,7 +773,7 @@ pub(crate) fn build_lp(
 }
 
 /// Optimal `x` and objective, or `InfeasibleSchedule`.
-pub(crate) fn solve_lp(lp: &LpModel) -> Result<(Vec<f64>, f64)> {
+pub fn solve_lp(lp: &LpModel) -> Result<(Vec<f64>, f64)> {
     let solver = SimplexSolver::new(LpSettings {
         primal_tol: 1e-9,
         dual_tol: 1e-9,
@@ -796,7 +796,7 @@ pub(crate) fn solve_lp(lp: &LpModel) -> Result<(Vec<f64>, f64)> {
 
 /// A routing plan: each block's period and sink fractions, and the reclaim tonnes.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Plan {
+pub struct Plan {
     pub period: Vec<i32>,
     /// Indexed `i * sinks + s`.
     pub route: Vec<f64>,
@@ -806,7 +806,7 @@ pub(crate) struct Plan {
 
 /// The plan of a fixed-extraction LP solution, with fractions summing to 1 and reclaim
 /// scaled down where solver tolerance overdraws a bin.
-pub(crate) fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
+pub fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
     let ns = m.sinks();
     let mut route = vec![0.0; m.n() * ns];
     for (i, cols) in vars.w.iter().enumerate() {
@@ -837,7 +837,7 @@ pub(crate) fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> 
 }
 
 /// Bin inflow tonnes and attribute masses of a plan, indexed `sidx` and `sidx * Q + q`.
-pub(crate) fn inflows(m: &Model, plan: &Plan) -> (Vec<f64>, Vec<f64>) {
+pub fn inflows(m: &Model, plan: &Plan) -> (Vec<f64>, Vec<f64>) {
     let (nd, ns, nq) = (m.nd(), m.sinks(), m.attrs.len());
     let len = m.piles.len() * m.jmax * m.tt;
     let mut tons: Vec<NeumaierSum> = (0..len).map(|_| NeumaierSum::new()).collect();
@@ -895,7 +895,7 @@ fn settle(m: &Model, plan: &mut Plan) {
 /// A plan under perfect mixing: inventories, mixed grades, values, and the worst relative
 /// violation of the hard grade rows at true grades.
 #[derive(Clone, Debug)]
-pub(crate) struct Evaluation {
+pub struct Evaluation {
     pub inflow: Vec<f64>,
     pub closing: Vec<f64>,
     /// Pre-reclaim tonnes per `sidx`.
@@ -911,7 +911,7 @@ pub(crate) struct Evaluation {
     pub feed: Vec<f64>,
 }
 
-pub(crate) fn evaluate(m: &Model, plan: &Plan) -> Evaluation {
+pub fn evaluate(m: &Model, plan: &Plan) -> Evaluation {
     let (tt, nd, ns, nq) = (m.tt, m.nd(), m.sinks(), m.attrs.len());
     let (inflow, in_mass) = inflows(m, plan);
     let len = inflow.len();

@@ -6,6 +6,7 @@ use pyo3::types::PyType;
 mod inputs;
 mod openpit;
 mod stockpile;
+mod strategic;
 mod underground;
 
 /// `minescheduling.errors.<kind>` raised with `message`.
@@ -69,5 +70,6 @@ fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     openpit::register(m)?;
     stockpile::register(m)?;
     underground::register(m)?;
+    strategic::register(m)?;
     Ok(())
 }

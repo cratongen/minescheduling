@@ -280,3 +280,45 @@ Validation instances (performance numbers not measured):
 ### Deliberately Left Out of M4
 - **Dynamic stope boundary reshaping inside the scheduler**: Stope shapes and conflict-clique selection belong to `mineplanning` (M2/M4); `minescheduling` takes the selected stope set (or candidate scenario sets) as fixed geometric inputs.
 - **Block caving and sublevel caving draw-column interaction rules**: Caving is out of scope per the ecosystem charter.
+
+## 9. Departures in the Implementation
+
+- **Direct LP**: the in-house simplex solver solves the LP relaxation of the coupled
+  model directly, with no Bienstock-Zuckerberg decomposition or pseudoflow pricing.
+  `lp_upper_bound` is its value. The model size goes into the memory estimate, so a
+  large model raises `InvalidInput` against `max_memory_bytes` before the LP is built.
+- **Whole-period stopes**: each stope is mined in one period and backfilled in one later
+  period, so `y[m,t]`, `F[m,t]`, and `Y[l,t]` are cumulative binaries and the partial
+  fractions `W` and completion binaries `c` of section 3.1 collapse into them. Strategic
+  periods are long next to a stope's life, and the activity scheduler of M2 covers
+  partial progress. `rate_table` is dropped for the same reason: hoisting and backfill
+  limits cap a period's work. The active-stope binary `u` is the mining event `dy`
+  itself, and `v[l,t]` exists only when `max_active_levels_per_period` is set.
+- **Costs**: `stope_mining_cost_per_t` is charged on top of the destination's mining
+  cost, and ore drive metres count against the development limit in the stope's
+  mining period at `drive_cost_per_m`. Every cost falls in the period of its event.
+- **Search**: the constructive pass places stopes in arc order at their LP period for
+  every `alpha_points` threshold, plus one pass over every stope, and opens levels as
+  late as the limits allow. Moves that drop a level with the levels and stopes after
+  it follow. No clique or cover cuts are added, and no CPM preprocessing runs; the
+  arc rows set the columns that cannot be 1 to 0 when the model is built.
+- **Windows**: a window frees the binaries of the stopes and levels whose event falls
+  in or after it, nearest first, up to `max_window_free_vars`, and ties each freed
+  family's columns between the window's end and its old event to the window's last
+  column. A new schedule is kept only when a routing LP with its binaries fixed beats
+  the incumbent.
+- **Outputs**: `stope_period` and `fill_period` replace `stope_start_period` and
+  `stope_finish_period`. `routing_fractions` has shape (M, S) over destinations then
+  stockpiles, since a stope's tonnes all leave in its mining period. `routing` is the
+  `StockpileScheduleResult` of the mined stopes with fixed periods, which carries the
+  bin flows (`bin_closing_tonnes` among them). The result adds `level_table()` and
+  `period_table()`.
+- **Extra keywords**: `destination_limits` (per-period `CapacityLimit` rows on the
+  routed tonnes and metal), `alpha_points`, `node_limit`, and `max_memory_bytes`.
+  `predecessor_levels` takes `(succ, pred)` level id pairs.
+- **Test sizes**: brute force over every mining and fill period of 18 stopes is out of
+  reach, so the exact test uses 3 levels of 2 stopes over 4 periods (two instances, one
+  with a gap between the LP bound and the optimum). The heuristic test uses 4 levels of
+  3 stopes over 5 periods and checks it against the exact optimum of the same instance,
+  and the unprofitable level test uses 2 levels. The mill routing of the brute force is
+  a closed-form fractional knapsack under the mill limit.

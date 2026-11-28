@@ -6,7 +6,7 @@ it. NumPy is the only required dependency, and the LP and MIP solvers are the
 pure-Rust crates of the `mineplanning` workspace, with no C or C++ solver.
 
 Release 0.1 covers strategic open-pit scheduling, cut-off policy, stockpiles
-and blending, and underground activity scheduling:
+and blending, and underground activity and strategic scheduling:
 
 - `ms.Horizon` holds period lengths and end-of-period discount factors
   `(1 + d) ** -tau_t`.
@@ -31,6 +31,10 @@ and blending, and underground activity scheduling:
   production, and backfill with finish-to-start lags, rate tables, period
   capacities, and primary/secondary stope sequencing. It also reports an LP
   upper bound next to the schedule NPV.
+- `ms.schedule_underground_strategic` picks the period each stope is mined and
+  backfilled and each level (`ms.LevelOpeningSpec`) opens, and routes the mined
+  tonnes through destinations, stockpiles, and blending limits. Small models get a
+  proven optimum; the LP upper bound sits next to the NPV.
 - `ms.colour_primary_secondary_stopes` alternates touching stopes between
   primary and secondary and names the stopes of any odd cycle.
 
