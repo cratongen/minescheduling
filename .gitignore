@@ -1,4 +1,5 @@
 /target
+mise.local.toml
 __pycache__/
 /.venv
 *.pyd

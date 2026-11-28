@@ -4,6 +4,25 @@
 It covers open-pit and underground scheduling with equal commitment from the
 first milestone, and it has zero dependency on `boitata`.
 
+## Development
+
+```sh
+mise install          # toolchains from mise.toml and rust-toolchain.toml
+mise run build        # cargo build --workspace
+mise run test         # cargo tests, maturin develop, pytest
+mise run lint         # rustfmt --check, clippy -D warnings, ruff check and format --check
+mise run verify       # lint, then test
+mise run examples     # rerun examples/NN-*/*.py
+mise run docs         # mkdocs serve
+mise run docs-build   # mkdocs build --strict
+```
+
+Layout: `crates/core` (horizon, destinations, capacities, the
+Bienstock-Zuckerberg LP, TopoSort rounding, local search, and balance checks),
+`crates/openpit` (block and panel scheduling, phase generation), `crates/py`
+(`pyo3` bindings), `python/minescheduling` (package, `.pyi` stub,
+`datasets`, `errors`), `python/tests`, `examples`, and `docs`.
+
 ## Ecosystem and data flow
 
 `numpy` is the only required Python runtime dependency. `minescheduling` does
@@ -182,6 +201,17 @@ worked example, and the runnable acceptance check below.
   below the schedule NPV; and on a small block model below the exact threshold,
   the schedule NPV matches the exact integer optimum from the in-house
   branch-and-bound solver.
+- **Status**: done: the workspace (`crates/core`, `crates/openpit`,
+  `crates/py`), `ms.schedule_openpit_dbs`, `ms.generate_schedule_phases`
+  (with `split_components` and the `v_sd_undesigned` and
+  `v_sd_undesigned_k_pm1` diagnostics, defined in design section 9), and
+  `ms.schedule_phase_benches` ship with stubs, docs, an example, and the
+  acceptance test, which checks the exact branch against an independent brute
+  force. Departures recorded in design section 9: period summaries live in
+  `crates/core` (the `report` crate comes with M6), the 30 balance models are
+  seeded pytest cases with a NumPy oracle rather than `proptest` cases, and
+  no `criterion` harness or `mise run bench` task exists yet (benchmarks not
+  measured).
 
 ### M2: Underground development and stope activity scheduling with sequencing
 

@@ -385,3 +385,50 @@ Validation benchmarks to run once the M1 code lands (timings and gaps are not me
 - Receding-horizon / rolling-window LP decomposition is excluded because myopic look-ahead windows cannot value material stockpiled for late-life reclaim.
 - Fuzzy c-means spatial-temporal clustering and greedy DFS cone repair for phase generation are excluded in favour of exact 1D DP clustering on monotone $\bar t_b$ and shrinking morphological deferral.
 - Grade-binned stockpiles, dynamic Lane cut-off optimization, and head-grade blending wait for Milestone 3.
+
+## 9. Implementation Status
+
+Status: done. What shipped, and where it departs from the sections above:
+
+- Crates are `core`, `openpit`, and `py`. The local search lives in
+  `crates/core/src/search.rs` and the period summaries in
+  `crates/core/src/balance.rs`; no `report` crate exists yet.
+- `OpenPitScheduleResult` and `PhaseDesignResult` carry every property of
+  section 2.1, and `generate_schedule_phases` takes `split_components`.
+- Sections 2.1 to 3 name `v_sd_undesigned` and `v_sd_undesigned_k_pm1` but do
+  not define them. The owner has not decided a definition; the code uses this
+  one. `v_sd_undesigned` is the NPV of `schedule_phase_benches` on the
+  clustered phases of step 5.2 before the width rule of step 5.3, at the chosen
+  `K`. `v_sd_undesigned_k_pm1` is the same NPV with `K - 1` and `K + 1`
+  clustered phases, each split by the same tonnage bounds relative to its own
+  mean phase tonnage. The panel schedules use the DBS schedule's horizon,
+  destinations, capacities, sinking rate, memory budget, and seed, so the
+  schedule result now stores its capacities, sinking rate, and memory budget.
+  `generate_schedule_phases` takes an extra `bench_lag` keyword (default 2)
+  for those panel schedules. Each one is feasible for the block problem, which
+  gives the invariant `v_sd_undesigned <= v_lp`. A value is NaN when its phase
+  count is 0 or above the number of distinct `t_bar` levels, when no split
+  meets the tonnage bounds, or when the panel problem is infeasible. Before
+  scheduling, the clustered phase ids are raised along arcs so every cumulative
+  phase is closed; only floating-point noise in `t_bar` can make that step
+  change anything.
+- `split_components` follows the `mineplanning` M5 pushback design: the
+  connected components of each increment `S'_k \ S'_{k-1}`, taking arcs as
+  undirected edges, are always reported in `component_tonnes`. With the flag set,
+  each component becomes its own sub-phase, ordered by tonnage-weighted mean
+  `t_bar` and then by first block, and `parent_phase` maps sub-phases back to
+  clustered phases. `thresholds` keeps one entry per clustered phase.
+- `generate_schedule_phases` without `num_phases` takes the largest
+  `K <= min(T, n)` whose tonnage bounds admit a split, and bounds that admit
+  none raise `InvalidInput`.
+- `schedule_phase_benches` schedules each (phase, bench) panel as one
+  indivisible unit and also takes `exact_threshold_block_periods` and
+  `max_memory_bytes`.
+- The branch and bound runs on node limits rather than a clock, so results
+  repeat bit for bit. The window MIPs run in two phases: first the capacity
+  slack, then NPV.
+- The 30 balance models of section 6.4 are seeded pytest cases, not
+  `proptest` cases. An independent NumPy balance check is the oracle. This
+  departs from the written design and waits for the owner to accept it.
+- There is no `criterion` harness and no `mise run bench` task yet.
+- Benchmarks of section 7 are not measured.

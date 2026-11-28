@@ -1,0 +1,265 @@
+//! Engine checks against independent oracles: the full LP solved directly by the simplex
+//! solver, and exhaustive enumeration of integer schedules.
+
+use mineplanning_solver::{LpModel, LpStatus, Sense};
+use minescheduling_core::bz::TimeExpandedGraph;
+use minescheduling_core::{
+    BzSettings, PrecedenceGraph, Problem, SideRow, UnitSettings, Xoshiro256PlusPlus,
+    schedule_units, solve_bz,
+};
+
+/// A seeded 2D section, `nx` wide and `nz` deep, with one-bench 45 degree precedence.
+fn section(nx: usize, nz: usize, seed: u64, t: usize) -> Problem {
+    let n = nx * nz;
+    let mut rng = Xoshiro256PlusPlus::seed(seed);
+    let mut unit = || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let mut arcs = Vec::new();
+    // Row iz = 0 is the top bench.
+    for iz in 1..nz {
+        for ix in 0..nx {
+            for dx in [-1i64, 0, 1] {
+                let jx = ix as i64 + dx;
+                if (0..nx as i64).contains(&jx) {
+                    arcs.push(((iz * nx + ix) as u32, ((iz - 1) * nx + jx as usize) as u32));
+                }
+            }
+        }
+    }
+    let graph = PrecedenceGraph::from_arcs(n as u32, arcs).unwrap();
+    let tonnes: Vec<f64> = (0..n).map(|_| 900.0 + 200.0 * unit()).collect();
+    let value: Vec<f64> = (0..n)
+        .map(|i| {
+            tonnes[i]
+                * (if unit() < 0.4 {
+                    6.0 + 10.0 * unit()
+                } else {
+                    -2.0
+                })
+        })
+        .collect();
+    let ore: Vec<f64> = (0..n)
+        .map(|i| if value[i] > 0.0 { tonnes[i] } else { 0.0 })
+        .collect();
+    let discount: Vec<f64> = (1..=t).map(|k| 1.1f64.powi(-(k as i32))).collect();
+    let rows = vec![
+        SideRow {
+            name: "mining".into(),
+            q: tonnes,
+            upper: vec![3200.0; t],
+            lower: vec![0.0; t],
+        },
+        SideRow {
+            name: "milling".into(),
+            q: ore,
+            upper: vec![1500.0; t],
+            lower: vec![0.0; t],
+        },
+    ];
+    let bench = (0..n).map(|i| (i / nx) as i64).collect();
+    Problem::new(graph, value, discount, rows, vec![0; n], bench).unwrap()
+}
+
+/// The cumulative LP built in full and solved by the simplex solver.
+fn full_lp(p: &Problem) -> f64 {
+    let (n, t) = (p.n(), p.t());
+    let mut lp = LpModel::new(Sense::Maximize);
+    for i in 0..n {
+        for s in 0..t {
+            lp.add_col(p.cumulative_coefficient(i, s), 0.0, 1.0)
+                .unwrap();
+        }
+    }
+    for i in 0..n {
+        for s in 0..t {
+            if s + 1 < t {
+                lp.add_row(
+                    f64::NEG_INFINITY,
+                    0.0,
+                    &[(i * t + s, 1.0), (i * t + s + 1, -1.0)],
+                )
+                .unwrap();
+            }
+            for &j in p.graph.predecessors(i as u32) {
+                lp.add_row(
+                    f64::NEG_INFINITY,
+                    0.0,
+                    &[(i * t + s, 1.0), (j as usize * t + s, -1.0)],
+                )
+                .unwrap();
+            }
+        }
+    }
+    for row in &p.rows {
+        for s in 0..t {
+            let mut e = Vec::new();
+            for i in 0..n {
+                e.push((i * t + s, row.q[i]));
+                if s > 0 {
+                    e.push((i * t + s - 1, -row.q[i]));
+                }
+            }
+            lp.add_row(f64::NEG_INFINITY, row.upper[s], &e).unwrap();
+        }
+    }
+    let sol = lp.solve().unwrap();
+    assert_eq!(sol.status, LpStatus::Optimal);
+    sol.objective
+}
+
+/// Best NPV over every precedence- and capacity-feasible integer schedule, by depth-first
+/// enumeration of period assignments in topological order.
+fn brute_force(p: &Problem) -> f64 {
+    fn go(p: &Problem, k: usize, period: &mut Vec<i32>, used: &mut Vec<f64>, best: &mut f64) {
+        let t = p.t();
+        if k == p.n() {
+            *best = best.max(p.npv(period));
+            return;
+        }
+        let i = p.order[k] as usize;
+        let earliest = p
+            .graph
+            .predecessors(i as u32)
+            .iter()
+            .map(|&j| period[j as usize])
+            .max()
+            .unwrap_or(0);
+        let mut options = vec![-1];
+        if p.graph
+            .predecessors(i as u32)
+            .iter()
+            .all(|&j| period[j as usize] >= 0)
+        {
+            options.extend(earliest.max(0)..t as i32);
+        }
+        for o in options {
+            let fits = o < 0
+                || p.rows.iter().enumerate().all(|(r, row)| {
+                    used[r * t + o as usize] + row.q[i] <= row.upper[o as usize] + 1e-9
+                });
+            if !fits {
+                continue;
+            }
+            period[i] = o;
+            if o >= 0 {
+                for (r, row) in p.rows.iter().enumerate() {
+                    used[r * t + o as usize] += row.q[i];
+                }
+            }
+            go(p, k + 1, period, used, best);
+            if o >= 0 {
+                for (r, row) in p.rows.iter().enumerate() {
+                    used[r * t + o as usize] -= row.q[i];
+                }
+            }
+            period[i] = -1;
+        }
+    }
+    let mut best = f64::NEG_INFINITY;
+    go(
+        p,
+        0,
+        &mut vec![-1; p.n()],
+        &mut vec![0.0; p.rows.len() * p.t()],
+        &mut best,
+    );
+    best
+}
+
+#[test]
+fn bz_bound_matches_the_full_lp() {
+    for seed in 0..6 {
+        let p = section(6, 3, seed, 3);
+        let te = TimeExpandedGraph::build(&p).unwrap();
+        let bz = solve_bz(
+            &p,
+            &te,
+            &BzSettings {
+                rel_tol: 1e-9,
+                max_iters: 500,
+            },
+        )
+        .unwrap();
+        let lp = full_lp(&p);
+        let tol = 1e-6 * lp.abs().max(1.0);
+        assert!(
+            bz.lp_upper_bound >= lp - tol,
+            "seed {seed}: UB {} < LP {lp}",
+            bz.lp_upper_bound
+        );
+        assert!(
+            bz.master_lower_bound <= lp + tol,
+            "seed {seed}: LB {} > LP {lp}",
+            bz.master_lower_bound
+        );
+        assert!(
+            (bz.lp_upper_bound - lp).abs() <= tol,
+            "seed {seed}: UB {} vs LP {lp}",
+            bz.lp_upper_bound
+        );
+    }
+}
+
+#[test]
+fn exact_and_heuristic_paths_against_enumeration() {
+    for seed in 0..5 {
+        let p = section(4, 3, 100 + seed, 3);
+        let opt = brute_force(&p);
+        let exact = schedule_units(&p, &UnitSettings::default()).unwrap();
+        let heur = schedule_units(
+            &p,
+            &UnitSettings {
+                exact_threshold: 0,
+                ..UnitSettings::default()
+            },
+        )
+        .unwrap();
+        let tol = 1e-7 * opt.abs().max(1.0);
+        assert_eq!(exact.method, "exact");
+        assert!(
+            (exact.npv - opt).abs() <= tol,
+            "seed {seed}: exact {} vs {opt}",
+            exact.npv
+        );
+        assert!(
+            heur.npv <= opt + tol,
+            "seed {seed}: heuristic {} above {opt}",
+            heur.npv
+        );
+        assert!(
+            opt <= exact.lp_upper_bound + tol,
+            "seed {seed}: optimum above the LP bound"
+        );
+        for s in [&exact, &heur] {
+            assert!(p.precedence_feasible(&s.period));
+            assert_eq!(p.violation(&p.usage(&s.period)), 0.0);
+        }
+    }
+}
+
+#[test]
+fn schedules_repeat_bit_for_bit() {
+    let p = section(7, 4, 9, 4);
+    let s = UnitSettings {
+        exact_threshold: 0,
+        ..UnitSettings::default()
+    };
+    let a = schedule_units(&p, &s).unwrap();
+    let b = schedule_units(&p, &s).unwrap();
+    assert_eq!(a.period, b.period);
+    assert_eq!(a.npv.to_bits(), b.npv.to_bits());
+    assert_eq!(a.lp_upper_bound.to_bits(), b.lp_upper_bound.to_bits());
+}
+
+#[test]
+fn memory_budget_is_checked_before_allocating() {
+    let p = section(4, 3, 1, 3);
+    let err = schedule_units(
+        &p,
+        &UnitSettings {
+            max_memory_bytes: Some(1000),
+            ..UnitSettings::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("max_memory_bytes"), "{err}");
+}

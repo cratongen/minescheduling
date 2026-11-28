@@ -1,0 +1,26 @@
+site_name: minescheduling
+site_description: Open-pit and underground mine production scheduling on a pure-Rust solver core.
+docs_dir: docs
+exclude_docs: |
+  design/
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+  - toc:
+      permalink: true
+nav:
+  - Home: index.md
+  - Guide:
+      - Open-pit direct block scheduling and phases: guide/openpit-dbs.md

@@ -1,0 +1,49 @@
+# minescheduling
+
+`minescheduling` (`import minescheduling as ms`) schedules open-pit and
+underground mines period by period. A Rust core does the work and Python calls
+it. NumPy is the only required dependency, and the LP and MIP solvers are the
+pure-Rust crates of the `mineplanning` workspace, with no C or C++ solver.
+
+Release 0.1 covers strategic open-pit scheduling:
+
+- `ms.Horizon` holds period lengths and end-of-period discount factors
+  `(1 + d) ** -tau_t`.
+- `ms.DestinationRule` values each block at a mill, leach, or waste
+  destination, and every block takes its best destination.
+- `ms.CapacityLimit` bounds mined tonnes, destination tonnes, or processed
+  metal in each period, with optional hard lower limits.
+- `ms.schedule_openpit_dbs` schedules every block. It reports the certified LP
+  upper bound next to the schedule NPV, so you can read the optimality gap.
+- `ms.generate_schedule_phases` turns the LP schedule into nested pushback
+  phases that honour minimum mining and pushback widths.
+- `ms.schedule_phase_benches` schedules the (phase, bench) panels of a phase
+  design with a bench lag between pushbacks.
+
+## Inputs
+
+A block model arrives as an object with `__minetypes__()` (protocol version 1,
+kind `block_model` or `grid`), as a mapping with the same keys, or as raw
+`coords`, `tonnes`, and attribute arrays. The origin is the minimum corner of
+cell `(0, 0, 0)`, the linear cell index runs x fastest and z slowest, and 3D
+columns are shaped `(nz, ny, nx)`. Lengths are metres and density is t/m3;
+NaN or zero density marks air. Regular and masked layouts work. A sub-blocked
+or rotated model raises `InvalidInput`. Attributes can also come from any
+object of kind `table`.
+
+Precedence is an integer array of shape `(E, 2)`: row `(i, j)` means block
+`i` needs block `j` mined first or in the same period. A cycle raises
+`InvalidInput` and names its blocks.
+
+## Outputs
+
+`OpenPitScheduleResult` is protocol kind `table` with one row per block and
+exports to Arrow, polars, pandas, and pyarrow. `period_table()` gives tonnes
+and metal by destination, cash flow, and discounted cash flow per period.
+`to_block_model(base)` returns a new block model dict with the schedule
+columns and leaves `base` alone. Every Rust-backed type supports
+`to_json`/`from_json` and pickling.
+
+## Performance
+
+Not measured. No benchmark has run yet.

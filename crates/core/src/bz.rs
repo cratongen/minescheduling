@@ -1,0 +1,441 @@
+//! Bienstock-Zuckerberg decomposition of the LP relaxation of the cumulative PCPSP.
+//!
+//! The LP is `max sum c_{i,t} y_{i,t}` over the time-expanded closure polytope
+//! (`y_{i,t} <= y_{j,t}` on precedence arcs, `y_{i,t-1} <= y_{i,t}`, `0 <= y <= 1`) with the
+//! periodic side rows `sum_i q_{r,i} (y_{i,t} - y_{i,t-1}) <= U_{r,t}`. A hard lower bound
+//! `L_{r,t}` enters as `z_{r,t} - sum_i q_{r,i} (y_{i,t} - y_{i,t-1}) <= 0` with
+//! `0 <= z_{r,t} <= L_{r,t}` and objective term `M_{r,t} (z_{r,t} - L_{r,t})`, so every side row
+//! is `<=` with a non-negative right-hand side and `y = 0, z = 0` is always feasible.
+//!
+//! Each iteration solves a restricted master in which `y` is constant on the cells of a
+//! partition of the time-expanded nodes (a lower bound on the LP), prices the side-row duals
+//! into node weights, and solves the maximum-weight closure with pseudoflow (an upper bound by
+//! Lagrangian duality). The closure splits every cell it cuts. When no cell splits, the two
+//! bounds meet.
+
+use std::collections::HashMap;
+
+use mineplanning_solver::pseudoflow::run_workspace;
+use mineplanning_solver::{
+    LpModel, LpStatus, PrecedenceGraph, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
+};
+
+use crate::error::{Result, SchedulingError, invalid};
+use crate::problem::Problem;
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BzSettings {
+    /// Stop when `(UB - LB) / max(1, |UB|) <= rel_tol`.
+    pub rel_tol: f64,
+    pub max_iters: usize,
+}
+
+impl Default for BzSettings {
+    fn default() -> Self {
+        Self {
+            rel_tol: 1e-6,
+            max_iters: 200,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BzResult {
+    /// Cumulative LP fractions, indexed `i * T + t`.
+    pub y_lp: Vec<f64>,
+    /// Certified upper bound on the LP optimum (and so on every integer schedule).
+    pub lp_upper_bound: f64,
+    /// Objective of the last restricted master, a lower bound on the LP optimum.
+    pub master_lower_bound: f64,
+    /// Upper side-row multipliers at the best bound, indexed `r * T + t`.
+    pub dual_multipliers: Vec<f64>,
+    pub iterations: usize,
+    pub cells: usize,
+}
+
+/// Time-expanded precedence graph over the nodes `(i, t)` with `t >= earliest[i]`.
+pub struct TimeExpandedGraph {
+    pub num_blocks: usize,
+    pub num_periods: usize,
+    /// Node id of `(i, t)` at `i * T + t`, or `u32::MAX` before the unit's earliest period.
+    pub node_of: Vec<u32>,
+    /// `i * T + t` of each node.
+    pub gid: Vec<u32>,
+    pub graph: PrecedenceGraph,
+}
+
+/// Nodes and arcs of the time-expanded graph, without building it.
+pub fn time_expanded_size(p: &Problem) -> (u64, u64) {
+    let tt = p.t();
+    let mut nodes = 0u64;
+    let mut arcs = 0u64;
+    for i in 0..p.n() {
+        let live = tt.saturating_sub(p.earliest[i]) as u64;
+        nodes += live;
+        arcs += live * p.graph.predecessors(i as u32).len() as u64 + live.saturating_sub(1);
+    }
+    (nodes, arcs)
+}
+
+impl TimeExpandedGraph {
+    pub fn build(p: &Problem) -> Result<Self> {
+        let (n, tt) = (p.n(), p.t());
+        if n * tt > u32::MAX as usize - 1 {
+            return Err(invalid(format!(
+                "{n} units x {tt} periods exceed the u32 node ids of the time-expanded graph"
+            )));
+        }
+        let mut node_of = vec![NONE; n * tt];
+        let mut gid = Vec::new();
+        for i in 0..n {
+            for t in p.earliest[i]..tt {
+                node_of[i * tt + t] = gid.len() as u32;
+                gid.push((i * tt + t) as u32);
+            }
+        }
+        let mut arcs = Vec::new();
+        for i in 0..n {
+            for t in p.earliest[i]..tt {
+                let u = node_of[i * tt + t];
+                for &j in p.graph.predecessors(i as u32) {
+                    arcs.push((u, node_of[j as usize * tt + t]));
+                }
+                if t + 1 < tt {
+                    arcs.push((u, node_of[i * tt + t + 1]));
+                }
+            }
+        }
+        let graph = PrecedenceGraph::from_arcs(gid.len() as u32, arcs)?;
+        Ok(Self {
+            num_blocks: n,
+            num_periods: tt,
+            node_of,
+            gid,
+            graph,
+        })
+    }
+}
+
+struct LowerRow {
+    r: usize,
+    t: usize,
+    bound: f64,
+    penalty: f64,
+}
+
+struct Master {
+    alpha: Vec<f64>,
+    objective: f64,
+    mu: Vec<f64>,
+    nu: Vec<f64>,
+}
+
+struct Rows {
+    upper: Vec<(usize, usize)>,
+    lower: Vec<LowerRow>,
+    up_idx: Vec<usize>,
+    low_idx: Vec<usize>,
+}
+
+fn side_rows(p: &Problem) -> Rows {
+    let tt = p.t();
+    let nr = p.rows.len();
+    let mut upper = Vec::new();
+    let mut lower = Vec::new();
+    let mut up_idx = vec![usize::MAX; nr * tt];
+    let mut low_idx = vec![usize::MAX; nr * tt];
+    for (r, row) in p.rows.iter().enumerate() {
+        // Phase-I weight: far above the value any unit of consumption can buy.
+        let mut ratio: f64 = 1.0;
+        for i in 0..p.n() {
+            if row.q[i] > 0.0 {
+                ratio = ratio.max(p.value[i].abs() / row.q[i]);
+            }
+        }
+        for t in 0..tt {
+            if row.upper[t].is_finite() {
+                up_idx[r * tt + t] = upper.len();
+                upper.push((r, t));
+            }
+            if row.lower[t] > 0.0 {
+                low_idx[r * tt + t] = lower.len();
+                lower.push(LowerRow {
+                    r,
+                    t,
+                    bound: row.lower[t],
+                    penalty: 1e3 * ratio,
+                });
+            }
+        }
+    }
+    Rows {
+        upper,
+        lower,
+        up_idx,
+        low_idx,
+    }
+}
+
+fn solve_master(
+    p: &Problem,
+    te: &TimeExpandedGraph,
+    rows: &Rows,
+    c: &[f64],
+    cell: &[u32],
+    ncells: usize,
+) -> Result<Master> {
+    let tt = p.t();
+    let nr = p.rows.len();
+    let nv = te.gid.len();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for u in 0..nv {
+        for &v in te.graph.predecessors(u as u32) {
+            let (a, b) = (cell[u], cell[v as usize]);
+            if a != b {
+                pairs.push((a, b));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let nup = rows.upper.len();
+    let nside = nup + rows.lower.len();
+    let mut obj = vec![0.0; ncells];
+    let mut coef = vec![0.0; ncells * nside];
+    for u in 0..nv {
+        let g = te.gid[u] as usize;
+        let (i, t) = (g / tt, g % tt);
+        let k = cell[u] as usize;
+        obj[k] += c[u];
+        for r in 0..nr {
+            let q = p.rows[r].q[i];
+            if q == 0.0 {
+                continue;
+            }
+            let here = r * tt + t;
+            if rows.up_idx[here] != usize::MAX {
+                coef[k * nside + rows.up_idx[here]] += q;
+            }
+            if rows.low_idx[here] != usize::MAX {
+                coef[k * nside + nup + rows.low_idx[here]] -= q;
+            }
+            if t + 1 < tt {
+                let next = here + 1;
+                if rows.up_idx[next] != usize::MAX {
+                    coef[k * nside + rows.up_idx[next]] -= q;
+                }
+                if rows.low_idx[next] != usize::MAX {
+                    coef[k * nside + nup + rows.low_idx[next]] += q;
+                }
+            }
+        }
+    }
+    let mut lp = LpModel::new(Sense::Maximize);
+    for _ in &pairs {
+        lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
+    }
+    for &(r, t) in &rows.upper {
+        lp.add_row(f64::NEG_INFINITY, p.rows[r].upper[t], &[])?;
+    }
+    for _ in &rows.lower {
+        lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
+    }
+    let np = pairs.len();
+    let mut entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ncells];
+    for (row, &(a, b)) in pairs.iter().enumerate() {
+        entries[a as usize].push((row, 1.0));
+        entries[b as usize].push((row, -1.0));
+    }
+    for k in 0..ncells {
+        for s in 0..nside {
+            let v = coef[k * nside + s];
+            if v != 0.0 {
+                entries[k].push((np + s, v));
+            }
+        }
+        lp.add_col_with(obj[k], 0.0, 1.0, &entries[k])?;
+    }
+    for (s, low) in rows.lower.iter().enumerate() {
+        lp.add_col_with(low.penalty, 0.0, low.bound, &[(np + nup + s, 1.0)])?;
+    }
+    let sol = SimplexSolver::default().solve(&lp)?;
+    if sol.status != LpStatus::Optimal {
+        return Err(SchedulingError::SolverError(format!(
+            "the Bienstock-Zuckerberg master LP ended {}",
+            sol.status.as_str()
+        )));
+    }
+    let mut mu = vec![0.0; nr * tt];
+    let mut nu = vec![0.0; nr * tt];
+    for (s, &(r, t)) in rows.upper.iter().enumerate() {
+        mu[r * tt + t] = sol.row_duals[np + s].max(0.0);
+    }
+    for (s, low) in rows.lower.iter().enumerate() {
+        nu[low.r * tt + low.t] = sol.row_duals[np + nup + s].max(0.0);
+    }
+    let penalty_const: f64 = rows.lower.iter().map(|l| l.penalty * l.bound).sum();
+    Ok(Master {
+        alpha: sol.x[..ncells].iter().map(|a| a.clamp(0.0, 1.0)).collect(),
+        objective: sol.objective - penalty_const,
+        mu,
+        nu,
+    })
+}
+
+/// Solves the LP relaxation of `p` by Bienstock-Zuckerberg decomposition.
+pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> Result<BzResult> {
+    if !(settings.rel_tol.is_finite() && settings.rel_tol > 0.0) {
+        return Err(invalid(format!(
+            "bz_rel_tol must be finite and > 0; got {}",
+            settings.rel_tol
+        )));
+    }
+    if settings.max_iters == 0 {
+        return Err(invalid("bz_max_iters must be at least 1"));
+    }
+    let (n, tt) = (p.n(), p.t());
+    let nr = p.rows.len();
+    let nv = te.gid.len();
+    let rows = side_rows(p);
+    let c: Vec<f64> = te
+        .gid
+        .iter()
+        .map(|&g| p.cumulative_coefficient(g as usize / tt, g as usize % tt))
+        .collect();
+
+    // First partition: period, sign of the unit value, and bench.
+    let mut keys: HashMap<(usize, i8, i64), u32> = HashMap::new();
+    let mut cell = vec![0u32; nv];
+    for u in 0..nv {
+        let g = te.gid[u] as usize;
+        let (i, t) = (g / tt, g % tt);
+        let sign = if p.value[i] > 0.0 {
+            1
+        } else if p.value[i] < 0.0 {
+            -1
+        } else {
+            0
+        };
+        let next = keys.len() as u32;
+        cell[u] = *keys.entry((t, sign, p.bench[i])).or_insert(next);
+    }
+    let mut ncells = keys.len();
+
+    let mut ub = f64::INFINITY;
+    let mut best_mu = vec![0.0; nr * tt];
+    let mut lb;
+    let mut y_nodes = vec![0.0; nv];
+    let mut iterations = 0;
+    let mut w = vec![0.0; nv];
+    loop {
+        iterations += 1;
+        let master = if nv == 0 {
+            Master {
+                alpha: Vec::new(),
+                objective: 0.0,
+                mu: vec![0.0; nr * tt],
+                nu: vec![0.0; nr * tt],
+            }
+        } else {
+            solve_master(p, te, &rows, &c, &cell, ncells)?
+        };
+        lb = master.objective;
+        for u in 0..nv {
+            y_nodes[u] = master.alpha[cell[u] as usize];
+        }
+
+        // Lagrangian pricing: w_{i,t} = c_{i,t} - sum_r q_{r,i} (mu_{r,t} - mu_{r,t+1}) + (same for nu).
+        let mut max_abs: f64 = 1.0;
+        for u in 0..nv {
+            let g = te.gid[u] as usize;
+            let (i, t) = (g / tt, g % tt);
+            let mut wu = c[u];
+            for r in 0..nr {
+                let q = p.rows[r].q[i];
+                if q == 0.0 {
+                    continue;
+                }
+                let k = r * tt + t;
+                let (mu_next, nu_next) = if t + 1 < tt {
+                    (master.mu[k + 1], master.nu[k + 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                wu -= q * (master.mu[k] - mu_next);
+                wu += q * (master.nu[k] - nu_next);
+            }
+            w[u] = wu;
+            max_abs = max_abs.max(wu.abs());
+        }
+        let mut bound = 0.0;
+        for &(r, t) in &rows.upper {
+            bound += master.mu[r * tt + t] * p.rows[r].upper[t];
+        }
+        for low in &rows.lower {
+            let nu = master.nu[low.r * tt + low.t];
+            bound += (low.penalty - nu).max(0.0) * low.bound - low.penalty * low.bound;
+        }
+        let mask = if nv == 0 {
+            Vec::new()
+        } else {
+            let mut ws = PseudoflowWorkspace::new(&te.graph, &w)?;
+            // A tighter tie threshold than the solver default keeps the bound certified.
+            ws.tie_threshold = 1e-12 * max_abs;
+            run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+            let mask = ws.closure_mask(&te.graph);
+            bound += ws.closure_weight(&mask);
+            // Every excluded strong root holds at most the tie threshold of excess.
+            bound += nv as f64 * ws.tie_threshold;
+            mask
+        };
+        if bound < ub {
+            ub = bound;
+            best_mu.clone_from(&master.mu);
+        }
+        let gap = (ub - lb) / ub.abs().max(1.0);
+        if gap <= settings.rel_tol || iterations >= settings.max_iters {
+            break;
+        }
+        // Split every cell the closure cuts.
+        let mut inside = vec![0u32; ncells];
+        let mut size = vec![0u32; ncells];
+        for u in 0..nv {
+            size[cell[u] as usize] += 1;
+            if mask[u] {
+                inside[cell[u] as usize] += 1;
+            }
+        }
+        let mut new_id = vec![NONE; ncells];
+        let mut split = 0;
+        for k in 0..ncells {
+            if inside[k] > 0 && inside[k] < size[k] {
+                new_id[k] = (ncells + split) as u32;
+                split += 1;
+            }
+        }
+        if split == 0 {
+            break;
+        }
+        for u in 0..nv {
+            let k = cell[u] as usize;
+            if new_id[k] != NONE && !mask[u] {
+                cell[u] = new_id[k];
+            }
+        }
+        ncells += split;
+    }
+    let mut y_lp = vec![0.0; n * tt];
+    for u in 0..nv {
+        y_lp[te.gid[u] as usize] = y_nodes[u];
+    }
+    Ok(BzResult {
+        y_lp,
+        lp_upper_bound: ub.max(lb),
+        master_lower_bound: lb,
+        dual_multipliers: best_mu,
+        iterations,
+        cells: ncells,
+    })
+}

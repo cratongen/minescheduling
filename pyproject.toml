@@ -1,0 +1,66 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "minescheduling"
+description = "Open-pit and underground mine production scheduling with a pure-Rust core"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Gustavo Pretto Scholze" }]
+keywords = ["mining", "open pit", "mine scheduling", "production scheduling", "optimization"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
+]
+dependencies = ["numpy>=1.26"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+plot = ["matplotlib>=3.8"]
+
+[project.urls]
+Repository = "https://github.com/cratongen/minescheduling"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.10,<2",
+    "pytest>=8",
+    "ruff>=0.6",
+    "mkdocs-material",
+    "pyarrow",
+]
+
+[tool.maturin]
+manifest-path = "crates/py/Cargo.toml"
+module-name = "minescheduling._minescheduling"
+python-source = "python"
+locked = true
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["I"]

@@ -1,0 +1,23 @@
+[package]
+name = "minescheduling-core"
+description = "Horizons, destinations, mass balance, and the Bienstock-Zuckerberg, TopoSort, and window-search scheduling engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+
+[dependencies]
+mineplanning-core.workspace = true
+mineplanning-solver.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mineplanning-solver.workspace = true
+
+[lints]
+workspace = true
