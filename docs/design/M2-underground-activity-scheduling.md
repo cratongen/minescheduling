@@ -322,3 +322,51 @@ Validation problem families (performance numbers not measured):
 - **Either-order disjunctive binaries ($o_{mn} \in \{0, 1\}$)** between adjacent stopes are left out because their big-$M$ LP relaxation collapses at $o_{mn} = 0.5$; users compare alternative primary/secondary patterns as explicit scenarios.
 - **OR-join ("Earliest predecessor") dependencies** are left out because backward-pass float is ill-defined under OR-joins; alternative level accesses are selected at the layout stage in `mineplanning`.
 - **Shift-level equipment cycle simulation, haul-truck queuing, and blast-radius deadlock retries** are operational dispatch concerns and are non-goals of `minescheduling`.
+
+## 9. Departures in the Implementation
+
+- **Arc inputs**: the combined `precedence_arcs` keyword is not implemented. Pass
+  `dev_precedence_arcs` (`[succ, pred]` segment pairs) and `dev_to_stope_arcs`
+  (`[stope, segment]` pairs); P4 to P6 come from the stope inputs.
+- **Vertical pairs**: `vertical_stope_arcs` rows are unordered pairs of stopes on
+  different levels. The larger `level` is the upper stope, and `level_progression`
+  sets the direction of the P6 arc. A pair on one level raises `InvalidInput`.
+- **Duplicate arcs** between the same two activities merge into one arc with the
+  largest lag.
+- **LP bound**: the in-house simplex solver solves the LP relaxation of the full
+  time-indexed model (after CPM fixing) directly, with no Bienstock-Zuckerberg
+  decomposition or pseudoflow pricing. `lp_upper_bound` is that LP value. The
+  model size goes into the memory estimate, so a large network raises
+  `InvalidInput` against `max_memory_bytes` before the LP is built.
+- **Horizon rules**: an activity that starts must finish inside the horizon
+  (`W_a,T-1 <= c_a,T-1`), and a mined stope must be filled inside it
+  (`c_p(m),T-1 <= c_b(m),T-1`). An activity whose earliest finish falls past the
+  horizon, or that depends on one, gets no variables.
+- **Values**: `stope_backfill_cost` is the total fill cost of a stope, so the fill
+  activity's value is `-backfill_cost`. A segment's value is
+  `-length_m * cost_per_m`.
+- **Zero quantities**: a zero-volume fill (the default when `stope_backfill_m3` is
+  absent) still takes one period, so P4 to P6 lags keep their meaning.
+- **Cure days**: `stope_cure_lag_days` converts with the shortest period length,
+  `ceil(days / (365.25 * min_t Delta_t) - 1e-9)`, so the lag is never shorter than
+  the given days in any period.
+- **Solver path**: a constructive pass runs once in CPM order and once for every
+  threshold in `alpha_points`, followed by moves that shift costly activities with
+  float to their latest finish, insert skipped stopes, and retry single-activity
+  moves. When the full model has at most `max_window_free_vars` binaries, branch
+  and bound solves it whole (`method` `"exact"`, or `"exact_node_limit"` when the
+  node limit stops it). Larger models use the two-period window sweep
+  (`method == "heuristic"`). Every MIP solution is placed again with exact
+  arithmetic and kept only when its NPV beats the current schedule.
+- **Extra keywords**: `alpha_points`, `node_limit`, and `max_memory_bytes`. The
+  `stope_table` accepts `diluted_tonnes`, `value`, `backfill_volume_m3`, and
+  `is_primary` as aliases, and `cure_lag_days` as a column.
+- **Rate filters**: the fields are `kind`, `level`, `id` (segment or stope id), and
+  `quantity`; kinds `level_access`, `ore_drive`, `stope_production`, and `fill` are
+  aliases of `access`, `drive`, `stope`, and `backfill`.
+- **Acceptance tests**: besides the four tests of section 6, the file checks the
+  schedule against an independent brute force over start periods on small
+  networks (equal NPV without capacities, at least the brute-force value with a
+  development limit), protocol-table inputs, determinism, serialization, and input
+  errors. Test 2 computes the proportional relaxation's period-0 stope fraction in
+  closed form rather than solving that LP.

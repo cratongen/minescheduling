@@ -5,7 +5,8 @@ underground mines period by period. A Rust core does the work and Python calls
 it. NumPy is the only required dependency, and the LP and MIP solvers are the
 pure-Rust crates of the `mineplanning` workspace, with no C or C++ solver.
 
-Release 0.1 covers strategic open-pit scheduling:
+Release 0.1 covers strategic open-pit scheduling and underground activity
+scheduling:
 
 - `ms.Horizon` holds period lengths and end-of-period discount factors
   `(1 + d) ** -tau_t`.
@@ -19,6 +20,12 @@ Release 0.1 covers strategic open-pit scheduling:
   phases that honour minimum mining and pushback widths.
 - `ms.schedule_phase_benches` schedules the (phase, bench) panels of a phase
   design with a bench lag between pushbacks.
+- `ms.schedule_underground_activities` schedules development segments, stope
+  production, and backfill with finish-to-start lags, rate tables, period
+  capacities, and primary/secondary stope sequencing. It also reports an LP
+  upper bound next to the schedule NPV.
+- `ms.colour_primary_secondary_stopes` alternates touching stopes between
+  primary and secondary and names the stopes of any odd cycle.
 
 ## Inputs
 

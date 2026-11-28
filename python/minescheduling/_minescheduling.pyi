@@ -277,6 +277,167 @@ class PhaseDesignResult:
     @staticmethod
     def from_json(data: str) -> PhaseDesignResult: ...
 
+class RateEntry:
+    """An advance or production rate for the activities a filter selects.
+
+    Parameters
+    ----------
+    filter_expr
+        Boolean expression over the fields ``kind``, ``level``, ``id``, and ``quantity``,
+        with comparisons ``== != < <= > >=``, ``and``, ``or``, ``not``, parentheses, and
+        ``true``. Kinds are ``'decline'``, ``'access'``, ``'drive'``, ``'stope'``, and
+        ``'backfill'`` (aliases ``'level_access'``, ``'ore_drive'``,
+        ``'stope_production'``, ``'fill'``). The first matching entry applies.
+    rate_per_year
+        Metres, tonnes, or cubic metres per year, scaled by each period's length.
+    rate_per_period
+        The same per period, whatever its length. Give exactly one of the two rates.
+
+    Raises
+    ------
+    InvalidInput
+        A filter that does not parse, an unknown field or kind, or not exactly one
+        finite positive rate.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.RateEntry("kind == 'drive' and level <= -300", rate_per_period=120.0).rate_per_period
+    120.0
+    """
+
+    def __init__(
+        self, filter_expr: str, rate_per_year: float | None = None, *, rate_per_period: float | None = None
+    ) -> None: ...
+    @property
+    def filter_expr(self) -> str: ...
+    @property
+    def rate_per_year(self) -> float | None: ...
+    @property
+    def rate_per_period(self) -> float | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> RateEntry: ...
+
+class UndergroundCapacity:
+    """Per-period limits of an underground activity schedule.
+
+    Parameters
+    ----------
+    development_metres
+        Metres of decline, access, and drive advance in each period; None entries (or a
+        None list) leave a period unlimited.
+    hoisting_tonnes
+        Stope production tonnes in each period.
+    backfill_m3
+        Backfill placed in each period, in cubic metres.
+    max_active_stopes_per_level
+        Largest number of stopes producing on one level in the same period.
+
+    Raises
+    ------
+    InvalidInput
+        A negative or non-finite limit. A list whose length differs from the horizon is
+        rejected when the schedule runs.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.UndergroundCapacity(hoisting_tonnes=[60000.0, None]).hoisting_tonnes
+    [60000.0, None]
+    """
+
+    def __init__(
+        self,
+        development_metres: Sequence[float | None] | None = None,
+        hoisting_tonnes: Sequence[float | None] | None = None,
+        backfill_m3: Sequence[float | None] | None = None,
+        max_active_stopes_per_level: int | None = None,
+    ) -> None: ...
+    @property
+    def development_metres(self) -> list[float | None] | None: ...
+    @property
+    def hoisting_tonnes(self) -> list[float | None] | None: ...
+    @property
+    def backfill_m3(self) -> list[float | None] | None: ...
+    @property
+    def max_active_stopes_per_level(self) -> int | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> UndergroundCapacity: ...
+
+class _UndergroundSchedule:
+    """Rust-side activity schedule; ``minescheduling.UndergroundActivityScheduleResult`` wraps it."""
+
+    @property
+    def num_activities(self) -> int: ...
+    @property
+    def num_periods(self) -> int: ...
+    @property
+    def num_dev(self) -> int: ...
+    @property
+    def num_stopes(self) -> int: ...
+    @property
+    def activity_id(self) -> NDArray[np.uint32]: ...
+    @property
+    def external_id(self) -> NDArray[np.uint32]: ...
+    @property
+    def activity_kind(self) -> NDArray[np.uint8]: ...
+    @property
+    def level(self) -> NDArray[np.int32]: ...
+    @property
+    def quantity(self) -> NDArray[np.float64]: ...
+    @property
+    def net_value(self) -> NDArray[np.float64]: ...
+    @property
+    def is_primary_stope(self) -> NDArray[np.bool_]: ...
+    @property
+    def start_period(self) -> NDArray[np.int32]: ...
+    @property
+    def finish_period(self) -> NDArray[np.int32]: ...
+    @property
+    def progress_fractions(self) -> NDArray[np.float64]: ...
+    @property
+    def rate_fractions(self) -> NDArray[np.float64]: ...
+    @property
+    def early_start(self) -> NDArray[np.float64]: ...
+    @property
+    def late_start(self) -> NDArray[np.float64]: ...
+    @property
+    def total_float(self) -> NDArray[np.float64]: ...
+    @property
+    def precedence_arcs(self) -> NDArray[np.uint32]: ...
+    @property
+    def arc_lag_periods(self) -> NDArray[np.uint16]: ...
+    @property
+    def arc_rule(self) -> list[str]: ...
+    @property
+    def npv(self) -> float: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def method(self) -> str: ...
+    @property
+    def mip_status(self) -> str | None: ...
+    @property
+    def seed(self) -> int: ...
+    @property
+    def horizon(self) -> Horizon: ...
+    @property
+    def capacities(self) -> UndergroundCapacity: ...
+    @property
+    def attribute_names(self) -> list[str]: ...
+    def attribute(self, name: str) -> NDArray[np.float64]: ...
+    def summary(self) -> dict[str, NDArray[np.float64]]: ...
+    def verify(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _UndergroundSchedule: ...
+
 def _cluster_1d(
     values: Sequence[float], masses: Sequence[float], k: int, lower: float, upper: float
 ) -> tuple[list[int], float]:
@@ -334,3 +495,35 @@ def _schedule_phase_benches(
     max_memory_bytes: int | None,
     seed: int,
 ) -> _OpenPitSchedule: ...
+def _colour_primary_secondary_stopes(
+    num_stopes: int, shared_faces: NDArray[np.int64], strike_order: NDArray[np.float64] | None
+) -> NDArray[np.bool_]: ...
+def _schedule_underground_activities(
+    horizon: Horizon,
+    rate_table: Sequence[RateEntry],
+    capacities: UndergroundCapacity,
+    dev_segment_id: NDArray[np.int64],
+    dev_kind: NDArray[np.int64],
+    dev_level: NDArray[np.int64],
+    dev_length_m: NDArray[np.float64],
+    dev_cost_per_m: NDArray[np.float64],
+    dev_arcs: NDArray[np.int64],
+    stope_id: NDArray[np.int64],
+    stope_level: NDArray[np.int64],
+    stope_tonnes: NDArray[np.float64],
+    stope_net_value: NDArray[np.float64],
+    stope_backfill_m3: NDArray[np.float64],
+    stope_backfill_cost: NDArray[np.float64],
+    stope_cure_lag_periods: NDArray[np.int64],
+    attributes: Mapping[str, NDArray[np.float64]],
+    dev_to_stope_arcs: NDArray[np.int64],
+    shared_faces: NDArray[np.int64],
+    vertical_arcs: NDArray[np.int64],
+    primary_flags: NDArray[np.bool_] | None,
+    level_progression: str,
+    alpha_points: Sequence[float],
+    max_window_free_vars: int,
+    node_limit: int,
+    max_memory_bytes: int | None,
+    seed: int,
+) -> _UndergroundSchedule: ...

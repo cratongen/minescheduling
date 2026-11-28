@@ -229,6 +229,17 @@ worked example, and the runnable acceptance check below.
   precedence, rate limits, and period capacities; no secondary stope starts
   before its adjacent primary stope finishes production, backfill, and curing
   lag; and total scheduled stope tonnes and metal equal the input stope reserves.
+- **Status**: done: `crates/underground`, `ms.schedule_underground_activities`,
+  `ms.colour_primary_secondary_stopes`, `ms.RateEntry`, and
+  `ms.UndergroundCapacity` ship with stubs, docs, an example, and the
+  acceptance test, which checks the schedule against an independent brute force
+  over start periods, a hand-checked critical path, and per-period balances
+  recomputed in NumPy. Departures recorded in design section 9: the LP
+  relaxation is solved directly with the simplex solver rather than by
+  decomposition, started activities must finish inside the horizon and mined
+  stopes must be filled inside it, `backfill_cost` is a total per stope, and
+  the function adds `node_limit`, `alpha_points`, and `max_memory_bytes`.
+  Performance not measured.
 
 ### M3: Open-pit dynamic cut-off policy, grade-binned stockpiles, and blending
 

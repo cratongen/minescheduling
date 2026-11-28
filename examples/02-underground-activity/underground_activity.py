@@ -1,0 +1,77 @@
+"""Schedule the development and stopes of a two-level underground mine.
+
+Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
+"""
+
+import minescheduling as ms
+import numpy as np
+
+T = 20
+horizon = ms.Horizon([1.0 / 12.0] * T, discount_rate=0.10)  # monthly periods
+
+# Development: decline segments 0..3, level accesses 4 (upper) and 5 (lower), ore drives
+# 6, 7 (upper) and 8, 9 (lower). Kind codes: 0 decline, 1 access, 2 drive.
+dev = {
+    "dev_kind": [0, 0, 0, 0, 1, 1, 2, 2, 2, 2],
+    "dev_level": [0, -100, -150, -200, -100, -200, -100, -100, -200, -200],
+    "dev_length_m": [100.0] * 4 + [50.0, 50.0] + [150.0] * 4,
+    "dev_cost_per_m": [5000.0] * 6 + [4000.0] * 4,
+    # (successor, predecessor): each segment waits for the one it starts from.
+    "dev_precedence_arcs": [[1, 0], [2, 1], [3, 2], [4, 1], [5, 3], [6, 4], [7, 6], [8, 5], [9, 8]],
+}
+# Stopes 0..2 on the lower level, 3..5 above them. Row (stope, segment): the stope needs
+# that segment finished.
+stopes = {
+    "stope_level": [-200, -200, -200, -100, -100, -100],
+    "stope_tonnes": [20000.0, 20000.0, 40000.0, 20000.0, 20000.0, 20000.0],
+    "stope_attributes": {"au_gpt": np.array([3.1, 2.4, 4.0, 2.2, 1.9, 3.5])},
+    "stope_net_value": [2.0e6, 2.0e6, 4.0e6, 2.0e6, 2.0e6, 2.0e6],
+    "stope_backfill_m3": [8000.0] * 6,
+    "stope_backfill_cost": [1.0e5] * 6,
+    "stope_cure_lag_days": [45.0] * 6,  # 45 days of curing: 2 whole monthly periods
+    "dev_to_stope_arcs": [[0, 5], [0, 8], [1, 8], [2, 8], [2, 9], [3, 4], [3, 6], [4, 6], [5, 6], [5, 7]],
+    "shared_stope_faces": [[0, 1], [1, 2], [3, 4], [4, 5]],
+    "vertical_stope_arcs": [[3, 0], [4, 1], [5, 2]],
+}
+rates = [
+    ms.RateEntry("kind == 'decline' or kind == 'access' or kind == 'drive'", rate_per_period=100.0),
+    ms.RateEntry("kind == 'stope'", rate_per_period=25000.0),
+    ms.RateEntry("kind == 'backfill'", rate_per_period=10000.0),
+]
+caps = ms.UndergroundCapacity(
+    development_metres=[350.0] * T,
+    hoisting_tonnes=[60000.0] * T,
+    backfill_m3=[35000.0] * T,
+    max_active_stopes_per_level=2,
+)
+
+res = ms.schedule_underground_activities(horizon, rates, caps, seed=42, **dev, **stopes)
+print(res)
+print("primary stopes", np.flatnonzero(res.stope_is_primary).tolist())
+names = np.array(["decline", "access", "drive", "stope", "backfill"])[res.activity_kind]
+for a in range(res.num_activities):
+    print(
+        f"{a:>2} {names[a]:>8} {res.external_id[a]:>2}: periods {res.start_period[a]:>2}..{res.finish_period[a]:>2},"
+        f" total float {res.total_float[a]:.0f}"
+    )
+
+# Finish-to-start: every successor starts after its predecessor's finish plus the lag.
+start, finish = res.start_period, res.finish_period
+for (s, p), lag in zip(res.precedence_arcs, res.arc_lag_periods):
+    if start[s] >= 0:
+        assert finish[p] >= 0 and start[s] >= finish[p] + 1 + lag
+
+# Rates, capacities, and balance against the stope reserves.
+w = res.progress_fractions
+assert np.all(w <= res.rate_fractions + 1e-9)
+table = res.period_table()
+assert np.all(table["development_metres"] <= 350.0 * (1 + 1e-9))
+assert np.all(table["hoisting_tonnes"] <= 60000.0 * (1 + 1e-9))
+mined = finish[res.num_dev : res.num_dev + res.num_stopes] >= 0
+tonnes = np.asarray(stopes["stope_tonnes"])
+grade = stopes["stope_attributes"]["au_gpt"]
+np.testing.assert_allclose(table["hoisting_tonnes"].sum(), tonnes[mined].sum(), rtol=1e-9)
+np.testing.assert_allclose(table["au_gpt_metal"].sum(), (tonnes * grade)[mined].sum(), rtol=1e-9)
+assert res.npv <= res.lp_upper_bound * (1 + 1e-7) + 1e-6
+assert res.verify() <= 1e-9
+print(f"NPV {res.npv:,.0f}, LP upper bound {res.lp_upper_bound:,.0f}, method {res.method}")

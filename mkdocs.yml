@@ -24,3 +24,4 @@ nav:
   - Home: index.md
   - Guide:
       - Open-pit direct block scheduling and phases: guide/openpit-dbs.md
+      - Underground activity scheduling: guide/underground-activity.md

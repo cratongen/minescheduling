@@ -9,10 +9,18 @@ from minescheduling._minescheduling import (
     DestinationRule,
     Horizon,
     PhaseDesignResult,
+    RateEntry,
+    UndergroundCapacity,
     __version__,
     _OpenPitSchedule,
+    _UndergroundSchedule,
 )
 from minescheduling._openpit import generate_schedule_phases, schedule_openpit_dbs, schedule_phase_benches
+from minescheduling._underground import (
+    UndergroundActivityScheduleResult,
+    colour_primary_secondary_stopes,
+    schedule_underground_activities,
+)
 from minescheduling.errors import (
     InfeasibleSchedule,
     InvalidInput,
@@ -21,7 +29,16 @@ from minescheduling.errors import (
     SolverError,
 )
 
-for _cls in (CapacityLimit, DestinationRule, Horizon, PhaseDesignResult, _OpenPitSchedule):
+for _cls in (
+    CapacityLimit,
+    DestinationRule,
+    Horizon,
+    PhaseDesignResult,
+    RateEntry,
+    UndergroundCapacity,
+    _OpenPitSchedule,
+    _UndergroundSchedule,
+):
     copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
 del _cls
 
@@ -35,11 +52,16 @@ __all__ = [
     "MissingColumn",
     "OpenPitScheduleResult",
     "PhaseDesignResult",
+    "RateEntry",
     "SolverError",
     "Table",
+    "UndergroundActivityScheduleResult",
+    "UndergroundCapacity",
     "__version__",
+    "colour_primary_secondary_stopes",
     "datasets",
     "generate_schedule_phases",
     "schedule_openpit_dbs",
     "schedule_phase_benches",
+    "schedule_underground_activities",
 ]

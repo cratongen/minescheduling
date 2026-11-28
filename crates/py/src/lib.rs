@@ -5,6 +5,7 @@ use pyo3::types::PyType;
 
 mod inputs;
 mod openpit;
+mod underground;
 
 /// `minescheduling.errors.<kind>` raised with `message`.
 pub(crate) fn raise(kind: &str, message: String) -> PyErr {
@@ -65,5 +66,6 @@ fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     inputs::register(m)?;
     openpit::register(m)?;
+    underground::register(m)?;
     Ok(())
 }
