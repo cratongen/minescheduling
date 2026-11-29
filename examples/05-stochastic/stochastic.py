@@ -1,0 +1,86 @@
+"""Schedule a section of blocks against grade realizations with recourse routing.
+
+Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
+"""
+
+import minescheduling as ms
+import numpy as np
+
+T = 4
+S = 20
+horizon = ms.Horizon([1.0] * T, discount_rate=0.08, geological_risk_rate=0.15)
+
+# A vertical section of 5 benches, 10 blocks wide, top bench first. A block needs the
+# three blocks above it (a 45 degree slope on cubic blocks).
+nx, nz = 10, 5
+n = nx * nz
+arcs = []
+for k in range(1, nz):
+    for i in range(nx):
+        for di in (-1, 0, 1):
+            if 0 <= i + di < nx:
+                arcs.append(((k * nx + i), ((k - 1) * nx + i + di)))
+arcs = np.array(arcs, dtype=np.int64)
+
+# Equally probable copper realizations: a shared trend plus block noise, deeper is richer.
+rng = np.random.default_rng(2026)
+depth = np.repeat(np.arange(nz), nx)
+trend = 0.25 + 0.12 * depth
+cu = trend[:, None] * rng.lognormal(0.0, 0.5, size=(n, S))
+tonnes = np.full(n, 1000.0)
+
+destinations = [
+    ms.DestinationRule(
+        "mill", "mill", metal_attribute="cu", recovery=0.88, net_price=60.0, processing_cost_per_t=12.0
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=3.0),
+]
+targets = [
+    ms.TargetDeviationRow("mining", "total_tonnes", upper=[14000.0] * T, surplus_penalty=50.0),
+    ms.TargetDeviationRow("milling", "ore_tonnes:mill", lower=[8000.0] * T, upper=[10000.0] * T),
+    ms.TargetDeviationRow(
+        "head", "grade:mill:cu", lower=[0.45] * T, shortfall_penalty=200.0, surplus_penalty=0.0
+    ),
+]
+cvar = ms.PeriodCvarConfig(0.2, weight=0.3)
+
+res = ms.schedule_stochastic(
+    n,
+    S,
+    arcs,
+    horizon,
+    destinations,
+    targets,
+    tonnes=tonnes,
+    realizations={"cu": cu},
+    period_cvar=cvar,
+    destination_stage="both",
+    # 50 blocks x 4 periods: branch and bound would run here; the move search is enough.
+    exact_threshold_unit_periods=0,
+    seed=42,
+)
+print(res)
+print("periods by bench (-1 left in place)")
+print(res.period.reshape(nz, nx))
+print("penalties per unit (shortfall, surplus):", res.resolved_penalties)
+print("value of recourse information:", round(res.value_of_recourse_information, 1))
+for t in range(T):
+    print(
+        f"period {t}: expected cash flow {res.period_cash_flow_by_scenario[t].mean():>10.0f},"
+        f" CVaR {res.period_cvar[t]:>10.0f}, mill tonnes {res.destination_tonnes[0, t].min():.0f}"
+        f" to {res.destination_tonnes[0, t].max():.0f}"
+    )
+
+# Precedence: a mined block's three supporting blocks are mined no later.
+for i, j in arcs:
+    if res.period[i] >= 0:
+        assert 0 <= res.period[j] <= res.period[i]
+# Mass balance in every period and scenario, and the report adds up.
+for t in range(T):
+    mined = tonnes[res.period == t].sum()
+    assert np.allclose(res.mined_tonnes[t], mined)
+    assert np.allclose(res.destination_tonnes[:, t].sum(axis=0), mined)
+assert res.verify() <= 1e-9
+assert res.objective <= res.lp_upper_bound + 1e-6 * abs(res.lp_upper_bound)
+assert np.all(res.recourse_value >= res.first_stage_value - 1e-9)
+assert res.value_of_recourse_information >= 0.0

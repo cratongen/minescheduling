@@ -335,3 +335,16 @@ Validation problems (performance numbers not measured):
 - **Pre-computed EBV realization caches and int32 `rmult` truncation**: Excluded; the solver always streams raw attributes in `float64` and evaluates destination recourse on the fly.
 - **Inverse-CDF independent histogram sampling of block grades**: Excluded because independent per-block sampling destroys spatial correlation across adjacent SMU blocks.
 - **Genetic algorithms with fixed populations or hidden weights**: Excluded in favour of the BZ LP relaxation bound and Rockafellar-Uryasev CVaR formulation.
+
+## 9. Implementation Departures
+
+The shipped M5 differs from this design in these points:
+
+- **Master problem**: the BZ master holds every deviation, `eta_t`, and `u_{t,s}` column explicitly, with no L-shaped or Benders aggregation. Pricing projects the master duals onto the dual envelope of those columns (`mu <= ((1 - w) p + nu) gamma c`, `nu <= (w + xi) p / alpha`, `sum nu = w + xi`) and boxes `eta_t` between cash-flow bounds, so every pricing step gives a valid upper bound.
+- **CVaR floors**: `floor_per_period` rows are hard in the integer phase. The master gives them an elastic slack at cost 1e4 per unit, so a coarse partition stays feasible; the master lower bound counts only once the slack is zero. A schedule that misses a floor raises `InfeasibleSchedule` with row `cvar_floor`.
+- **Integer phase**: window MIP repair is replaced. TopoSort rounding scores two candidates per `alpha_points` threshold (per-unit thresholds, and an expected-time order filled into the LP's expected period tonnage). When `N * T <= exact_threshold_unit_periods`, branch and bound solves the extensive form with `node_limit`; above it, and after a node-limit stop, streamed single-unit moves and `perturbations` seeded kicks improve the schedule. `window_periods` and `max_window_free_vars` are dropped; `node_limit`, `perturbations`, and `bz_max_iters` are added.
+- **Target rows**: `hard` is dropped; a large penalty makes a target hard in effect. Grade rows are linearized as `A - g B` and need explicit penalties per tonne times grade unit.
+- **Domains**: `domain_destinations` maps categorical codes to the destinations they may go to; codes outside the map and -1 allow all destinations.
+- **Not covered**: stockpiles in the stochastic scheduler and lagged underground precedence. Units follow plain precedence arcs.
+- **Acceptance oracles**: NumPy brute force over every period assignment on 5-unit, 2-period, 4-scenario instances (with and without CVaR, with a CVaR floor), the Rockafellar-Uryasev maximum over breakpoints, `schedule_openpit_dbs` with a hard capacity against a 1e8 surplus penalty at `S = 1`, the `S` identical realizations reduction, and the mean-grade reduction of the first-stage mode. The geological-risk discount is checked through the brute-force cash flows, not as a separate shift property.
+- **Performance**: not measured.

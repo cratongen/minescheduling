@@ -319,6 +319,21 @@ worked example, and the runnable acceptance check below.
   period cash-flow CVaR term matches the Rockafellar-Uryasev lower-tail mean at
   $\alpha \in (0, 1]$; and the same integer `seed` produces bit-identical
   stochastic schedules across Rayon thread counts of 1, 2, and 8.
+- **Status**: done: `ms.schedule_stochastic`, `ms.TargetDeviationRow`, `ms.PeriodCvarConfig`,
+  `ms.RealizationChunk`, and `ms.StochasticScheduleResult` ship in the new
+  `minescheduling-stochastic` crate with stubs, docs, an example, and the acceptance test.
+  The test checks the exact path against NumPy brute force over every period assignment
+  (with recourse routing, deviations, CVaR, and a CVaR floor in closed form), the LP bound
+  against brute force without target rows, the `S` identical realizations reduction on
+  both paths, a 1e8 surplus penalty at `S = 1` against `schedule_openpit_dbs` with a hard
+  capacity, recourse against first-stage values and the mean-grade reduction, the
+  period CVaR against the Rockafellar-Uryasev maximum, the CVaR weight trade-off,
+  per-period and per-scenario mass and metal balances, and bit-identical results across
+  1, 2, and 8 threads, chunk sizes, and a chunk supplier. Departures recorded in design
+  section 9: explicit second-stage columns in the master, elastic CVaR floors in the
+  master, move search with seeded kicks instead of window MIPs, no `hard` rows, no
+  stockpiles or lagged underground precedence, and the added `domain_destinations`,
+  `node_limit`, `perturbations`, and `bz_max_iters`. Performance not measured.
 
 ### M6: Short-term scheduling, period reports, and matplotlib plots
 

@@ -1,0 +1,549 @@
+//! Streamed Bienstock-Zuckerberg decomposition of the two-stage LP relaxation.
+//!
+//! The LP is the extensive form over the cumulative first-stage fractions `y_{i,t}`
+//! (`x_{i,t} = y_{i,t} - y_{i,t-1}`) on the time-expanded closure polytope, with explicit
+//! second-stage columns per period and scenario: surplus `d+` and shortfall `d-` of each
+//! target row, and the Rockafellar-Uryasev `eta_t` and `u_{t,s}` of the period CVaR:
+//!
+//! ```text
+//! max (1 - lambda) sum_{t,s} p_s CF_{t,s} + lambda sum_t (eta_t - (1/alpha) sum_s p_s u_{t,s})
+//! CF_{t,s} = delta_t sum_i v_{i,s} x_{i,t} - gamma_t sum_r (c+_r d+_{r,t,s} + c-_r d-_{r,t,s})
+//! sum_i (a - G^U_t b)_{r,i,s} x_{i,t} - d+_{r,t,s} <= U_{r,t}
+//! -sum_i (a - G^L_t b)_{r,i,s} x_{i,t} - d-_{r,t,s} <= -L_{r,t}
+//! eta_t - CF_{t,s} - u_{t,s} <= 0,      eta_t - (1/alpha) sum_s p_s u_{t,s} >= floor_t
+//! ```
+//!
+//! Each iteration streams the realizations twice: once to aggregate the coefficients of the
+//! cells of the current partition (every cell lies in one period) for the restricted master,
+//! and once to price the side-row duals into node weights for the maximum-weight closure.
+//! The duals are first projected onto the envelope that keeps every second-stage column's
+//! Lagrangian reduced cost non-positive (`mu+ <= ((1 - lambda) p_s + nu_{t,s}) gamma_t c+`,
+//! `nu_{t,s} <= (lambda + xi_t) p_s / alpha`, `sum_s nu_{t,s} = lambda + xi_t`), so the
+//! Lagrangian value is a certified upper bound on the LP and on every integer schedule.
+//! `eta_t` lies in a box that holds every reachable period cash flow, which bounds the
+//! rounding residual of its reduced cost.
+
+use std::collections::HashMap;
+
+use mineplanning_solver::pseudoflow::run_workspace;
+use mineplanning_solver::{
+    LpModel, LpStatus, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
+};
+use minescheduling_core::bz::{BzSettings, TimeExpandedGraph};
+use minescheduling_core::memory::ensure_budget;
+use minescheduling_core::{Result, SchedulingError};
+use rayon::prelude::*;
+
+use crate::model::Model;
+use crate::store::{ChunkedRealizationSource, stream};
+
+const NONE: usize = usize::MAX;
+
+pub(crate) struct BzOut {
+    pub y_lp: Vec<f64>,
+    pub upper_bound: f64,
+    pub master_lower_bound: f64,
+    pub iterations: usize,
+    pub cells: usize,
+    pub converged: bool,
+}
+
+/// Box of `eta_t`: below every reachable cash flow of period `t` and above it.
+pub(crate) struct EtaBox {
+    pub lo: Vec<f64>,
+    pub hi: Vec<f64>,
+}
+
+struct RowIndex {
+    up: Vec<usize>,
+    lo: Vec<usize>,
+    cv: Vec<usize>,
+    fl: Vec<usize>,
+}
+
+struct Master {
+    alpha: Vec<f64>,
+    objective: f64,
+    duals: Vec<f64>,
+    /// False when the elastic CVaR floor slack is in use, so the objective bounds nothing.
+    feasible: bool,
+}
+
+/// Objective cost per unit of CVaR floor slack in the master. The floor dual is a ratio of
+/// cash to cash, so the cost is scale-free; slack keeps a coarse partition feasible while
+/// the bound stays a valid Lagrangian bound for any floor multiplier.
+const FLOOR_SLACK_COST: f64 = 1e4;
+
+fn side_rows(m: &Model, lp: &mut LpModel) -> Result<RowIndex> {
+    let (tt, s) = (m.tt, m.s);
+    let mut idx = RowIndex {
+        up: vec![NONE; m.nr * tt * s],
+        lo: vec![NONE; m.nr * tt * s],
+        cv: vec![NONE; tt * s],
+        fl: vec![NONE; tt],
+    };
+    for r in 0..m.nr {
+        for t in 0..tt {
+            let q = r * tt + t;
+            for sc in 0..s {
+                if m.has_up[q] {
+                    idx.up[q * s + sc] = lp.add_row(f64::NEG_INFINITY, m.uc[q], &[])?;
+                }
+                if m.has_lo[q] {
+                    idx.lo[q * s + sc] = lp.add_row(f64::NEG_INFINITY, -m.lc[q], &[])?;
+                }
+            }
+        }
+    }
+    if m.cvar_rows {
+        for t in 0..tt {
+            for sc in 0..s {
+                idx.cv[t * s + sc] = lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
+            }
+            if let Some(f) = m.floor[t] {
+                idx.fl[t] = lp.add_row(f, f64::INFINITY, &[])?;
+            }
+        }
+    }
+    Ok(idx)
+}
+
+/// Entries of a first-stage column (a cell, or one `y_{i,t}`) of period `tk` whose summed
+/// coefficients are `v[s]`, `a[r * S + s]`, `b[r * S + s]`. The column enters `x` of period
+/// `tk` with +1 and of period `tk + 1` with -1.
+pub(crate) fn first_stage_entries(
+    m: &Model,
+    idx_up: &[usize],
+    idx_lo: &[usize],
+    idx_cv: &[usize],
+    tk: usize,
+    v: &[f64],
+    a: &[f64],
+    b: &[f64],
+    out: &mut Vec<(usize, f64)>,
+) -> f64 {
+    let (tt, s) = (m.tt, m.s);
+    let mut obj = 0.0;
+    for (t2, sign) in [(tk, 1.0), (tk + 1, -1.0)] {
+        if t2 >= tt {
+            continue;
+        }
+        for r in 0..m.nr {
+            let q = r * tt + t2;
+            for sc in 0..s {
+                let (av, bv) = (a[r * s + sc], b[r * s + sc]);
+                if av == 0.0 && bv == 0.0 {
+                    continue;
+                }
+                if m.has_up[q] {
+                    out.push((idx_up[q * s + sc], sign * (av - m.gu[q] * bv)));
+                }
+                if m.has_lo[q] {
+                    out.push((idx_lo[q * s + sc], -sign * (av - m.gl[q] * bv)));
+                }
+            }
+        }
+        for sc in 0..s {
+            if v[sc] == 0.0 {
+                continue;
+            }
+            obj += sign * (1.0 - m.lambda) * m.probs[sc] * m.df[t2] * v[sc];
+            if m.cvar_rows {
+                out.push((idx_cv[t2 * s + sc], -sign * m.df[t2] * v[sc]));
+            }
+        }
+    }
+    obj
+}
+
+/// Adds the second-stage columns: deviations, then `eta_t` and `u_{t,s}`.
+pub(crate) fn second_stage_columns(
+    m: &Model,
+    lp: &mut LpModel,
+    idx_up: &[usize],
+    idx_lo: &[usize],
+    idx_cv: &[usize],
+    idx_fl: &[usize],
+    eta: &EtaBox,
+) -> Result<()> {
+    let (tt, s) = (m.tt, m.s);
+    for r in 0..m.nr {
+        for t in 0..tt {
+            let q = r * tt + t;
+            for sc in 0..s {
+                for (has, rows, c) in [
+                    (m.has_up[q], idx_up, m.c_plus[r]),
+                    (m.has_lo[q], idx_lo, m.c_minus[r]),
+                ] {
+                    if !has {
+                        continue;
+                    }
+                    let mut e = vec![(rows[q * s + sc], -1.0)];
+                    if m.cvar_rows && c != 0.0 {
+                        e.push((idx_cv[t * s + sc], m.rf[t] * c));
+                    }
+                    let obj = -(1.0 - m.lambda) * m.probs[sc] * m.rf[t] * c;
+                    lp.add_col_with(obj, 0.0, f64::INFINITY, &e)?;
+                }
+            }
+        }
+    }
+    if m.cvar_rows {
+        for t in 0..tt {
+            let mut e: Vec<(usize, f64)> = (0..s).map(|sc| (idx_cv[t * s + sc], 1.0)).collect();
+            if idx_fl[t] != NONE {
+                e.push((idx_fl[t], 1.0));
+            }
+            lp.add_col_with(m.lambda, eta.lo[t], eta.hi[t], &e)?;
+            for sc in 0..s {
+                let mut e = vec![(idx_cv[t * s + sc], -1.0)];
+                if idx_fl[t] != NONE {
+                    e.push((idx_fl[t], -m.probs[sc] / m.alpha));
+                }
+                lp.add_col_with(-m.lambda * m.probs[sc] / m.alpha, 0.0, f64::INFINITY, &e)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn solve_master(
+    m: &Model,
+    pairs: &[(u32, u32)],
+    cell_t: &[usize],
+    cv: &[f64],
+    ca: &[f64],
+    cb: &[f64],
+    eta: &EtaBox,
+) -> Result<(Master, RowIndex)> {
+    let (s, rs) = (m.s, m.nr * m.s);
+    let ncells = cell_t.len();
+    let mut lp = LpModel::new(Sense::Maximize);
+    for _ in pairs {
+        lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
+    }
+    let idx = side_rows(m, &mut lp)?;
+    let mut entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ncells];
+    for (row, &(a, b)) in pairs.iter().enumerate() {
+        entries[a as usize].push((row, 1.0));
+        entries[b as usize].push((row, -1.0));
+    }
+    for k in 0..ncells {
+        let mut e = std::mem::take(&mut entries[k]);
+        let obj = first_stage_entries(
+            m,
+            &idx.up,
+            &idx.lo,
+            &idx.cv,
+            cell_t[k],
+            &cv[k * s..(k + 1) * s],
+            &ca[k * rs..(k + 1) * rs],
+            &cb[k * rs..(k + 1) * rs],
+            &mut e,
+        );
+        lp.add_col_with(obj, 0.0, 1.0, &e)?;
+    }
+    second_stage_columns(m, &mut lp, &idx.up, &idx.lo, &idx.cv, &idx.fl, eta)?;
+    let mut slack = Vec::new();
+    for &row in &idx.fl {
+        if row != NONE {
+            slack.push(lp.add_col_with(-FLOOR_SLACK_COST, 0.0, f64::INFINITY, &[(row, 1.0)])?);
+        }
+    }
+    let sol = SimplexSolver::default().solve(&lp)?;
+    if sol.status != LpStatus::Optimal {
+        return Err(SchedulingError::SolverError(format!(
+            "the stochastic Bienstock-Zuckerberg master LP ended {}",
+            sol.status.as_str()
+        )));
+    }
+    Ok((
+        Master {
+            alpha: sol.x[..ncells].iter().map(|a| a.clamp(0.0, 1.0)).collect(),
+            objective: sol.objective,
+            feasible: slack.iter().all(|&j| sol.x[j] <= 1e-9),
+            duals: sol.row_duals,
+        },
+        idx,
+    ))
+}
+
+/// Side-row multipliers projected onto the dual envelope of the second-stage columns.
+pub(crate) struct Multipliers {
+    pub mu_up: Vec<f64>,
+    pub mu_lo: Vec<f64>,
+    pub nu: Vec<f64>,
+    pub xi: Vec<f64>,
+}
+
+fn project(m: &Model, idx: &RowIndex, duals: &[f64]) -> Multipliers {
+    let (tt, s) = (m.tt, m.s);
+    let get = |row: usize| if row == NONE { 0.0 } else { duals[row] };
+    let mut nu = vec![0.0; tt * s];
+    let mut xi = vec![0.0; tt];
+    if m.cvar_rows {
+        for t in 0..tt {
+            xi[t] = (-get(idx.fl[t])).max(0.0);
+            let cap_total = m.lambda + xi[t];
+            let nus = &mut nu[t * s..(t + 1) * s];
+            for sc in 0..s {
+                let cap = cap_total * m.probs[sc] / m.alpha;
+                nus[sc] = get(idx.cv[t * s + sc]).clamp(0.0, cap);
+            }
+            let sum: f64 = nus.iter().sum();
+            if sum > cap_total && sum > 0.0 {
+                let f = cap_total / sum;
+                nus.iter_mut().for_each(|x| *x *= f);
+            } else if sum < cap_total {
+                let room: f64 = (0..s)
+                    .map(|sc| cap_total * m.probs[sc] / m.alpha - nus[sc])
+                    .sum();
+                if room > 0.0 {
+                    let f = (cap_total - sum) / room;
+                    for sc in 0..s {
+                        let cap = cap_total * m.probs[sc] / m.alpha;
+                        nus[sc] = (nus[sc] + f * (cap - nus[sc])).min(cap);
+                    }
+                }
+            }
+        }
+    }
+    let mut mu_up = vec![0.0; m.nr * tt * s];
+    let mut mu_lo = vec![0.0; m.nr * tt * s];
+    for r in 0..m.nr {
+        for t in 0..tt {
+            let q = r * tt + t;
+            for sc in 0..s {
+                let w = ((1.0 - m.lambda) * m.probs[sc] + nu[t * s + sc]) * m.rf[t];
+                let j = q * s + sc;
+                mu_up[j] = get(idx.up[j]).max(0.0).min(w * m.c_plus[r]);
+                mu_lo[j] = get(idx.lo[j]).max(0.0).min(w * m.c_minus[r]);
+            }
+        }
+    }
+    Multipliers {
+        mu_up,
+        mu_lo,
+        nu,
+        xi,
+    }
+}
+
+/// Lagrangian node weights `w_{i,t} = g_{i,t} - g_{i,t+1}` of one unit record.
+fn price(m: &Model, mult: &Multipliers, rec: &[f64], w: &mut [f64]) {
+    let (tt, s) = (m.tt, m.s);
+    let lay = m.layout();
+    let mut g_next = 0.0;
+    for t in (0..tt).rev() {
+        let mut g = 0.0;
+        for sc in 0..s {
+            let v = rec[lay.v() + sc];
+            if v != 0.0 {
+                g += ((1.0 - m.lambda) * m.probs[sc] + mult.nu[t * s + sc]) * m.df[t] * v;
+            }
+        }
+        for r in 0..m.nr {
+            let q = r * tt + t;
+            for sc in 0..s {
+                let (a, b) = (rec[lay.a(r) + sc], rec[lay.b(r) + sc]);
+                if a == 0.0 && b == 0.0 {
+                    continue;
+                }
+                let j = q * s + sc;
+                g -= mult.mu_up[j] * (a - m.gu[q] * b) - mult.mu_lo[j] * (a - m.gl[q] * b);
+            }
+        }
+        w[t] = g - g_next;
+        g_next = g;
+    }
+}
+
+pub(crate) fn solve(
+    m: &Model,
+    src: &dyn ChunkedRealizationSource,
+    chunk_units: usize,
+    te: &TimeExpandedGraph,
+    ev: &[f64],
+    eta: &EtaBox,
+    settings: &BzSettings,
+    max_memory_bytes: Option<u64>,
+) -> Result<BzOut> {
+    let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
+    let nv = n * tt;
+    debug_assert_eq!(te.gid.len(), nv);
+    let lay = m.layout();
+    let k = lay.k();
+
+    // First partition: period and sign of the expected unit value.
+    let mut keys: HashMap<(usize, i8), u32> = HashMap::new();
+    let mut cell = vec![0u32; nv];
+    let mut cell_t: Vec<usize> = Vec::new();
+    for u in 0..nv {
+        let (i, t) = (u / tt, u % tt);
+        let sign = if ev[i] > 0.0 {
+            1
+        } else if ev[i] < 0.0 {
+            -1
+        } else {
+            0
+        };
+        let next = keys.len() as u32;
+        cell[u] = *keys.entry((t, sign)).or_insert_with(|| {
+            cell_t.push(t);
+            next
+        });
+    }
+
+    let mut coef = Vec::new();
+    let mut dest = Vec::new();
+    let mut w = vec![0.0; nv];
+    let mut y_nodes = vec![0.0; nv];
+    let mut ub = f64::INFINITY;
+    let mut lb;
+    let mut iterations = 0;
+    let mut converged = false;
+    loop {
+        iterations += 1;
+        let ncells = cell_t.len();
+        ensure_budget(
+            (ncells * s * (1 + 2 * nr) * 8 + ncells * 64) as u64,
+            max_memory_bytes,
+            "the stochastic master cell aggregates",
+        )?;
+        let mut cv = vec![0.0; ncells * s];
+        let mut ca = vec![0.0; ncells * nr * s];
+        let mut cb = vec![0.0; ncells * nr * s];
+        stream(src, chunk_units, &mut |view| {
+            m.chunk(&view, &mut coef, &mut dest);
+            for u in 0..view.num_units {
+                let i = view.first_unit + u;
+                let rec = &coef[u * k..(u + 1) * k];
+                for t in 0..tt {
+                    let c = cell[i * tt + t] as usize;
+                    for sc in 0..s {
+                        cv[c * s + sc] += rec[lay.v() + sc];
+                    }
+                    for r in 0..nr {
+                        let base = (c * nr + r) * s;
+                        for sc in 0..s {
+                            ca[base + sc] += rec[lay.a(r) + sc];
+                            cb[base + sc] += rec[lay.b(r) + sc];
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for u in 0..nv {
+            for &v in te.graph.predecessors(u as u32) {
+                let (a, b) = (cell[u], cell[v as usize]);
+                if a != b {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        let (master, idx) = solve_master(m, &pairs, &cell_t, &cv, &ca, &cb, eta)?;
+        drop((cv, ca, cb));
+        lb = if master.feasible {
+            master.objective
+        } else {
+            f64::NEG_INFINITY
+        };
+        for u in 0..nv {
+            y_nodes[u] = master.alpha[cell[u] as usize];
+        }
+        let mult = project(m, &idx, &master.duals);
+
+        stream(src, chunk_units, &mut |view| {
+            m.chunk(&view, &mut coef, &mut dest);
+            let (a, b) = (
+                view.first_unit * tt,
+                (view.first_unit + view.num_units) * tt,
+            );
+            w[a..b]
+                .par_chunks_mut(tt)
+                .zip(coef.par_chunks(k))
+                .for_each(|(wu, rec)| price(m, &mult, rec, wu));
+            Ok(())
+        })?;
+        let mut bound = 0.0;
+        for r in 0..nr {
+            for t in 0..tt {
+                let q = r * tt + t;
+                for sc in 0..s {
+                    let j = q * s + sc;
+                    if m.has_up[q] {
+                        bound += mult.mu_up[j] * m.uc[q];
+                    }
+                    if m.has_lo[q] {
+                        bound -= mult.mu_lo[j] * m.lc[q];
+                    }
+                }
+            }
+        }
+        if m.cvar_rows {
+            for t in 0..tt {
+                if let Some(f) = m.floor[t] {
+                    bound -= mult.xi[t] * f;
+                }
+                let nsum: f64 = mult.nu[t * s..(t + 1) * s].iter().sum();
+                let rc = m.lambda + mult.xi[t] - nsum;
+                bound += (rc * eta.lo[t]).max(rc * eta.hi[t]);
+            }
+        }
+        let max_abs = w.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
+        let mut ws = PseudoflowWorkspace::new(&te.graph, &w)?;
+        // A tighter tie threshold than the solver default keeps the bound certified.
+        ws.tie_threshold = 1e-12 * max_abs;
+        run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+        let mask = ws.closure_mask(&te.graph);
+        bound += ws.closure_weight(&mask);
+        // Every excluded strong root holds at most the tie threshold of excess.
+        bound += nv as f64 * ws.tie_threshold;
+        ub = ub.min(bound);
+        let gap = (ub - lb) / ub.abs().max(1.0);
+        if gap <= settings.rel_tol {
+            converged = true;
+            break;
+        }
+        if iterations >= settings.max_iters {
+            break;
+        }
+        let mut inside = vec![0u32; ncells];
+        let mut size = vec![0u32; ncells];
+        for u in 0..nv {
+            size[cell[u] as usize] += 1;
+            if mask[u] {
+                inside[cell[u] as usize] += 1;
+            }
+        }
+        let mut new_id = vec![u32::MAX; ncells];
+        for c in 0..ncells {
+            if inside[c] > 0 && inside[c] < size[c] {
+                new_id[c] = cell_t.len() as u32;
+                cell_t.push(cell_t[c]);
+            }
+        }
+        if cell_t.len() == ncells {
+            converged = true;
+            break;
+        }
+        for u in 0..nv {
+            let c = cell[u] as usize;
+            if new_id[c] != u32::MAX && !mask[u] {
+                cell[u] = new_id[c];
+            }
+        }
+    }
+    Ok(BzOut {
+        y_lp: y_nodes,
+        upper_bound: ub.max(lb),
+        master_lower_bound: lb,
+        iterations,
+        cells: cell_t.len(),
+        converged,
+    })
+}

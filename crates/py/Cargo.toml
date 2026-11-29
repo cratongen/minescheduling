@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 minescheduling-core.workspace = true
 minescheduling-openpit.workspace = true
 minescheduling-underground.workspace = true
+minescheduling-stochastic.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
 serde_json.workspace = true

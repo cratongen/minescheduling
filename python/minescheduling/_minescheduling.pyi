@@ -1028,3 +1028,229 @@ def _schedule_underground_strategic(
     max_memory_bytes: int | None,
     seed: int,
 ) -> _UndergroundStrategicSchedule: ...
+
+class TargetDeviationRow:
+    """A soft periodic target of the stochastic schedule, penalized per unit of deviation.
+
+    Parameters
+    ----------
+    name
+        Row name, unique among the rows.
+    kind
+        ``"total_tonnes"``, ``"ore_tonnes:<destination>"``, ``"metal:<attribute>"`` (contained
+        metal sent to processing destinations), or ``"grade:<destination>:<attribute>"``
+        (tonnage-weighted head grade).
+    lower, upper
+        Per-period bounds (length T, None entries are open). At least one side must be given.
+    shortfall_penalty, surplus_penalty
+        Cost per unit of deviation below ``lower`` and above ``upper``; for grade rows per
+        tonne times grade unit, and required. None on a tonnes or metal row derives the cost
+        from the problem scale.
+    auto_penalty_weight
+        Multiplier of a derived penalty. None is 1.
+
+    Raises
+    ------
+    InvalidInput
+        An unknown kind, no bound, a negative or non-finite bound or penalty, or lower above
+        upper.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.TargetDeviationRow("mill", "ore_tonnes:mill", upper=[100.0, 100.0], surplus_penalty=5.0).kind
+    'ore_tonnes:mill'
+    """
+
+    def __init__(
+        self,
+        name: str,
+        kind: str,
+        *,
+        lower: Sequence[float | None] | None = None,
+        upper: Sequence[float | None] | None = None,
+        shortfall_penalty: float | None = None,
+        surplus_penalty: float | None = None,
+        auto_penalty_weight: float | None = None,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def kind(self) -> str: ...
+    @property
+    def lower(self) -> list[float | None] | None: ...
+    @property
+    def upper(self) -> list[float | None] | None: ...
+    @property
+    def shortfall_penalty(self) -> float | None: ...
+    @property
+    def surplus_penalty(self) -> float | None: ...
+    @property
+    def auto_penalty_weight(self) -> float | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> TargetDeviationRow: ...
+
+class PeriodCvarConfig:
+    """Lower-tail CVaR of period cash flow, as an objective term and optional floors.
+
+    Parameters
+    ----------
+    alpha
+        Tail probability in (0, 1]; 1 gives the expected value.
+    weight
+        Weight ``w`` in [0, 1) of ``sum_t CVaR_alpha(CF_t)`` against the expected cash flow.
+    floor_per_period
+        Minimum CVaR per period (length T, None entries are open).
+
+    Raises
+    ------
+    InvalidInput
+        alpha or weight out of range, or a non-finite floor.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> ms.PeriodCvarConfig(0.2, weight=0.5).alpha
+    0.2
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.1,
+        *,
+        weight: float = 0.0,
+        floor_per_period: Sequence[float | None] | None = None,
+    ) -> None: ...
+    @property
+    def alpha(self) -> float: ...
+    @property
+    def weight(self) -> float: ...
+    @property
+    def floor_per_period(self) -> list[float | None] | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> PeriodCvarConfig: ...
+
+class _StochasticSchedule:
+    @property
+    def num_units(self) -> int: ...
+    @property
+    def num_scenarios(self) -> int: ...
+    @property
+    def num_periods(self) -> int: ...
+    @property
+    def horizon(self) -> Horizon: ...
+    @property
+    def destination_names(self) -> list[str]: ...
+    @property
+    def destination_processing(self) -> list[bool]: ...
+    @property
+    def row_names(self) -> list[str]: ...
+    @property
+    def row_is_grade(self) -> list[bool]: ...
+    @property
+    def probabilities(self) -> NDArray[np.float64]: ...
+    @property
+    def destination_stage(self) -> str: ...
+    @property
+    def period_cvar_config(self) -> PeriodCvarConfig | None: ...
+    @property
+    def period(self) -> NDArray[np.int32]: ...
+    @property
+    def destination(self) -> NDArray[np.int32]: ...
+    @property
+    def expected_value(self) -> NDArray[np.float64]: ...
+    @property
+    def recourse_value(self) -> NDArray[np.float64]: ...
+    @property
+    def first_stage_value(self) -> NDArray[np.float64]: ...
+    @property
+    def y_lp(self) -> NDArray[np.float64]: ...
+    @property
+    def objective(self) -> float: ...
+    @property
+    def expected_npv(self) -> float: ...
+    @property
+    def expected_deviation_penalty(self) -> float: ...
+    @property
+    def cvar_term(self) -> float: ...
+    @property
+    def period_objective(self) -> NDArray[np.float64]: ...
+    @property
+    def period_cash_flow(self) -> NDArray[np.float64]: ...
+    @property
+    def period_cvar(self) -> NDArray[np.float64]: ...
+    @property
+    def period_var(self) -> NDArray[np.float64]: ...
+    @property
+    def mined_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def destination_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def destination_metal(self) -> NDArray[np.float64]: ...
+    @property
+    def row_a(self) -> NDArray[np.float64]: ...
+    @property
+    def row_b(self) -> NDArray[np.float64]: ...
+    @property
+    def surplus(self) -> NDArray[np.float64]: ...
+    @property
+    def shortfall(self) -> NDArray[np.float64]: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def master_lower_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def bz_iterations(self) -> int: ...
+    @property
+    def bz_cells(self) -> int: ...
+    @property
+    def value_of_recourse_information(self) -> float | None: ...
+    @property
+    def resolved_penalties(self) -> dict[str, tuple[float, float]]: ...
+    @property
+    def warnings(self) -> list[tuple[int, str, str]]: ...
+    @property
+    def method(self) -> str: ...
+    @property
+    def mip_status(self) -> str | None: ...
+    @property
+    def toposort_threshold(self) -> float: ...
+    @property
+    def seed(self) -> int: ...
+    def verify(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _StochasticSchedule: ...
+
+def _schedule_stochastic(
+    num_units: int,
+    num_scenarios: int,
+    arcs: NDArray[np.int64],
+    horizon: Horizon,
+    destinations: Sequence[DestinationRule],
+    target_rows: Sequence[TargetDeviationRow],
+    tonnes: NDArray[np.float64] | None,
+    realizations: Mapping[str, NDArray[np.float64]],
+    domains: NDArray[np.int32] | None,
+    chunk_supplier: Any,
+    attribute_names: Sequence[str],
+    scenario_probabilities: Sequence[float] | None,
+    period_cvar: PeriodCvarConfig | None,
+    destination_stage: str,
+    domain_destinations: Mapping[int, Sequence[str]],
+    chunk_blocks: int,
+    bz_rel_tol: float,
+    bz_max_iters: int,
+    alpha_points: Sequence[float],
+    exact_threshold_unit_periods: int,
+    node_limit: int,
+    perturbations: int,
+    max_memory_bytes: int | None,
+    seed: int,
+) -> _StochasticSchedule: ...

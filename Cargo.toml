@@ -23,6 +23,7 @@ mineplanning-solver = { version = "0.1.0", path = "../mineplanning/crates/solver
 minescheduling-core = { version = "0.1.0", path = "crates/core" }
 minescheduling-openpit = { version = "0.1.0", path = "crates/openpit" }
 minescheduling-underground = { version = "0.1.0", path = "crates/underground" }
+minescheduling-stochastic = { version = "0.1.0", path = "crates/stochastic" }
 
 [workspace.lints.clippy]
 needless_range_loop = "allow"

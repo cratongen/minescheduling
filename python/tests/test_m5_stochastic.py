@@ -1,0 +1,546 @@
+"""M5: two-stage stochastic production scheduling.
+
+The oracles are independent of the solver: a NumPy brute force over every period
+assignment with the recourse routing, the target deviations, and the lower-tail CVaR in
+closed form; the Rockafellar-Uryasev maximum over its breakpoints; the deterministic M2
+scheduler with a hard capacity; and the reduction of S identical realizations to one.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import pickle
+import subprocess
+import sys
+
+import minescheduling as ms
+import numpy as np
+import pytest
+
+MINE = 2.0
+PROC = 6.0
+REC = 0.9
+PRICE = 20.0
+NO_ARCS = np.zeros((0, 2), dtype=np.int64)
+
+
+def _dests() -> list[ms.DestinationRule]:
+    return [
+        ms.DestinationRule(
+            "mill",
+            "mill",
+            metal_attribute="cu",
+            recovery=REC,
+            net_price=PRICE,
+            processing_cost_per_t=PROC,
+            mining_cost_per_t=MINE,
+        ),
+        ms.DestinationRule("waste", "waste", mining_cost_per_t=MINE),
+    ]
+
+
+def _horizon(t: int) -> ms.Horizon:
+    return ms.Horizon([1.0] * t, discount_rate=0.1, geological_risk_rate=0.25)
+
+
+class _Case:
+    """A stochastic instance as plain arrays, shared by the solver call and the oracle."""
+
+    def __init__(self, seed: int, n: int, t: int, s: int, rows: bool = True, arcs: bool = True) -> None:
+        rng = np.random.default_rng(seed)
+        self.n, self.T, self.S = n, t, s
+        self.tonnes = rng.uniform(50.0, 150.0, size=(n, s))
+        self.cu = rng.lognormal(np.log(0.5), 0.6, size=(n, s))
+        pairs = []
+        if arcs:
+            for i in range(1, n):
+                for j in rng.choice(i, size=min(i, 2), replace=False):
+                    if rng.random() < 0.5:
+                        pairs.append((i, int(j)))
+        self.arcs = np.array(pairs, dtype=np.int64).reshape(-1, 2)
+        cap = self.tonnes.sum(axis=0).mean() / t
+        self.rows = (
+            [
+                ms.TargetDeviationRow("mining", "total_tonnes", upper=[0.6 * cap] * t, surplus_penalty=3.0),
+                ms.TargetDeviationRow(
+                    "milling", "ore_tonnes:mill", lower=[0.3 * cap] * t, shortfall_penalty=1.5
+                ),
+                ms.TargetDeviationRow("copper", "metal:cu", upper=[0.25 * cap] * t, surplus_penalty=4.0),
+                ms.TargetDeviationRow(
+                    "head",
+                    "grade:mill:cu",
+                    lower=[0.6] * t,
+                    upper=[1.0] * t,
+                    shortfall_penalty=8.0,
+                    surplus_penalty=2.0,
+                ),
+            ]
+            if rows
+            else []
+        )
+
+    def run(self, **kw: object) -> ms.StochasticScheduleResult:
+        args: dict[str, object] = {"tonnes": self.tonnes, "realizations": {"cu": self.cu}}
+        args.update(kw)
+        rows = args.pop("target_rows", self.rows)
+        return ms.schedule_stochastic(self.n, self.S, self.arcs, _horizon(self.T), _dests(), rows, **args)
+
+
+def _values(tonnes: np.ndarray, cu: np.ndarray) -> np.ndarray:
+    """Unit value per destination (mill, waste), shape (2, N, S)."""
+    mill = tonnes * (cu * REC * PRICE - PROC - MINE)
+    waste = -tonnes * MINE
+    return np.stack([mill, waste])
+
+
+def _routing(case: _Case, stage: str) -> np.ndarray:
+    """Destination per unit and scenario: per-scenario argmax, or the argmax in expectation.
+
+    Ties go to waste first, then to list order.
+    """
+    v = _values(case.tonnes, case.cu)
+    p = np.full(case.S, 1.0 / case.S)
+    if stage == "first_stage":
+        ev = v @ p
+        dest = np.where(ev[0] > ev[1], 0, 1)
+        return np.repeat(dest[:, None], case.S, axis=1)
+    return np.where(v[0] > v[1], 0, 1)
+
+
+def _lower_tail(x: np.ndarray, p: np.ndarray, alpha: float) -> float:
+    order = np.argsort(x, kind="stable")
+    acc, total = 0.0, 0.0
+    for k in order:
+        take = min(p[k], alpha - acc)
+        if take <= 0:
+            break
+        total += take * x[k]
+        acc += take
+    return total / alpha
+
+
+def _evaluate(
+    case: _Case, period: np.ndarray, *, stage: str = "recourse", cvar=None
+) -> dict[str, np.ndarray]:
+    """Cash flow (T, S), period CVaR, and objective of a schedule, from first principles."""
+    h = _horizon(case.T)
+    df, rf = np.asarray(h.discount_factors), np.asarray(h.risk_discount_factors)
+    dest = _routing(case, stage)
+    v = _values(case.tonnes, case.cu)
+    value = np.where(dest == 0, v[0], v[1])
+    p = np.full(case.S, 1.0 / case.S)
+    cf = np.zeros((case.T, case.S))
+    for t in range(case.T):
+        at = (period == t)[:, None]
+        mill = at & (dest == 0)
+        cf[t] = df[t] * (value * at).sum(axis=0)
+        for row in case.rows:
+            kind = row.kind
+            if kind == "total_tonnes":
+                a, b = (case.tonnes * at).sum(axis=0), None
+            elif kind == "ore_tonnes:mill":
+                a, b = (case.tonnes * mill).sum(axis=0), None
+            elif kind == "metal:cu":
+                a, b = (case.tonnes * case.cu * mill).sum(axis=0), None
+            else:
+                a, b = (case.tonnes * case.cu * mill).sum(axis=0), (case.tonnes * mill).sum(axis=0)
+            up = row.upper[t] if row.upper else None
+            lo = row.lower[t] if row.lower else None
+            if b is None:
+                sur = np.maximum(0.0, a - up) if up is not None else 0.0
+                sho = np.maximum(0.0, lo - a) if lo is not None and lo > 0 else 0.0
+            else:
+                sur = np.maximum(0.0, a - up * b) if up is not None else 0.0
+                sho = np.maximum(0.0, lo * b - a) if lo is not None and lo > 0 else 0.0
+            cf[t] -= rf[t] * ((row.surplus_penalty or 0.0) * sur + (row.shortfall_penalty or 0.0) * sho)
+    lam = 0.0 if cvar is None else cvar.weight
+    alpha = 1.0 if cvar is None else cvar.alpha
+    tail = np.array([_lower_tail(cf[t], p, alpha) for t in range(case.T)])
+    objective = float(((1 - lam) * (cf @ p) + lam * tail).sum())
+    return {"cash_flow": cf, "cvar": tail, "objective": objective}
+
+
+def _feasible(case: _Case, period: np.ndarray) -> bool:
+    for i, j in case.arcs:
+        if period[i] >= 0 and (period[j] < 0 or period[j] > period[i]):
+            return False
+    return True
+
+
+def _brute(case: _Case, **kw: object) -> tuple[float, np.ndarray]:
+    best, arg = -np.inf, None
+    for combo in itertools.product(range(-1, case.T), repeat=case.n):
+        period = np.array(combo)
+        if not _feasible(case, period):
+            continue
+        obj = _evaluate(case, period, **kw)["objective"]
+        if obj > best:
+            best, arg = obj, period
+    return best, arg
+
+
+def _close(a: float, b: float, rtol: float = 1e-7) -> bool:
+    return abs(a - b) <= rtol * max(1.0, abs(a), abs(b))
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize(
+    "cvar", [None, ms.PeriodCvarConfig(0.25, weight=0.5), ms.PeriodCvarConfig(0.4, weight=0.3)]
+)
+def test_exact_schedule_matches_brute_force(seed: int, cvar: ms.PeriodCvarConfig | None) -> None:
+    case = _Case(seed, n=5, t=2, s=4)
+    best, _ = _brute(case, cvar=cvar)
+    res = case.run(period_cvar=cvar)
+    assert res.method == "exact"
+    assert _close(res.objective, best, 1e-6)
+    assert _close(_evaluate(case, np.asarray(res.period), cvar=cvar)["objective"], res.objective)
+    assert res.lp_upper_bound >= best - 1e-6 * max(1.0, abs(best))
+    assert res.master_lower_bound <= res.lp_upper_bound + 1e-9
+    assert res.verify() <= 1e-9
+    np.testing.assert_allclose(
+        res.period_cash_flow_by_scenario,
+        _evaluate(case, np.asarray(res.period), cvar=cvar)["cash_flow"],
+        rtol=1e-9,
+        atol=1e-7,
+    )
+
+
+def test_heuristic_schedule_is_bounded_and_exactly_evaluated() -> None:
+    case = _Case(4, n=6, t=2, s=4)
+    best, _ = _brute(case)
+    res = case.run(exact_threshold_unit_periods=0)
+    assert res.method == "heuristic"
+    ev = _evaluate(case, np.asarray(res.period))["objective"]
+    assert _close(ev, res.objective)
+    assert res.objective <= best + 1e-6 * abs(best)
+    assert res.lp_upper_bound >= best - 1e-6 * abs(best)
+
+
+@pytest.mark.parametrize("seed", [5, 6])
+def test_lp_bound_is_tight_without_target_rows(seed: int) -> None:
+    case = _Case(seed, n=6, t=3, s=3, rows=False)
+    best, _ = _brute(case)
+    res = case.run()
+    assert _close(res.lp_upper_bound, best, 1e-6)
+    assert _close(res.objective, best, 1e-6)
+
+
+@pytest.mark.parametrize("threshold", [2000, 0])
+def test_identical_realizations_reduce_to_one(threshold: int) -> None:
+    one = _Case(7, n=8, t=3, s=1)
+    many = _Case(7, n=8, t=3, s=1)
+    many.S = 5
+    many.tonnes = np.repeat(one.tonnes, 5, axis=1)
+    many.cu = np.repeat(one.cu, 5, axis=1)
+    cvar = ms.PeriodCvarConfig(0.3, weight=0.4)
+    a = one.run(period_cvar=cvar, exact_threshold_unit_periods=threshold)
+    b = many.run(period_cvar=cvar, exact_threshold_unit_periods=threshold)
+    assert np.array_equal(a.period, b.period)
+    assert _close(a.objective, b.objective, 1e-9)
+    assert _close(a.lp_upper_bound, b.lp_upper_bound, 1e-6)
+    np.testing.assert_allclose(b.period_cvar, a.period_cvar, rtol=1e-9, atol=1e-9)
+
+
+def test_single_realization_with_a_large_penalty_matches_the_hard_capacity_schedule() -> None:
+    rng = np.random.default_rng(11)
+    n, t = 10, 3
+    tonnes = rng.uniform(50.0, 150.0, size=n)
+    cu = rng.lognormal(np.log(0.6), 0.5, size=n)
+    arcs = np.array([(i, i - 1) for i in range(1, n, 2)], dtype=np.int64)
+    cap = 0.5 * tonnes.sum() / t
+    coords = np.column_stack([np.arange(n, dtype=np.float64), np.zeros(n), np.zeros(n)])
+    hard = ms.schedule_openpit_dbs(
+        arcs,
+        _horizon(t),
+        _dests(),
+        [ms.CapacityLimit("mining", "total_tonnes", upper=[cap] * t)],
+        coords=coords,
+        tonnes=tonnes,
+        attributes={"cu": cu},
+    )
+    soft = ms.schedule_stochastic(
+        n,
+        1,
+        arcs,
+        _horizon(t),
+        _dests(),
+        [ms.TargetDeviationRow("mining", "total_tonnes", upper=[cap] * t, surplus_penalty=1e8)],
+        tonnes=tonnes,
+        realizations={"cu": cu[:, None]},
+    )
+    assert soft.method == "exact" and hard.method == "exact"
+    assert _close(soft.lp_upper_bound, hard.lp_upper_bound, 1e-6)
+    assert _close(soft.objective, hard.npv, 1e-9)
+    assert soft.surplus("mining").max() <= 1e-9
+
+
+def test_recourse_dominates_first_stage() -> None:
+    case = _Case(8, n=6, t=2, s=6)
+    case.rows = [case.rows[0]]
+    rec = case.run(destination_stage="recourse")
+    first = case.run(destination_stage="first_stage")
+    both = case.run(destination_stage="both")
+    assert np.all(both.recourse_value >= both.first_stage_value - 1e-9)
+    assert rec.objective >= first.objective - 1e-9
+    assert _close(_brute(case, stage="first_stage")[0], first.objective, 1e-6)
+    assert _close(both.objective, rec.objective, 1e-9)
+    df = np.asarray(_horizon(case.T).discount_factors)
+    mined = both.period >= 0
+    vri = (df[both.period[mined]] * (both.recourse_value - both.first_stage_value)[mined]).sum()
+    assert both.value_of_recourse_information is not None
+    assert _close(both.value_of_recourse_information, float(vri), 1e-9)
+    assert both.value_of_recourse_information >= 0.0
+    assert rec.value_of_recourse_information is None
+    route = first.destination_by_scenario
+    assert np.all((route == route[:, :1]) | (route < 0))
+
+
+def test_first_stage_equals_the_mean_grade_problem() -> None:
+    case = _Case(9, n=7, t=2, s=5)
+    case.tonnes = np.repeat(case.tonnes[:, :1], case.S, axis=1)
+    case.rows = [case.rows[0]]
+    first = case.run(destination_stage="first_stage")
+    mean = ms.schedule_stochastic(
+        case.n,
+        1,
+        case.arcs,
+        _horizon(case.T),
+        _dests(),
+        case.rows,
+        tonnes=case.tonnes[:, 0],
+        realizations={"cu": case.cu.mean(axis=1, keepdims=True)},
+    )
+    assert _close(first.objective, mean.objective, 1e-9)
+
+
+@pytest.mark.parametrize("alpha", [0.1, 0.25, 1.0 / 3.0, 0.5, 1.0])
+def test_period_cvar_is_the_rockafellar_uryasev_maximum(alpha: float) -> None:
+    case = _Case(10, n=8, t=3, s=6)
+    res = case.run(period_cvar=ms.PeriodCvarConfig(alpha, weight=0.2))
+    p = res.scenario_probabilities
+    cf = res.period_cash_flow_by_scenario
+    for t in range(case.T):
+        ru = max(eta - (p * np.maximum(0.0, eta - cf[t])).sum() / alpha for eta in cf[t])
+        assert _close(res.period_cvar[t], ru, 1e-9)
+        assert res.period_var[t] in cf[t]
+    assert _close(res.cvar_term, 0.2 * res.period_cvar.sum(), 1e-9)
+
+
+def test_cvar_weight_trades_expected_value_for_tail() -> None:
+    case = _Case(12, n=6, t=2, s=8)
+    lo = case.run(period_cvar=ms.PeriodCvarConfig(0.25, weight=0.0))
+    hi = case.run(period_cvar=ms.PeriodCvarConfig(0.25, weight=0.5))
+    assert lo.method == "exact" and hi.method == "exact"
+    e_lo = lo.expected_npv - lo.expected_deviation_penalty
+    e_hi = hi.expected_npv - hi.expected_deviation_penalty
+    assert hi.period_cvar.sum() >= lo.period_cvar.sum() - 1e-7
+    assert e_hi <= e_lo + 1e-7
+
+
+def test_cvar_floor_matches_constrained_brute_force() -> None:
+    case = _Case(21, n=5, t=2, s=4)
+    free = ms.PeriodCvarConfig(0.25, weight=0.2)
+    evals = []
+    for combo in itertools.product(range(-1, case.T), repeat=case.n):
+        period = np.array(combo)
+        if _feasible(case, period):
+            evals.append(_evaluate(case, period, cvar=free))
+    best = max(evals, key=lambda e: e["objective"])
+    top = max(e["cvar"][0] for e in evals)
+    assert top > best["cvar"][0] + 1e-6
+    floor = 0.5 * (best["cvar"][0] + top)
+    bound = max(e["objective"] for e in evals if e["cvar"][0] >= floor)
+    res = case.run(period_cvar=ms.PeriodCvarConfig(0.25, weight=0.2, floor_per_period=[floor, None]))
+    assert res.method == "exact"
+    assert res.period_cvar[0] >= floor - 1e-9
+    assert _close(res.objective, bound, 1e-6)
+    assert res.lp_upper_bound >= bound - 1e-6 * abs(bound)
+
+
+def test_cvar_floor_that_cannot_be_met_raises() -> None:
+    case = _Case(13, n=5, t=2, s=4)
+    with pytest.raises(ms.InfeasibleSchedule):
+        case.run(period_cvar=ms.PeriodCvarConfig(0.25, floor_per_period=[1e9, None]))
+
+
+def test_mass_and_metal_balance_per_period_and_scenario() -> None:
+    case = _Case(14, n=12, t=3, s=5)
+    res = case.run(exact_threshold_unit_periods=0)
+    route = res.destination_by_scenario
+    assert np.array_equal(route, np.where(res.period[:, None] >= 0, _routing(case, "recourse"), -1))
+    for t in range(case.T):
+        at = res.period == t
+        np.testing.assert_allclose(res.mined_tonnes[t], case.tonnes[at].sum(axis=0), rtol=1e-12)
+        np.testing.assert_allclose(res.destination_tonnes[:, t].sum(axis=0), res.mined_tonnes[t], rtol=1e-12)
+        mill = at[:, None] & (route == 0)
+        np.testing.assert_allclose(
+            res.destination_metal[0, t], (case.tonnes * case.cu * mill).sum(axis=0), rtol=1e-12
+        )
+        assert np.all(res.destination_metal[1, t] == 0.0)
+    for row in case.rows:
+        assert np.all(res.surplus(row.name) >= 0.0) and np.all(res.shortfall(row.name) >= 0.0)
+    up = case.rows[0].upper[0]
+    np.testing.assert_allclose(res.surplus("mining"), np.maximum(0.0, res.mined_tonnes - up), atol=1e-9)
+    table = res.table()
+    assert len(table) == case.T * case.S
+    assert _close(float((table["cash_flow"] * table["probability"]).sum()), res.objective, 1e-9)
+
+
+def test_domains_restrict_destinations() -> None:
+    case = _Case(15, n=6, t=2, s=3, rows=False)
+    domains = np.zeros((case.n, case.S), dtype=np.int32)
+    domains[0] = 1
+    domains[1, 1] = -1
+    case.cu[0] = 5.0
+    res = case.run(domains=domains, domain_destinations={1: ["waste"]})
+    route = res.destination_by_scenario
+    assert np.all(route[0] != 0)
+    assert np.array_equal(route[1:], np.where(res.period[1:, None] >= 0, _routing(case, "recourse")[1:], -1))
+    with pytest.raises(ms.InvalidInput, match="dump"):
+        case.run(domains=domains, domain_destinations={1: ["dump"]})
+
+
+def test_input_errors() -> None:
+    case = _Case(16, n=5, t=2, s=4)
+    bad = case.cu.copy()
+    bad[2, 3] = np.nan
+    with pytest.raises(ms.InvalidInput, match="scenario 3"):
+        case.run(realizations={"cu": bad})
+    with pytest.raises(ms.InvalidInput, match="sum to"):
+        case.run(scenario_probabilities=[0.5, 0.2, 0.2, 0.2])
+    with pytest.raises(ms.InvalidInput, match="expected"):
+        case.run(realizations={"cu": case.cu[:, :3]})
+    with pytest.raises(ms.MissingColumn):
+        case.run(realizations={"au": case.cu})
+    with pytest.raises(ms.InvalidInput, match="memory budget"):
+        case.run(max_memory_bytes=1000)
+    with pytest.raises(ms.InvalidInput, match="cycle"):
+        ms.schedule_stochastic(
+            2,
+            4,
+            np.array([[0, 1], [1, 0]]),
+            _horizon(2),
+            _dests(),
+            [],
+            tonnes=case.tonnes[:2],
+            realizations={"cu": case.cu[:2]},
+        )
+    with pytest.raises(ms.InvalidInput, match="explicit"):
+        case.run(target_rows=[ms.TargetDeviationRow("g", "grade:mill:cu", upper=[1.0, 1.0])])
+    with pytest.raises(ms.InvalidInput, match="destination_stage"):
+        case.run(destination_stage="later")
+    with pytest.raises(ms.InvalidInput):
+        ms.TargetDeviationRow("x", "total_tonnes")
+    with pytest.raises(ms.InvalidInput):
+        ms.PeriodCvarConfig(0.0)
+
+
+def test_probabilities_weight_the_scenarios() -> None:
+    case = _Case(17, n=5, t=2, s=2, rows=False)
+    p = np.array([0.8, 0.2])
+    res = case.run(scenario_probabilities=p)
+    cf = res.period_cash_flow_by_scenario
+    assert _close(float((cf @ p).sum()), res.objective, 1e-9)
+    dup = _Case(17, n=5, t=2, s=2, rows=False)
+    dup.S = 5
+    dup.tonnes = case.tonnes[:, [0, 0, 0, 0, 1]]
+    dup.cu = case.cu[:, [0, 0, 0, 0, 1]]
+    assert _close(dup.run().objective, res.objective, 1e-9)
+
+
+def test_round_trips() -> None:
+    case = _Case(18, n=6, t=2, s=3)
+    res = case.run(period_cvar=ms.PeriodCvarConfig(0.3, weight=0.2), destination_stage="both")
+    assert ms.StochasticScheduleResult.from_json(res.to_json()) == res
+    assert pickle.loads(pickle.dumps(res)) == res
+    for obj in (case.rows[3], ms.PeriodCvarConfig(0.3, weight=0.2, floor_per_period=[None, 5.0])):
+        assert pickle.loads(pickle.dumps(obj)) == obj
+        assert type(obj).from_json(obj.to_json()) == obj
+    d = res.__minetypes__()
+    assert d["kind"] == "table" and len(d["columns"]["cash_flow"]) == case.T * case.S
+
+
+def test_block_model_protocol_input() -> None:
+    case = _Case(19, n=6, t=2, s=3)
+    density = np.linspace(2.0, 3.0, case.n)
+    case.tonnes = np.repeat((density * 1000.0)[:, None], case.S, axis=1) / 10.0
+    columns = {"density": density.reshape(1, 2, 3)}
+    for k in range(case.S):
+        columns[f"cu_{k}"] = case.cu[:, k].reshape(1, 2, 3)
+
+    class _Model:
+        def __minetypes__(self) -> dict[str, object]:
+            return {
+                "protocol": 1,
+                "kind": "block_model",
+                "origin": (0.0, 0.0, 0.0),
+                "size": (10.0, 10.0, 1.0),
+                "count": (3, 2, 1),
+                "columns": columns,
+                "units": {"density": "t/m3"},
+            }
+
+    by_model = ms.schedule_stochastic(
+        case.n, case.S, case.arcs, _horizon(2), _dests(), case.rows, block_model=_Model()
+    )
+    by_arrays = case.run(tonnes=density * 100.0)
+    assert by_model == by_arrays
+
+
+def _supplier(case: _Case, size: int):
+    def chunks():
+        for a in range(0, case.n, size):
+            b = min(case.n, a + size)
+            yield ms.RealizationChunk(a, case.tonnes[a:b], {"cu": case.cu[a:b]})
+
+    return chunks
+
+
+def _fingerprint(threads: str, chunk: int, supplier: bool) -> list[object]:
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); import test_m5_stochastic as t; "
+        f"print(json.dumps(t._run_for_fingerprint({chunk}, {supplier})))"
+    )
+    env = dict(os.environ, RAYON_NUM_THREADS=threads)
+    run = subprocess.run(
+        [sys.executable, "-c", code, os.path.dirname(__file__)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(run.stdout.strip().splitlines()[-1])
+
+
+def _run_for_fingerprint(chunk: int, supplier: bool) -> list[object]:
+    case = _Case(20, n=40, t=3, s=6)
+    kw: dict[str, object] = {
+        "period_cvar": ms.PeriodCvarConfig(0.2, weight=0.3),
+        "exact_threshold_unit_periods": 0,
+    }
+    if supplier:
+        res = ms.schedule_stochastic(
+            case.n,
+            case.S,
+            case.arcs,
+            _horizon(case.T),
+            _dests(),
+            case.rows,
+            chunk_supplier=_supplier(case, 7),
+            **kw,
+        )
+    else:
+        res = case.run(chunk_blocks=chunk, **kw)
+    return [res.period.tolist(), res.objective.hex(), res.lp_upper_bound.hex(), res.bz_iterations]
+
+
+def test_result_does_not_depend_on_threads_or_chunks() -> None:
+    runs = [
+        _fingerprint("1", 1024, False),
+        _fingerprint("2", 3, False),
+        _fingerprint("8", 1024, False),
+        _fingerprint("2", 0, True),
+    ]
+    assert all(r == runs[0] for r in runs[1:])
