@@ -17,6 +17,18 @@ pub enum SchedulingError {
         violation: f64,
     },
 
+    /// A strict parent period needs more of a resource than its calendar buckets offer.
+    #[error(
+        "infeasible schedule: resource {resource:?} must handle {required} in parent period \
+         {period}, but the calendar offers {available}"
+    )]
+    CapacityShortfall {
+        period: usize,
+        resource: String,
+        required: f64,
+        available: f64,
+    },
+
     #[error("solver error: {0}")]
     SolverError(String),
 }

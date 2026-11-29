@@ -6,8 +6,8 @@ it. NumPy is the only required dependency, and the LP and MIP solvers are the
 pure-Rust crates of the `mineplanning` workspace, with no C or C++ solver.
 
 Release 0.1 covers strategic open-pit scheduling, cut-off policy, stockpiles
-and blending, underground activity and strategic scheduling, and two-stage
-stochastic scheduling:
+and blending, underground activity and strategic scheduling, two-stage
+stochastic scheduling, short-term scheduling, period reports, and plots:
 
 - `ms.Horizon` holds period lengths and end-of-period discount factors
   `(1 + d) ** -tau_t`.
@@ -41,6 +41,13 @@ stochastic scheduling:
   discounted cash flow net of target deviation penalties, blended with the
   lower-tail CVaR of period cash flow (`ms.TargetDeviationRow`,
   `ms.PeriodCvarConfig`).
+- `ms.schedule_shortterm` spreads the units of each long-term period over
+  calendar buckets (`ms.AvailabilityCalendar`) under equipment rate limits
+  (`ms.EquipmentRateLimit`), lagged precedence, and blending, and reconciles
+  the buckets with their parent period (`ms.ParentPeriodTarget`).
+- `ms.summarize_period_schedule` builds the period report of any schedule
+  (`ms.PeriodReport`), and `ms.activity_gantt_table` its Gantt rows;
+  `minescheduling.plot` draws them with matplotlib.
 - `ms.colour_primary_secondary_stopes` alternates touching stopes between
   primary and secondary and names the stopes of any odd cycle.
 

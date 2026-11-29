@@ -5,12 +5,15 @@ import copyreg
 from minescheduling import datasets
 from minescheduling._containers import OpenPitScheduleResult, Table
 from minescheduling._minescheduling import (
+    AvailabilityCalendar,
     BlendingConstraint,
     CapacityLimit,
     DestinationRule,
+    EquipmentRateLimit,
     Horizon,
     LaneConfig,
     LevelOpeningSpec,
+    ParentPeriodTarget,
     PeriodCvarConfig,
     PhaseDesignResult,
     RateEntry,
@@ -20,12 +23,16 @@ from minescheduling._minescheduling import (
     __version__,
     _LaneCutoffSchedule,
     _OpenPitSchedule,
+    _PeriodReport,
+    _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
     _UndergroundSchedule,
     _UndergroundStrategicSchedule,
 )
 from minescheduling._openpit import generate_schedule_phases, schedule_openpit_dbs, schedule_phase_benches
+from minescheduling._report import PeriodReport, activity_gantt_table, summarize_period_schedule
+from minescheduling._shortterm import ShortTermScheduleResult, schedule_shortterm
 from minescheduling._stochastic import RealizationChunk, StochasticScheduleResult, schedule_stochastic
 from minescheduling._stockpile import (
     LaneCutoffSchedule,
@@ -49,12 +56,15 @@ from minescheduling.errors import (
 )
 
 for _cls in (
+    AvailabilityCalendar,
     BlendingConstraint,
     CapacityLimit,
     DestinationRule,
+    EquipmentRateLimit,
     Horizon,
     LaneConfig,
     LevelOpeningSpec,
+    ParentPeriodTarget,
     PeriodCvarConfig,
     PhaseDesignResult,
     RateEntry,
@@ -63,6 +73,8 @@ for _cls in (
     UndergroundCapacity,
     _LaneCutoffSchedule,
     _OpenPitSchedule,
+    _PeriodReport,
+    _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
     _UndergroundSchedule,
@@ -72,9 +84,11 @@ for _cls in (
 del _cls
 
 __all__ = [
+    "AvailabilityCalendar",
     "BlendingConstraint",
     "CapacityLimit",
     "DestinationRule",
+    "EquipmentRateLimit",
     "Horizon",
     "InfeasibleSchedule",
     "InvalidInput",
@@ -84,10 +98,13 @@ __all__ = [
     "MineschedulingError",
     "MissingColumn",
     "OpenPitScheduleResult",
+    "ParentPeriodTarget",
     "PeriodCvarConfig",
+    "PeriodReport",
     "PhaseDesignResult",
     "RateEntry",
     "RealizationChunk",
+    "ShortTermScheduleResult",
     "SolverError",
     "StochasticScheduleResult",
     "StockpileScheduleResult",
@@ -98,6 +115,7 @@ __all__ = [
     "UndergroundCapacity",
     "UndergroundStrategicScheduleResult",
     "__version__",
+    "activity_gantt_table",
     "colour_primary_secondary_stopes",
     "datasets",
     "generate_schedule_phases",
@@ -105,8 +123,10 @@ __all__ = [
     "schedule_openpit_dbs",
     "schedule_openpit_stockpiles_blending",
     "schedule_phase_benches",
+    "schedule_shortterm",
     "schedule_stochastic",
     "schedule_underground_activities",
     "schedule_underground_strategic",
     "stockpile_bin_edges",
+    "summarize_period_schedule",
 ]

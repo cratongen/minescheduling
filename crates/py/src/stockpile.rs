@@ -17,7 +17,7 @@ use crate::inputs::{PyCapacityLimit, PyDestinationRule, PyHorizon};
 use crate::openpit::{read_arcs, read_blocks};
 use crate::{frozen, invalid, to_py};
 
-fn frozen_nd<'py, T: numpy::Element>(
+pub(crate) fn frozen_nd<'py, T: numpy::Element>(
     py: Python<'py>,
     values: Vec<T>,
     shape: Vec<usize>,
@@ -484,6 +484,14 @@ impl PyStockpileSchedule {
             .destinations
             .iter()
             .map(|d| d.name.clone())
+            .collect()
+    }
+    #[getter]
+    fn destinations(&self) -> Vec<PyDestinationRule> {
+        self.inner
+            .destinations
+            .iter()
+            .map(|d| PyDestinationRule { inner: d.clone() })
             .collect()
     }
     #[getter]

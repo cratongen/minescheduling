@@ -23,16 +23,22 @@ class InfeasibleSchedule(MineschedulingError, RuntimeError):
     Attributes
     ----------
     period : int or None
-        Zero-based period of the worst violation.
+        Zero-based period of the worst violation (the parent period for a short-term
+        capacity shortfall).
     row : str or None
-        Name of the violated capacity row.
+        Name of the violated capacity row, or the resource in short supply.
     violation : float or None
         Amount by which the row is violated, in the row's units.
+    required, available : float or None
+        For a short-term capacity shortfall found before solving: what the parent period's
+        units need of the resource and what its buckets offer.
     """
 
     period: int | None = None
     row: str | None = None
     violation: float | None = None
+    required: float | None = None
+    available: float | None = None
 
 
 class SolverError(MineschedulingError, RuntimeError):

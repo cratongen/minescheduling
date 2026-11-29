@@ -5,6 +5,8 @@ use pyo3::types::PyType;
 
 mod inputs;
 mod openpit;
+mod report;
+mod shortterm;
 mod stochastic;
 mod stockpile;
 mod strategic;
@@ -34,6 +36,26 @@ pub(crate) fn to_py(err: SchedulingError) -> PyErr {
         SchedulingError::InvalidInput(_) => raise("InvalidInput", message),
         SchedulingError::MissingColumn(_) => raise("MissingColumn", message),
         SchedulingError::SolverError(_) => raise("SolverError", message),
+        SchedulingError::CapacityShortfall {
+            period,
+            resource,
+            required,
+            available,
+        } => Python::attach(|py| {
+            let build = || -> PyResult<PyErr> {
+                let class = py
+                    .import("minescheduling.errors")?
+                    .getattr("InfeasibleSchedule")?;
+                let exc = class.call1((message,))?;
+                exc.setattr("period", period)?;
+                exc.setattr("row", resource)?;
+                exc.setattr("violation", required - available)?;
+                exc.setattr("required", required)?;
+                exc.setattr("available", available)?;
+                Ok(PyErr::from_value(exc))
+            };
+            build().unwrap_or_else(|e| e)
+        }),
         SchedulingError::InfeasibleSchedule {
             period,
             row,
@@ -73,5 +95,7 @@ fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     underground::register(m)?;
     strategic::register(m)?;
     stochastic::register(m)?;
+    shortterm::register(m)?;
+    report::register(m)?;
     Ok(())
 }

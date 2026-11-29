@@ -357,6 +357,19 @@ worked example, and the runnable acceptance check below.
   period; report columns on the `table` protocol object sum to total scheduled
   tonnes, metal, and discounted cash flow; and all plotting functions return
   `(fig, ax)` without error.
+- **Status**: done: `ms.schedule_shortterm`, `ms.AvailabilityCalendar`,
+  `ms.EquipmentRateLimit`, `ms.ParentPeriodTarget`, `ms.ShortTermScheduleResult`,
+  `ms.summarize_period_schedule`, `ms.PeriodReport`, `ms.activity_gantt_table`, and
+  `minescheduling.plot` ship in the new `minescheduling-shortterm` and
+  `minescheduling-report` crates with stubs, docs, an example, and the acceptance test.
+  The test checks the MIP against a NumPy brute force over every bucket assignment, the
+  LP against a closed form, a two-year DBS split into months (precedence, capacity with a
+  crusher shutdown, and exact reconciliation), the pre-solve shortfall error, report
+  columns recomputed in NumPy for every schedule kind, the table exports, the plots, and
+  bit-identical results across thread counts. Departures recorded in design section 9:
+  one exact LP or MIP instead of BZ with window repair, no short-term stockpiles or
+  bench pacing, added `arc_lag_buckets`, `node_limit`, and `max_memory_bytes`, and
+  examples built on hand-made protocol objects. Performance not measured.
 
 ## Decisions
 

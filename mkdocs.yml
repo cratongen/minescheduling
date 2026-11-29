@@ -28,3 +28,4 @@ nav:
       - Cut-off policy, stockpiles, and blending: guide/stockpiles-blending.md
       - Underground strategic scheduling: guide/underground-strategic.md
       - Two-stage stochastic scheduling: guide/stochastic.md
+      - Short-term scheduling, reports, and plots: guide/shortterm-reports.md

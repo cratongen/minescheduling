@@ -200,6 +200,15 @@ impl PySchedule {
     }
 
     #[getter]
+    fn destinations(&self) -> Vec<PyDestinationRule> {
+        self.inner
+            .destinations
+            .iter()
+            .map(|d| PyDestinationRule { inner: d.clone() })
+            .collect()
+    }
+
+    #[getter]
     fn attribute_names(&self) -> Vec<String> {
         self.inner.attributes.keys().cloned().collect()
     }

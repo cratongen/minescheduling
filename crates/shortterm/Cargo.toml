@@ -1,0 +1,21 @@
+[package]
+name = "minescheduling-shortterm"
+description = "Short-term scheduling across nested calendar buckets with availability-scaled equipment rates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+
+[dependencies]
+minescheduling-core.workspace = true
+minescheduling-openpit.workspace = true
+mineplanning-core.workspace = true
+mineplanning-solver.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -350,3 +350,19 @@ Validation problems (performance numbers not measured):
 - **Continuous event-time simulation with real-time timestamps**: Excluded by the 2026-11-19 decision in favour of discrete calendar buckets (months, weeks, shifts) with an availability calendar, so short-term and long-term plans share one solver engine and reconcile exactly.
 - **Discrete-event haulage queuing, truck-shovel match-factor simulation, and GPS fleet dispatch**: Excluded as operational simulation non-goals.
 - **Interactive 3D GUI or web viewers**: All plots in `minescheduling.plot` are static `matplotlib` 2D charts returning `(fig, ax)`.
+
+## 9. Implementation Departures
+
+The shipped M6 differs from this design in these points:
+
+- **Solver**: one joint model, solved exactly. With ``allow_partial_polygons=True`` the in-house simplex solves the LP (``method == "lp"``, the gap is rounding only). With ``False`` the in-house branch-and-bound solves the MIP with binary cumulative columns (``method == "mip"``, or ``"mip_node_limit"`` after ``node_limit`` stops it, with the proven bound in ``lp_upper_bound``). There is no BZ master, TopoSort rounding, or window repair, so ``max_window_free_vars`` is dropped.
+- **Stockpiles**: ``stockpiles`` is dropped; short-term schedules route straight to destinations. The risk in section 8 stays: tight bucket blending under strict reconciliation needs soft blending bounds.
+- **Bench pacing**: ``max_units_per_bench_per_bucket`` is dropped. ``arc_lag_buckets`` (a lag per precedence arc, ``y[p,b] <= y[q,b-lag]``) covers dig-line spacing and finish-to-start rules, and ``node_limit`` and ``max_memory_bytes`` are added.
+- **Masks and targets**: a unit outside every ``ParentPeriodTarget`` mask is optional over all buckets. ``target_ore_tonnes`` maps destination names to tonnes, and ``target_metal`` counts contained metal sent to processing destinations; both are equality rows. Overlapping masks and two targets for one parent period raise ``InvalidInput``.
+- **Calendar**: a resource that ``resource_availability`` does not list is always available. ``EquipmentRateLimit`` also accepts ``attribute:<name>``. A strict parent period that needs more of a limit than its buckets offer raises ``InfeasibleSchedule`` before the solve, with ``required`` and ``available`` next to ``row`` and ``period``.
+- **Reports**: the ``report`` crate takes generic flows (period, source pit or pile, sink destination or pile, tonnes, metal) and named columns, in place of a ``PeriodSummaryRow`` struct; the Python adapters build the flows for each schedule kind. ``summarize_period_schedule`` also reads ``StochasticScheduleResult`` (with a ``destinations=`` argument, since that result does not keep its rules) and adds P10, P50, and P90 cumulative NPV and the period CVaR. ``activity_gantt_table`` is added.
+- **Plots**: ``plot_period_tonnage_grade``, ``plot_stockpile_inventory``, ``plot_cumulative_npv``, and ``plot_underground_gantt`` accept a ``PeriodReport`` or a schedule, and the Gantt chart also draws short-term units.
+- **Examples**: the example passes a hand-built protocol kind ``table`` object and NumPy arrays; no sibling library is imported.
+- **Acceptance oracles**: a NumPy brute force over every bucket assignment of 5-unit, 3-bucket MIP instances with lags (optional and strict), an LP closed form for a unit split by capacity, a two-year DBS split into 24 months with a crusher shutdown checked rule by rule, the pre-solve shortfall amounts, report columns recomputed in NumPy for every schedule kind, and bit-identical MIP results across 1, 2, and 4 threads.
+- **Performance**: not measured.
+

@@ -121,10 +121,35 @@ version = "0.1.0"
 dependencies = [
  "minescheduling-core",
  "minescheduling-openpit",
+ "minescheduling-report",
+ "minescheduling-shortterm",
  "minescheduling-stochastic",
  "minescheduling-underground",
  "numpy",
  "pyo3",
+ "serde_json",
+]
+
+[[package]]
+name = "minescheduling-report"
+version = "0.1.0"
+dependencies = [
+ "mineplanning-core",
+ "minescheduling-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "minescheduling-shortterm"
+version = "0.1.0"
+dependencies = [
+ "mineplanning-core",
+ "mineplanning-solver",
+ "minescheduling-core",
+ "minescheduling-openpit",
+ "rayon",
+ "serde",
  "serde_json",
 ]
 

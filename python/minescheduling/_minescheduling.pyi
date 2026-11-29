@@ -166,6 +166,8 @@ class _OpenPitSchedule:
     """Rust-side schedule; ``minescheduling.OpenPitScheduleResult`` wraps it."""
 
     @property
+    def destinations(self) -> list[DestinationRule]: ...
+    @property
     def num_blocks(self) -> int: ...
     @property
     def num_periods(self) -> int: ...
@@ -684,6 +686,8 @@ class BlendingConstraint:
 class _StockpileSchedule:
     """Rust result of ``schedule_openpit_stockpiles_blending``; use ``StockpileScheduleResult``."""
 
+    @property
+    def destinations(self) -> list[DestinationRule]: ...
     @property
     def num_blocks(self) -> int: ...
     @property
@@ -1254,3 +1258,261 @@ def _schedule_stochastic(
     max_memory_bytes: int | None,
     seed: int,
 ) -> _StochasticSchedule: ...
+
+class AvailabilityCalendar:
+    """Short-term buckets (months, weeks, shifts), their hours, parent long-term periods, and
+    resource availability.
+
+    Parameters
+    ----------
+    bucket_labels
+        One label per bucket.
+    bucket_hours
+        Positive calendar hours per bucket.
+    parent_period_index
+        Zero-based long-term period of each bucket, non-decreasing.
+    resource_availability
+        Fraction in [0, 1] of each bucket a resource works, by resource name; an unlisted
+        resource is always available.
+    discount_rate_annual
+        Annual discount rate; bucket ``b`` is discounted by ``(1 + r) ** -(hours before the end
+        of b / 8766)``.
+    """
+
+    def __init__(
+        self,
+        bucket_labels: Sequence[str],
+        bucket_hours: Sequence[float],
+        parent_period_index: Sequence[int],
+        *,
+        resource_availability: Mapping[str, Sequence[float]] | None = None,
+        discount_rate_annual: float = 0.0,
+    ) -> None: ...
+    @property
+    def num_buckets(self) -> int: ...
+    @property
+    def bucket_labels(self) -> list[str]: ...
+    @property
+    def bucket_hours(self) -> NDArray[np.float64]: ...
+    @property
+    def bucket_years(self) -> NDArray[np.float64]: ...
+    @property
+    def parent_period_index(self) -> NDArray[np.int32]: ...
+    @property
+    def discount_rate_annual(self) -> float: ...
+    @property
+    def discount_factors(self) -> NDArray[np.float64]: ...
+    @property
+    def resource_availability(self) -> dict[str, list[float]]: ...
+    def window(self, parent_period: int) -> tuple[int, int] | None:
+        """First and last bucket of a parent period, or None when it has no bucket."""
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> AvailabilityCalendar: ...
+
+class EquipmentRateLimit:
+    """A rate limit per bucket: ``hours * availability * max_units_active * nominal_rate_per_hour``.
+
+    Parameters
+    ----------
+    resource_name
+        Resource name looked up in the calendar's availability.
+    target
+        What the rate measures: ``"total_tonnes"``, ``"destination_tonnes:<name>"``,
+        ``"attribute:<name>"`` (sum of tonnes times the attribute), ``"dev_metres"``, or
+        ``"backfill_m3"`` (the unit attributes of those names).
+    nominal_rate_per_hour
+        Non-negative rate of one unit.
+    max_units_active
+        Units working at once.
+    """
+
+    def __init__(
+        self, resource_name: str, target: str, nominal_rate_per_hour: float, *, max_units_active: int = 1
+    ) -> None: ...
+    @property
+    def resource_name(self) -> str: ...
+    @property
+    def target(self) -> str: ...
+    @property
+    def nominal_rate_per_hour(self) -> float: ...
+    @property
+    def max_units_active(self) -> int: ...
+    def capacity(self, calendar: AvailabilityCalendar) -> NDArray[np.float64]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> EquipmentRateLimit: ...
+
+class ParentPeriodTarget:
+    """The units a long-term period mines and the totals its short-term buckets must deliver.
+
+    Parameters
+    ----------
+    parent_period
+        Zero-based long-term period.
+    unit_mask
+        Boolean array, one entry per unit, True for the units of this period.
+    target_ore_tonnes
+        Tonnes per destination name that the period's buckets must send there.
+    target_metal
+        Contained metal per attribute name that the buckets must send to processing.
+    strict_reconciliation
+        True mines every masked unit inside the period, so bucket totals equal the period's.
+    """
+
+    def __init__(
+        self,
+        parent_period: int,
+        unit_mask: NDArray[np.bool_],
+        *,
+        target_ore_tonnes: Mapping[str, float] | None = None,
+        target_metal: Mapping[str, float] | None = None,
+        strict_reconciliation: bool = True,
+    ) -> None: ...
+    @property
+    def parent_period(self) -> int: ...
+    @property
+    def unit_mask(self) -> NDArray[np.bool_]: ...
+    @property
+    def target_ore_tonnes(self) -> dict[str, float]: ...
+    @property
+    def target_metal(self) -> dict[str, float]: ...
+    @property
+    def strict_reconciliation(self) -> bool: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> ParentPeriodTarget: ...
+
+class _ShortTermSchedule:
+    """Rust result of ``schedule_shortterm``; use ``ShortTermScheduleResult``."""
+
+    @property
+    def num_units(self) -> int: ...
+    @property
+    def num_buckets(self) -> int: ...
+    @property
+    def calendar(self) -> AvailabilityCalendar: ...
+    @property
+    def coords(self) -> NDArray[np.float64]: ...
+    @property
+    def tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def attribute_names(self) -> list[str]: ...
+    def attribute(self, name: str) -> NDArray[np.float64]: ...
+    @property
+    def destinations(self) -> list[DestinationRule]: ...
+    @property
+    def destination_names(self) -> list[str]: ...
+    @property
+    def targets(self) -> list[ParentPeriodTarget]: ...
+    @property
+    def equipment_limits(self) -> list[EquipmentRateLimit]: ...
+    @property
+    def precedence_arcs(self) -> NDArray[np.int64]: ...
+    @property
+    def arc_lag_buckets(self) -> NDArray[np.int64]: ...
+    @property
+    def bucket(self) -> NDArray[np.int32]: ...
+    @property
+    def extraction_fractions(self) -> NDArray[np.float64]: ...
+    @property
+    def routing_fractions(self) -> NDArray[np.float64]: ...
+    @property
+    def value(self) -> NDArray[np.float64]: ...
+    @property
+    def limit_usage(self) -> NDArray[np.float64]: ...
+    @property
+    def limit_capacity(self) -> NDArray[np.float64]: ...
+    @property
+    def mined_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def destination_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def cash_flow(self) -> NDArray[np.float64]: ...
+    @property
+    def penalty(self) -> NDArray[np.float64]: ...
+    @property
+    def parent_reconciliation_error(self) -> dict[str, float]: ...
+    @property
+    def objective(self) -> float: ...
+    @property
+    def lp_upper_bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def method(self) -> str: ...
+    @property
+    def mip_status(self) -> str | None: ...
+    @property
+    def allow_partial_polygons(self) -> bool: ...
+    @property
+    def seed(self) -> int: ...
+    def verify(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _ShortTermSchedule: ...
+
+def _schedule_shortterm(
+    coords: NDArray[np.float64],
+    tonnes: NDArray[np.float64],
+    attributes: Mapping[str, NDArray[np.float64]],
+    arcs: NDArray[np.int64],
+    arc_lags: NDArray[np.int64] | None,
+    calendar: AvailabilityCalendar,
+    destinations: Sequence[DestinationRule],
+    limits: Sequence[EquipmentRateLimit],
+    blending: Sequence[BlendingConstraint],
+    targets: Sequence[ParentPeriodTarget],
+    allow_partial: bool,
+    node_limit: int | None,
+    max_memory_bytes: int | None,
+    seed: int,
+) -> _ShortTermSchedule: ...
+
+class _PeriodReport:
+    """Rust result of ``summarize_period_schedule``; use ``PeriodReport``."""
+
+    @property
+    def labels(self) -> list[str]: ...
+    @property
+    def column_names(self) -> list[str]: ...
+    def columns(self) -> dict[str, NDArray[np.float64]]: ...
+    @property
+    def units(self) -> dict[str, str]: ...
+    @property
+    def balance_error(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _PeriodReport: ...
+
+def _summarize_periods(
+    labels: Sequence[str],
+    duration_years: NDArray[np.float64],
+    discount: NDArray[np.float64],
+    dest_names: Sequence[str],
+    dest_processing: Sequence[bool],
+    dest_metal_attribute: Sequence[str | None],
+    dest_recovery: Sequence[float],
+    stockpile_names: Sequence[str],
+    attributes: Sequence[str],
+    flow_period: NDArray[np.int64],
+    flow_source: NDArray[np.int64],
+    flow_sink: NDArray[np.int64],
+    flow_tonnes: NDArray[np.float64],
+    flow_metal: NDArray[np.float64],
+    mined_tonnes: NDArray[np.float64],
+    mined_metal: NDArray[np.float64],
+    stockpile_bin_closing: Sequence[NDArray[np.float64]],
+    cash_flow: NDArray[np.float64],
+    lp_upper_bound: float,
+    extra: Sequence[tuple[str, NDArray[np.float64]]],
+) -> _PeriodReport: ...
+def _gantt_rows(
+    id: NDArray[np.int64],
+    kind: Sequence[str],
+    level: NDArray[np.int64],
+    start: NDArray[np.int64],
+    finish: NDArray[np.int64],
+) -> dict[str, Any]: ...
