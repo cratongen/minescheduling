@@ -1,5 +1,9 @@
 # Underground activity scheduling
 
+`schedule_underground_activities` places development segments, stope production and backfill
+in periods. It honours finish-to-start lags, advance rates, period capacities and the primary and
+secondary order of touching stopes.
+
 ## The activity network
 
 `schedule_underground_activities` schedules three kinds of activity: development
@@ -115,8 +119,59 @@ period. The result supports
 
 Not measured.
 
-## Example
+## Try it
 
 ```python
---8<-- "examples/02-underground-activity/underground_activity.py"
+import minescheduling as ms
+
+T = 8
+horizon = ms.Horizon([1.0 / 12.0] * T, discount_rate=0.10)  # monthly periods
+rates = [
+    ms.RateEntry("kind == 'decline' or kind == 'access'", rate_per_period=100.0),
+    ms.RateEntry("kind == 'stope'", rate_per_period=25000.0),
+    ms.RateEntry("kind == 'backfill'", rate_per_period=10000.0),
+]
+caps = ms.UndergroundCapacity(
+    development_metres=[200.0] * T, hoisting_tonnes=[40000.0] * T, backfill_m3=[20000.0] * T
+)
+res = ms.schedule_underground_activities(
+    horizon,
+    rates,
+    caps,
+    # a decline segment (kind 0), then a level access (kind 1) that starts from it
+    dev_kind=[0, 1],
+    dev_level=[0, -100],
+    dev_length_m=[100.0, 50.0],
+    dev_cost_per_m=[5000.0, 5000.0],
+    dev_precedence_arcs=[[1, 0]],
+    # two stopes on the access that share a face
+    stope_level=[-100, -100],
+    stope_tonnes=[20000.0, 20000.0],
+    stope_net_value=[2.0e6, 2.5e6],
+    stope_backfill_m3=[8000.0, 8000.0],
+    stope_backfill_cost=[1.0e5, 1.0e5],
+    stope_cure_lag_days=[45.0, 45.0],
+    dev_to_stope_arcs=[[0, 1], [1, 1]],
+    shared_stope_faces=[[0, 1]],
+    seed=0,
+)
+print(res)
+kinds = ["decline", "access", "drive", "stope", "backfill"]
+for a in range(res.num_activities):
+    print(f"{kinds[res.activity_kind[a]]:>8} {res.external_id[a]}: periods {res.start_period[a]}..{res.finish_period[a]}")
 ```
+
+```text
+UndergroundActivityScheduleResult(6/6 activities over 8 periods, npv=3.38489e+06, lp_upper_bound=3.38489e+06, method='exact')
+ decline 0: periods 0..0
+  access 1: periods 1..1
+   stope 0: periods 2..2
+   stope 1: periods 6..6
+backfill 0: periods 3..3
+backfill 1: periods 7..7
+```
+
+Stope 1 shares a face with stope 0, so it waits for stope 0's backfill and the 45 days of
+curing, rounded up to two monthly periods.
+
+The full script, with every invariant asserted, is the [02-underground-activity example](../examples/02-underground-activity/README.md).

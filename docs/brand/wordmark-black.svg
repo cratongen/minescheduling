@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 347 48" role="img" aria-label="minescheduling">
+  <title>minescheduling</title>
+  <!-- Mark: an open pit in section, its benches drawn as period bars over a time axis. -->
+  <g fill="#000">
+    <rect x="5" y="6" width="38" height="6"/>
+    <rect x="10" y="15" width="28" height="6"/>
+    <rect x="15" y="24" width="18" height="6"/>
+    <rect x="20" y="33" width="8" height="6"/>
+  </g>
+  <path d="M5 43.5H43" fill="none" stroke="#000" stroke-width="2.5"/>
+  <!-- Letters: monoline strokes on a 20-unit x-height (y 10 to 30), drawn as paths so no font is needed. -->
+  <g transform="translate(56 5)" fill="none" stroke="#000" stroke-width="3.5">
+    <path d="M0 30V10M0 17A6 7 0 0 1 12 17V30M12 17A6 7 0 0 1 24 17V30"/>
+    <path d="M32 10V30M32 1V5"/>
+    <path d="M40 30V10M40 18A8 8 0 0 1 56 18V30"/>
+    <path d="M64 20H80A8 10 0 1 0 78.13 26.43"/>
+    <path d="M101.06 12.5A7 5 0 1 0 95 20A7 5 0 1 1 88.94 27.5"/>
+    <path d="M124.13 13.57A8 10 0 1 0 124.13 26.43"/>
+    <path d="M132.13 0V30M132.13 18A8 8 0 0 1 148.13 18V30"/>
+    <path d="M156.13 20H172.13A8 10 0 1 0 170.26 26.43"/>
+    <path d="M196.13 20A8 10 0 1 1 180.13 20A8 10 0 1 1 196.13 20M196.13 0V30"/>
+    <path d="M204.13 10V22A8 8 0 0 0 220.13 22M220.13 10V30"/>
+    <path d="M228.13 0V30"/>
+    <path d="M236.13 10V30M236.13 1V5"/>
+    <path d="M244.13 30V10M244.13 18A8 8 0 0 1 260.13 18V30"/>
+    <path d="M284.13 20A8 10 0 1 1 268.13 20A8 10 0 1 1 284.13 20M284.13 10V35A8 5 0 0 1 269.2 37.5"/>
+  </g>
+</svg>

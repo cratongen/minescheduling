@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="minescheduling">
+  <title>minescheduling</title>
+  <!-- An open pit in section cut into benches, each bench a period bar: deeper benches start later and end sooner, so the section reads as a schedule over the time axis below it. -->
+  <g fill="#fff">
+    <rect x="5" y="6" width="38" height="6"/>
+    <rect x="10" y="15" width="28" height="6"/>
+    <rect x="15" y="24" width="18" height="6"/>
+    <rect x="20" y="33" width="8" height="6"/>
+  </g>
+  <path d="M5 43.5H43" fill="none" stroke="#fff" stroke-width="2.5"/>
+</svg>

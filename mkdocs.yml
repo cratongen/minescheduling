@@ -1,18 +1,58 @@
 site_name: minescheduling
 site_description: Open-pit and underground mine production scheduling on a pure-Rust solver core.
-docs_dir: docs
-exclude_docs: |
-  design/
+site_url: https://cratongen.github.io/minescheduling/
+repo_url: https://github.com/cratongen/minescheduling
+repo_name: cratongen/minescheduling
+edit_uri: ""
+
+copyright: Copyright 2026 the minescheduling authors. MIT.
+
 theme:
   name: material
+  logo: brand/mark-black.svg
+  favicon: brand/favicon.svg
+  # Fonts come from docs/brand/tokens.css (Geist and Geist Mono, served from docs/brand/fonts).
+  font: false
+  icon:
+    repo: fontawesome/brands/github
   features:
+    - navigation.tabs
     - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
     - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+extra_css:
+  - brand/tokens.css
+  - stylesheets/minescheduling.css
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css
+
+# Maths: pymdownx.arithmatex marks it up and KaTeX renders it in the browser.
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js
+  - javascripts/katex-init.js
+
 markdown_extensions:
   - admonition
   - attr_list
+  - md_in_html
+  - tables
   - pymdownx.highlight
   - pymdownx.superfences
+  - pymdownx.details
   - pymdownx.arithmatex:
       generic: true
   - pymdownx.snippets:
@@ -20,12 +60,64 @@ markdown_extensions:
       check_paths: true
   - toc:
       permalink: true
+
+hooks:
+  - docs/hooks.py
+exclude_docs: |
+  design/
+  hooks.py
+  __pycache__/
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [python]
+          options:
+            docstring_style: numpy
+            show_root_heading: true
+            show_root_full_path: false
+            show_source: false
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            heading_level: 2
+            filters: ["!^_"]
+            inherited_members: false
+            show_symbol_type_heading: true
+            docstring_options:
+              warn_unknown_params: false
+              warn_missing_types: false
+
 nav:
   - Home: index.md
+  - Install: install.md
   - Guide:
       - Open-pit direct block scheduling and phases: guide/openpit-dbs.md
       - Underground activity scheduling: guide/underground-activity.md
-      - Cut-off policy, stockpiles, and blending: guide/stockpiles-blending.md
+      - Cut-off policy: guide/cutoff-policy.md
+      - Stockpiles and blending: guide/stockpiles-blending.md
       - Underground strategic scheduling: guide/underground-strategic.md
       - Two-stage stochastic scheduling: guide/stochastic.md
-      - Short-term scheduling, reports, and plots: guide/shortterm-reports.md
+      - Short-term scheduling: guide/shortterm.md
+      - Period tables and plots: guide/period-tables-plots.md
+      - Invariant checks: guide/invariant-checks.md
+  - Protocol: protocol.md
+  - Examples:
+      - Open-pit DBS and phases: examples/01-openpit-dbs/README.md
+      - Underground activities: examples/02-underground-activity/README.md
+      - Cut-off, stockpiles and blending: examples/03-stockpiles-blending/README.md
+      - Underground strategic: examples/04-underground-strategic/README.md
+      - Stochastic scheduling: examples/05-stochastic/README.md
+      - Short-term and reports: examples/06-shortterm-reports/README.md
+  - API reference:
+      - Core: api/core.md
+      - Open pit: api/openpit.md
+      - Underground: api/underground.md
+      - Cut-off, stockpiles and blending: api/stockpiles.md
+      - Stochastic: api/stochastic.md
+      - Short-term: api/shortterm.md
+      - Period tables and plots: api/period-tables.md
+      - Datasets: api/datasets.md
+  - Brand: brand.md

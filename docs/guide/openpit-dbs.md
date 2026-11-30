@@ -1,5 +1,9 @@
 # Open-pit direct block scheduling and phases
 
+`schedule_openpit_dbs` picks the period in which each block of an open pit is mined, and sends
+each mined block to its best destination. `generate_schedule_phases` turns the schedule into
+nested pushback phases, and `schedule_phase_benches` schedules the benches of a phase design.
+
 ## The problem
 
 Each block `i` has a value `v_i` at its best destination and uses `q_ri`
@@ -78,8 +82,60 @@ needs bench `b + bench_lag` of phase `k - 1` (or its deepest bench above
 that). A panel goes into one period, so a capacity smaller than the largest
 panel leaves that panel unmined.
 
-## Example
+## Try it
 
 ```python
---8<-- "examples/01-openpit-dbs/openpit_dbs.py"
+import minescheduling as ms
+
+T = 3
+model = ms.datasets.synthetic_section(10, 4, seed=7)
+arcs = ms.datasets.cone_arcs(model["count"])  # each block needs the 3 blocks above it
+destinations = [
+    ms.DestinationRule(
+        "mill", "mill", metal_attribute="cu", recovery=0.88, net_price=40.0,
+        processing_cost_per_t=12.0, mining_cost_per_t=2.0,
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+]
+capacities = [ms.CapacityLimit("mining", "total_tonnes", upper=[30000.0] * T)]
+horizon = ms.Horizon([1.0] * T, discount_rate=0.10)
+res = ms.schedule_openpit_dbs(arcs, horizon, destinations, capacities, block_model=model, seed=7)
+print(res)
+print(res.period.reshape(4, 10)[::-1])  # top bench first; -1 stays in place
+print(f"gap {100 * res.gap_rel:.2f}%, balance error {res.verify_balance():.0e}")
 ```
+
+```text
+OpenPitScheduleResult(31/40 blocks mined over 3 periods, npv=164886, lp_upper_bound=166708, method='exact')
+[[ 2  2  0  0  0  0  0  0  1  1]
+ [-1  2  2  0  0  0  0  1  1  1]
+ [-1 -1  2  2  1  0  1  1  1 -1]
+ [-1 -1 -1  2  2  2  1  1 -1 -1]]
+gap 1.09%, balance error 2e-16
+```
+
+The schedule mines 31 of the 40 blocks and leaves the deep flanks in place (-1). The NPV sits
+1.09% below the LP upper bound.
+
+Cut the same schedule into phases with a 20 m mining width and a 20 m pushback width:
+
+```python
+design = ms.generate_schedule_phases(
+    res, arcs, block_model=model, min_mining_width_m=20.0, min_pushback_width_m=20.0
+)
+print(design)
+print(design.phase_id.reshape(4, 10)[::-1])
+```
+
+```text
+PhaseDesignResult(3 phases, width loss 0 t)
+[[ 2  2  0  0  0  0  0  0  1  1]
+ [-1  2  2  0  0  0  0  1  1  1]
+ [-1 -1  2  2  0  0  1  1  1 -1]
+ [-1 -1 -1  2  2  1  1  1 -1 -1]]
+```
+
+Phase 0 is the centre of the pit, mined first. Every phase is precedence-closed together with
+the phases before it.
+
+The full script, with every invariant asserted, is the [01-openpit-dbs example](../examples/01-openpit-dbs/README.md).

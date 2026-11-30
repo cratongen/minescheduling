@@ -1,32 +1,9 @@
-# Cut-off policy, stockpiles, and blending
+# Stockpiles and blending
 
-## Lane's cut-off policy
-
-`optimize_lane_cutoffs` takes the reserve as stages mined in order. Row `s` of
-`increment_tonnes` and `increment_grades` is the grade-tonnage curve of stage
-`s`. The function cuts the reserve into `num_reserve_steps` steps of equal rock
-tonnes. If you mill every parcel of grade `v` or more in a step of `R` rock
-tonnes, with `O` ore tonnes and `A` metal units, the step runs at
-
-$$Q = \min\left(M,\ \frac{H R}{O},\ \frac{K R}{y A}\right)$$
-
-rock tonnes per year, takes `tau = R / Q` years, and earns
-`s y A - c O - m R - F tau` at its end, with `s = price - selling_cost`. The
-backward dynamic program
-
-$$V(k) = \max\left(0,\ \max_v \left(\text{cash}(k, v) + V(k + 1)\right)(1 + d)^{-\tau(k, v)}\right)$$
-
-tries every distinct parcel grade of the step plus "mill nothing". That makes
-it exact over all cut-off policies on the steps. A value of 0 closes the mine.
-
-You also get Lane's limiting cut-offs under the DP value, `gm = c / (y s)`,
-`gh = (c + T / H) / (y s)`, and `gk = c / (y (s - T / K))` with
-`T = F + d V`, and the three balancing cut-offs. Lane's cut-off is the median
-of the three balancing cut-offs, each clamped between its two limits. Lane's
-fixed point starts from the breakeven policy (`gm` in every step) and
-alternates cut-offs and policy values until the milled sets repeat. The result
-reports `npv_breakeven`, `npv_lane_one_pass`, `npv_lane_fixed_point`, and
-`npv_dp`; the DP value is never below the other three.
+`schedule_openpit_stockpiles_blending` routes mined blocks to destinations and to grade-binned
+stockpiles under head-grade limits, and bounds the error that binning adds.
+`stockpile_bin_edges` picks the bin edges on its own. The cut-off policy has its own
+[page](cutoff-policy.md).
 
 ## Stockpile bins
 
@@ -72,11 +49,6 @@ otherwise the radius halves. So
 
 $$V_\text{bin} \le V_\text{true}(P_0) \le V_\text{mix} \le V_\text{mix}^\text{upper}.$$
 
-## Example
-
-```python
---8<-- "examples/03-stockpiles-blending/stockpiles_blending.py"
-```
 
 ## Limits
 
@@ -85,3 +57,75 @@ $$V_\text{bin} \le V_\text{true}(P_0) \le V_\text{mix} \le V_\text{mix}^\text{up
 - Inventory left at the end of the horizon has no value.
 - Stockpiled tonnes pay the mining cost of the first reclaim destination.
 - Performance: not measured.
+
+## Try it
+
+```python
+import minescheduling as ms
+import numpy as np
+
+rng = np.random.default_rng(3)
+grades = np.round(rng.lognormal(-0.5, 0.6, size=50), 3)
+tonnes = rng.uniform(100.0, 400.0, size=50)
+edges, proxy = ms.stockpile_bin_edges(grades, tonnes, 3)
+_, quantile_proxy = ms.stockpile_bin_edges(grades, tonnes, 3, method="quantile")
+print("DP edges", np.round(edges, 3), f"proxy {proxy:,.0f} vs quantile {quantile_proxy:,.0f}")
+```
+
+```text
+DP edges [0.111 0.588 1.41  4.454] proxy 8,756 vs quantile 17,864
+```
+
+The DP edges cut the grade range where the tonnes sit, so the proxy error is about half that of
+equal-tonnage bins.
+
+Route a seeded section through a three-bin stockpile with an arsenic limit of 200 ppm at the
+mill:
+
+```python
+T = 4
+model = ms.datasets.synthetic_section(10, 4, seed=1040)
+arcs = ms.datasets.cone_arcs(model["count"])
+arsenic = np.random.default_rng(7).uniform(40.0, 320.0, size=40)
+destinations = [
+    ms.DestinationRule(
+        "mill", "mill", metal_attribute="cu", recovery=0.88, net_price=40.0,
+        processing_cost_per_t=12.0, mining_cost_per_t=2.0,
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+]
+stockpile = ms.StockpileSpec("low_grade", "cu", num_bins=3, reclaim_cost_per_t=0.6)
+capacities = [
+    ms.CapacityLimit("mining", "total_tonnes", upper=[30000.0] * T),
+    ms.CapacityLimit("milling", "destination_tonnes:mill", upper=[8000.0] * T),
+]
+blending = [ms.BlendingConstraint("mill", "arsenic_ppm", max_grade=200.0)]
+res = ms.schedule_openpit_stockpiles_blending(
+    arcs,
+    ms.Horizon([1.0] * T, discount_rate=0.10),
+    destinations,
+    [stockpile],
+    capacities,
+    blending,
+    block_model=model,
+    attributes={"arsenic_ppm": arsenic},
+    seed=1040,
+)
+print(res)
+print(f"V_bin {res.v_bin:,.0f} <= V_true {res.v_true_of_binned_plan:,.0f} <= V_bin + dV {res.v_bin + res.delta_v_bound:,.0f}")
+table = res.table()
+print(np.round(table["mill_arsenic_ppm_grade"], 1), "ppm arsenic at the mill")
+print(np.round(table["low_grade_closing_tonnes"]), "t closing stockpile")
+```
+
+```text
+StockpileScheduleResult(40 blocks over 4 periods, v_bin=289536, v_true_of_binned_plan=289536, method='lp_toposort')
+V_bin 289,536 <= V_true 289,536 <= V_bin + dV 294,598
+[157.8 128.7 163.4 200. ] ppm arsenic at the mill
+[  0.   0. 741.   0.] t closing stockpile
+```
+
+The stockpile fills in the third period and empties in the fourth. The binned value `V_bin` and the
+true value of the binned plan agree here, and both stay inside the bound `V_bin + dV`.
+
+The full script, with every invariant asserted, is the [03-stockpiles-blending example](../examples/03-stockpiles-blending/README.md).

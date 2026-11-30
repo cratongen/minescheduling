@@ -4,6 +4,13 @@
 It covers open-pit and underground scheduling with equal commitment from the
 first milestone, and it has zero dependency on `boitata`.
 
+## Documentation
+
+The documentation site is <https://cratongen.github.io/minescheduling/>. It goes live once the
+repository is public. For a local preview, run `mise run docs` and open
+<http://127.0.0.1:8000>; `mise run docs-build` builds the site into `site/` with
+`mkdocs build --strict` and then checks the theme.
+
 ## Development
 
 ```sh
@@ -14,7 +21,7 @@ mise run lint         # rustfmt --check, clippy -D warnings, ruff check and form
 mise run verify       # lint, then test
 mise run examples     # rerun examples/NN-*/*.py
 mise run docs         # mkdocs serve
-mise run docs-build   # mkdocs build --strict
+mise run docs-build   # mkdocs build --strict, then the theme check
 ```
 
 Layout: `crates/core` (horizon, destinations, capacities, the

@@ -1,5 +1,9 @@
 # Two-stage stochastic scheduling
 
+`schedule_stochastic` fixes one extraction period per block or stope across a set of equally
+probable grade realizations, and lets the destination of each unit change from one realization
+to the next.
+
 ## What it decides
 
 `schedule_stochastic` picks one extraction period for each unit (an open-pit block or
@@ -134,8 +138,61 @@ a tail of fewer than 5 scenarios (`alpha * S < 5`) and a decomposition stopped a
 
 Not measured.
 
-## Example
+## Try it
 
 ```python
---8<-- "examples/05-stochastic/stochastic.py"
+import minescheduling as ms
+import numpy as np
+
+T, S = 3, 8
+nx, nz = 6, 3  # a section of 3 benches, top bench first
+n = nx * nz
+arcs = np.array(
+    [(k * nx + i, (k - 1) * nx + j) for k in range(1, nz) for i in range(nx) for j in (i - 1, i, i + 1) if 0 <= j < nx]
+)
+rng = np.random.default_rng(2026)
+trend = 0.3 + 0.15 * np.repeat(np.arange(nz), nx)
+cu = trend[:, None] * rng.lognormal(0.0, 0.5, size=(n, S))  # S equally probable realizations
+destinations = [
+    ms.DestinationRule(
+        "mill", "mill", metal_attribute="cu", recovery=0.88, net_price=60.0, processing_cost_per_t=12.0
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=3.0),
+]
+targets = [
+    ms.TargetDeviationRow("mining", "total_tonnes", upper=[7000.0] * T, surplus_penalty=50.0),
+    ms.TargetDeviationRow("milling", "ore_tonnes:mill", upper=[5000.0] * T),
+]
+res = ms.schedule_stochastic(
+    n,
+    S,
+    arcs,
+    ms.Horizon([1.0] * T, discount_rate=0.08),
+    destinations,
+    targets,
+    tonnes=np.full(n, 1000.0),
+    realizations={"cu": cu},
+    period_cvar=ms.PeriodCvarConfig(0.2, weight=0.3),
+    seed=42,
+)
+print(res)
+print(res.period.reshape(nz, nx))
+for t in range(T):
+    cash = res.period_cash_flow_by_scenario[t]
+    print(f"period {t}: expected cash flow {cash.mean():9.0f}, lower-tail CVaR {res.period_cvar[t]:9.0f}")
 ```
+
+```text
+StochasticScheduleResult(18/18 units mined over 3 periods and 8 scenarios, objective=219939, lp_upper_bound=227138, method='exact')
+[[0 1 0 0 0 0]
+ [2 1 1 1 0 0]
+ [2 2 1 1 2 1]]
+period 0: expected cash flow     54087, lower-tail CVaR     23916
+period 1: expected cash flow    110118, lower-tail CVaR     93420
+period 2: expected cash flow     77186, lower-tail CVaR     52550
+```
+
+The rows are benches, top first. The CVaR column is the mean cash flow of the worst 20% of the
+realizations in that period.
+
+The full script, with every invariant asserted, is the [05-stochastic example](../examples/05-stochastic/README.md).

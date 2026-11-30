@@ -42,6 +42,7 @@ dev = [
     "pytest>=8",
     "ruff>=0.6",
     "mkdocs-material",
+    "mkdocstrings[python]",
     "pyarrow",
     "matplotlib>=3.11.2",
     "pandas>=3.1.1",
@@ -64,6 +65,8 @@ filterwarnings = ["error::DeprecationWarning"]
 [tool.ruff]
 line-length = 110
 target-version = "py311"
+# The example pages include their script through a pymdownx.snippets line, which is not Python.
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 extend-select = ["I"]

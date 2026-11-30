@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 # A two-year direct block schedule of a seeded section, 8 blocks a year at most.
 model = ms.datasets.synthetic_section(8, 4, seed=3)
@@ -108,8 +112,16 @@ try:
     from minescheduling import plot
 
     fig, ax = plot.plot_period_tonnage_grade(report)
+    fig.set_size_inches(9, 4)
+    ax.tick_params(axis="x", labelrotation=90)
+    fig.savefig(HERE / "tonnage_grade.png", dpi=100, bbox_inches="tight")
     fig2, ax2 = plot.plot_cumulative_npv(report)
+    fig2.set_size_inches(9, 4)
+    ax2.tick_params(axis="x", labelrotation=90)
+    fig2.savefig(HERE / "cumulative_npv.png", dpi=100, bbox_inches="tight")
     fig3, ax3 = plot.plot_underground_gantt(res)
+    fig3.set_size_inches(9, 5)
+    fig3.savefig(HERE / "gantt.png", dpi=100, bbox_inches="tight")
     plt.close("all")
 except ImportError:
     print("matplotlib not installed; plots skipped")

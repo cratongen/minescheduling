@@ -1,5 +1,8 @@
 # Underground strategic scheduling
 
+`schedule_underground_strategic` decides, period by period, which stopes to mine and backfill
+and which levels to open, and routes the mined tonnes through destinations and stockpiles.
+
 ## What it decides
 
 `schedule_underground_strategic` picks three things over a horizon of strategic
@@ -47,7 +50,7 @@ $$\sum_t \delta_t \Big(\sum_m K_m\, dy_{m,t} + \sum_m B_m\, dF_{m,t} + \sum_l C_
 where `K_m` is the stope's mining cost (`tonnes * mining_cost_per_t`, on top of the
 destination's mining cost) plus its ore drive cost (`drive_metres * drive_cost_per_m`),
 `B_m` its backfill cost, and `C_l` the level capital. The routing value is the
-stockpile LP of the M3 scheduler with `sum_s w[m,s,t] = dy[m,t]`. The constraints are
+stockpile LP of `schedule_openpit_stockpiles_blending` with `sum_s w[m,s,t] = dy[m,t]`. The constraints are
 
 - level access and order, `y[m,t] <= Y[l(m),t]` and `Y[l,t] <= Y[l',t]`;
 - fill after mining, `F[m,t] <= y[m,t-1]`, and inside the horizon, `F[m,T-1] = y[m,T-1]`;
@@ -112,8 +115,56 @@ mined stopes. The result supports `to_json`/`from_json` and pickling.
 
 Not measured.
 
-## Example
+## Try it
 
 ```python
---8<-- "examples/04-underground-strategic/underground_strategic.py"
+import minescheduling as ms
+import numpy as np
+
+T = 4
+horizon = ms.Horizon([1.0] * T, discount_rate=0.08)
+levels = ms.LevelOpeningSpec(
+    level_id=[-300, -250],
+    capital_cost=[1.5e6, 3.0e6],
+    access_metres=[400.0, 350.0],
+    predecessor_levels=[(-250, -300)],
+)
+destinations = [
+    ms.DestinationRule(
+        "mill", "mill", metal_attribute="au", recovery=0.92, net_price=45.0, processing_cost_per_t=22.0
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+]
+caps = ms.UndergroundCapacity(
+    development_metres=[700.0] * T, hoisting_tonnes=[120000.0] * T, backfill_m3=[50000.0] * T
+)
+res = ms.schedule_underground_strategic(
+    horizon,
+    levels,
+    destinations,
+    caps,
+    stope_level=[-300, -300, -250, -250],
+    stope_tonnes=[60000.0] * 4,
+    stope_attributes={"au": np.array([4.5, 3.8, 1.2, 0.9])},
+    stope_mining_cost_per_t=[25.0] * 4,
+    stope_backfill_m3=[22000.0] * 4,
+    stope_backfill_cost_per_m3=[12.0] * 4,
+    shared_stope_faces=[[0, 1], [2, 3]],
+    seed=42,
+)
+print(res)
+print("level opening periods", res.level_open_period.tolist())
+print("stope periods", res.stope_period.tolist(), "fill periods", res.fill_period.tolist())
 ```
+
+```text
+UndergroundStrategicScheduleResult(2/4 stopes and 1/2 levels over 4 periods, npv=1.11841e+07, lp_upper_bound=1.11841e+07, method='exact')
+level opening periods [0, -1]
+stope periods [0, 2, -1, -1] fill periods [1, 3, -1, -1]
+```
+
+The two upper stopes lose money after mining, processing and backfill costs, so the upper level
+stays closed (-1) and both stopes stay in place. Stope 1 is secondary to stope 0, so it is mined
+only after stope 0 is filled.
+
+The full script, with every invariant asserted, is the [04-underground-strategic example](../examples/04-underground-strategic/README.md).

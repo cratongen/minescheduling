@@ -1,0 +1,47 @@
+/* minescheduling brand tokens: black, white and seven greys. No hue anywhere.
+   The docs theme (docs/stylesheets/minescheduling.css) maps these onto Material for MkDocs.
+   The fonts are served from docs/brand/fonts (SIL OFL 1.1, fonts/OFL.txt), so the theme makes no outside request. */
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* Palette */
+  --ms-black: #000000;
+  --ms-grey-900: #171717;
+  --ms-grey-800: #262626;
+  --ms-grey-600: #525252;
+  --ms-grey-500: #737373;
+  --ms-grey-400: #a3a3a3;
+  --ms-grey-200: #e5e5e5;
+  --ms-grey-100: #f5f5f5;
+  --ms-white: #ffffff;
+
+  /* Type */
+  --ms-font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ms-font-mono: "Geist Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+  /* Rules: hairline, rule, heavy rule (the header block of the mark) */
+  --ms-rule-hair: 1px;
+  --ms-rule: 3px;
+  --ms-rule-heavy: 6px;
+
+  /* Spacing on a 4 px step */
+  --ms-space-1: 4px;
+  --ms-space-2: 8px;
+  --ms-space-3: 12px;
+  --ms-space-4: 16px;
+  --ms-space-6: 24px;
+  --ms-space-8: 32px;
+}

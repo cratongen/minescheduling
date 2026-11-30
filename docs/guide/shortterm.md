@@ -1,4 +1,8 @@
-# Short-term scheduling, period reports, and plots
+# Short-term scheduling
+
+`schedule_shortterm` spreads the units of each long-term period over calendar buckets (months,
+weeks or shifts) under equipment rates and an availability calendar, and reconciles the buckets
+with their parent period.
 
 ## What it decides
 
@@ -51,40 +55,72 @@ of a resource than the period's buckets offer, it raises `InfeasibleSchedule` wi
 shutdown bucket (`alpha = 0`) counts as zero hours. When the shortfall only shows up
 inside the LP, an elastic solve names the most violated row.
 
-## Period reports
-
-`summarize_period_schedule` turns any schedule into a `PeriodReport`, protocol kind
-`table` with one row per period or bucket. It reads `OpenPitScheduleResult`,
-`StockpileScheduleResult`, `UndergroundStrategicScheduleResult`,
-`ShortTermScheduleResult`, and `StochasticScheduleResult` (pass its `destinations`; the
-report adds the P10, P50, and P90 of cumulative discounted cash flow and the period
-CVaR). Columns cover mined, ore, and waste tonnes, tonnes and head grade per
-destination, mined and recovered metal, stockpile inflow, reclaim, and closing tonnes
-per pile and per grade bin, cash flow, discounted cash flow, cumulative NPV, and the LP
-upper bound. The summary checks mass, metal, and stockpile inventory balances to 1e-9
-relative and raises `SolverError` when they fail.
-
-`activity_gantt_table` gives one bar per activity (`activity`, `kind`, `level`, `start`,
-`finish`) for underground activity and strategic schedules and for short-term units.
-
-Every table exports with `to_pandas`, `to_polars`, `to_pyarrow`, and
-`__arrow_c_stream__`, and every result supports `to_json`, `from_json`, and pickling.
-
-## Plots
-
-`minescheduling.plot` needs `pip install "minescheduling[plot]"`. Each function takes
-`ax=None` and returns `(fig, ax)`:
-
-- `plot_period_tonnage_grade`: stacked tonnes per destination with a head-grade line.
-- `plot_stockpile_inventory`: closing tonnes per pile, or per bin with `by_bin=True`.
-- `plot_cumulative_npv`: cumulative NPV, the P10 to P90 band when present, and the bound.
-- `plot_underground_gantt`: the Gantt bars coloured by kind.
-
-## Example
+## Try it
 
 ```python
---8<-- "examples/06-shortterm-reports/shortterm_reports.py"
+import minescheduling as ms
+import numpy as np
+
+
+class Polygons:
+    """Six grade-control polygons, as a protocol kind "table" object."""
+
+    def __minetypes__(self):
+        return {
+            "protocol": 1,
+            "kind": "table",
+            "columns": {
+                "x": np.arange(6) * 10.0,
+                "y": np.zeros(6),
+                "z": np.zeros(6),
+                "tonnes": np.full(6, 3000.0),
+                "cu": np.array([0.9, 1.4, 0.3, 1.1, 0.2, 0.8]),
+            },
+        }
+
+
+# Six months in two quarters; the crusher stops for half of month 2.
+calendar = ms.AvailabilityCalendar(
+    ["M1", "M2", "M3", "M4", "M5", "M6"],
+    [730.0] * 6,
+    [0, 0, 0, 1, 1, 1],
+    resource_availability={"crusher": [1.0, 0.5, 1.0, 1.0, 1.0, 1.0]},
+    discount_rate_annual=0.1,
+)
+destinations = [
+    ms.DestinationRule(
+        "mill", "mill", metal_attribute="cu", recovery=0.9, net_price=60.0,
+        processing_cost_per_t=12.0, mining_cost_per_t=2.0,
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+]
+limits = [
+    ms.EquipmentRateLimit("shovel", "total_tonnes", 5.0),
+    ms.EquipmentRateLimit("crusher", "destination_tonnes:mill", 4.0),
+]
+quarter = np.array([0, 0, 0, 1, 1, 1])
+targets = [ms.ParentPeriodTarget(q, quarter == q) for q in (0, 1)]
+res = ms.schedule_shortterm(
+    [[1, 0], [4, 3]], calendar, destinations, limits, polygons_table=Polygons(), parent_targets=targets
+)
+print(res)
+print(np.round(res.destination_tonnes), "t per destination and month")
+print(f"worst balance error {res.verify():.0e}")
 ```
+
+```text
+ShortTermScheduleResult(6/6 units mined over 6 buckets, objective=494359, lp_upper_bound=494359, method='lp')
+[[2920. 1460. 2920. 2920. 2920.  160.]
+ [   0.  970.  730.    0.    0. 3000.]] t per destination and month
+worst balance error 0e+00
+```
+
+The first row is the mill and the second the waste dump. The crusher works half of month 2, so
+the mill takes 1460 t that month against 2920 t in a full month. The three polygons of each
+quarter are mined inside that quarter's months.
+
+The full script, with every invariant asserted, is the
+[06-shortterm-reports example](../examples/06-shortterm-reports/README.md).
 
 ## Performance
 
