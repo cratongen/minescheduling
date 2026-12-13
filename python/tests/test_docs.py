@@ -96,6 +96,10 @@ def test_every_example_script_has_a_page_in_the_navigation():
 
 @pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.parent.name)
 def test_example_prints_the_output_its_page_shows(script, tmp_path):
+    source = script.read_text(encoding="utf-8")
+    for mod in ("pandas", "polars", "pyarrow"):
+        if re.search(rf"\b(?:import {mod}|from {mod}\b|to_{mod}\()", source):
+            pytest.importorskip(mod)
     page = (script.parent / "README.md").read_text(encoding="utf-8")
     shown = re.search(r"## Output\n\n```text\n(.*?)\n```", page, re.DOTALL)
     assert shown, f"{script.parent.name}/README.md has no Output block"
@@ -129,6 +133,10 @@ def _pairs(page: str) -> list[tuple[str, str | None]]:
 def test_documented_code_runs_and_prints_what_the_page_says(page, tmp_path):
     pairs = _pairs(page)
     assert pairs
+    joined = "\n".join(code for code, _ in pairs)
+    for mod in ("matplotlib", "pandas", "polars", "pyarrow"):
+        if re.search(rf"\b(?:import {mod}|from {mod}\b|to_{mod}\()", joined):
+            pytest.importorskip(mod)
     run = subprocess.run(
         [sys.executable, "-I", "-c", RUNNER],
         check=False,

@@ -2,6 +2,7 @@
 mise.local.toml
 __pycache__/
 /.venv
+/.venv-wheel
 *.pyd
 *.so
 *.pdb

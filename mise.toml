@@ -52,3 +52,34 @@ run = [
   "uv run --no-sync mkdocs build --strict",
   "uv run --no-sync pytest -q -p no:cacheprovider python/tests/test_docs_theme.py",
 ]
+
+[tasks.wheel]
+description = "Release abi3 wheel for this platform into dist/ (the build the release workflow runs), with no build-machine paths in the extension"
+env = { CARGO_TARGET_DIR = "{{config_root}}/target/wheel" }
+run = "uv run --no-sync python -c \"import os, pathlib, subprocess; r = pathlib.Path.cwd(); h = pathlib.Path.home(); [p.unlink() for p in (r / 'dist').glob('minescheduling-*.whl')]; m = ' '.join(['--remap-path-prefix=' + str(a) + '=' + b for a, b in [(h, '/home'), (h / '.cargo', '/cargo'), (r, '/minescheduling'), (r.parent / 'mineplanning', '/mineplanning')]]); e = os.environ.copy(); ks = [k for k in e if k.startswith('CARGO_TARGET_') and k.endswith('_RUSTFLAGS')] or ['RUSTFLAGS']; [e.__setitem__(k, (e.get(k, '') + ' ' + m).strip()) for k in ks]; subprocess.run(['uv', 'run', '--no-sync', 'maturin', 'build', '--release', '--locked', '--out', 'dist'], env=e, check=True)\""
+
+[tasks.sdist]
+description = "The sdist into dist/, as the release workflow builds it"
+run = [
+  "uv run --no-sync python -c \"import pathlib; [p.unlink() for p in pathlib.Path('dist').glob('minescheduling-*.tar.gz')]\"",
+  "uv run --no-sync maturin sdist --out dist",
+]
+
+[tasks.dist]
+description = "Release abi3 wheel and sdist for this platform into dist/"
+depends = ["wheel", "sdist"]
+
+[tasks.test-wheel]
+description = "Install dist/'s wheel in a fresh venv (default: the 3.11 floor) and run pytest against it from outside the checkout, as the release workflow does"
+depends = ["wheel"]
+usage = 'arg "[python]" help="Python version for the fresh venv" default="3.11"'
+run = "uv run --no-sync python -c \"import os, pathlib, shutil, subprocess, sys; r = pathlib.Path.cwd(); v = r / '.venv-wheel'; shutil.rmtree(v, ignore_errors=True); py_ver = os.environ.get('usage_python', '3.11'); subprocess.run(['uv', 'venv', '-q', '--python', py_ver, str(v)], check=True); py = v / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python'); subprocess.run(['uv', 'pip', 'install', '-q', '--python', str(py), '--find-links', 'dist', 'minescheduling', 'pytest'], check=True); subprocess.run([str(py), '-c', 'import minescheduling as ms, sys; assert sys.argv[1] in ms.__file__; print(sys.version.split()[0], ms.__version__, ms.__file__)', 'site-packages'], check=True); wd = r / 'target' / 'test-wheel'; wd.mkdir(parents=True, exist_ok=True); subprocess.run([str(py), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--rootdir=' + str(r), str(r / 'python' / 'tests')], cwd=wd, check=True)\""
+
+[tasks."dist:check"]
+description = "twine check --strict of dist/ (the metadata and README as PyPI renders them) and the wheel contents test; uploads nothing"
+depends = ["dist"]
+env = { MINESCHEDULING_DIST = "{{config_root}}/dist" }
+run = [
+  "uv run --no-sync python -c \"import pathlib, subprocess; files = [str(p) for pat in ('*.whl', '*.tar.gz') for p in sorted(pathlib.Path('dist').glob(pat))]; subprocess.run(['uv', 'tool', 'run', '--python', '3.13', 'twine==6.2.0', 'check', '--strict', *files], check=True)\"",
+  "uv run --no-sync pytest -q python/tests/test_dist.py",
+]
