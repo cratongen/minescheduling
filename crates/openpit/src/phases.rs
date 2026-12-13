@@ -543,7 +543,8 @@ pub fn generate_schedule_phases(
     let v_sd_undesigned = undesigned(k)?;
     let v_sd_undesigned_k_pm1 = (undesigned(k - 1)?, undesigned(k + 1)?);
 
-    // Width deferral, phase by phase; a block can only move to a later phase.
+    // Width deferral, phase by phase; repeat opening and closure to a fixed point so no
+    // bench increment run stays narrower than the pushback width after closure drops blocks.
     let mut target = assign(&segment_of_level);
     let mut phase_id = vec![-1i32; n];
     let mut prev = vec![false; n];
@@ -551,18 +552,26 @@ pub fn generate_schedule_phases(
     let mut width_loss_tonnes = 0.0;
     for ph in 0..k as i32 {
         let ring: Vec<bool> = target.iter().map(|&t| t == ph).collect();
-        let pit: Vec<bool> = (0..n).map(|i| prev[i] || ring[i]).collect();
-        let open_pb = opening(&ring, &lay, grid.size, wpb);
-        let open_m = opening(&pit, &lay, grid.size, wm);
-        let mut closed: Vec<bool> = (0..n)
-            .map(|i| prev[i] || (ring[i] && open_pb[i] && open_m[i]))
-            .collect();
-        for &u in &order {
-            let i = u as usize;
-            if closed[i] && graph.predecessors(u).iter().any(|&j| !closed[j as usize]) {
-                closed[i] = false;
+        let mut cur_ring = ring.clone();
+        let closed = loop {
+            let pit: Vec<bool> = (0..n).map(|i| prev[i] || cur_ring[i]).collect();
+            let open_pb = opening(&cur_ring, &lay, grid.size, wpb);
+            let open_m = opening(&pit, &lay, grid.size, wm);
+            let mut closed: Vec<bool> = (0..n)
+                .map(|i| prev[i] || (cur_ring[i] && open_pb[i] && open_m[i]))
+                .collect();
+            for &u in &order {
+                let i = u as usize;
+                if closed[i] && graph.predecessors(u).iter().any(|&j| !closed[j as usize]) {
+                    closed[i] = false;
+                }
             }
-        }
+            let next_ring: Vec<bool> = (0..n).map(|i| closed[i] && !prev[i]).collect();
+            if next_ring == cur_ring {
+                break closed;
+            }
+            cur_ring = next_ring;
+        };
         for i in 0..n {
             if !ring[i] {
                 continue;
