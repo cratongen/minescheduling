@@ -1,0 +1,10 @@
+{
+  "name": "minescheduling",
+  "version": "0.1.0",
+  "description": "How to write correct minescheduling code: open-pit, underground, stockpile, stochastic and short-term schedulers, balance checks, and where to look up signatures.",
+  "author": { "name": "Gustavo Pretto Scholze" },
+  "homepage": "https://cratongen.github.io/minescheduling/",
+  "repository": "https://github.com/cratongen/minescheduling",
+  "license": "MIT",
+  "keywords": ["mining", "open pit", "underground", "mine scheduling", "production scheduling", "optimization"]
+}

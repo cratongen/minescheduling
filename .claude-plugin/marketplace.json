@@ -1,0 +1,12 @@
+{
+  "name": "minescheduling",
+  "description": "Teaches coding agents the minescheduling production scheduling library.",
+  "owner": { "name": "Gustavo Pretto Scholze" },
+  "plugins": [
+    {
+      "name": "minescheduling",
+      "source": "./packaging/plugin",
+      "description": "How to write correct minescheduling code: open-pit, underground, stockpile, stochastic and short-term schedulers, balance checks, and where to look up signatures."
+    }
+  ]
+}

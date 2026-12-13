@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "minescheduling",
+  "displayName": "minescheduling",
+  "version": "0.1.0",
+  "description": "How to write correct minescheduling code: open-pit, underground, stockpile, stochastic and short-term schedulers, balance checks, and where to look up signatures.",
+  "author": { "name": "Gustavo Pretto Scholze" },
+  "homepage": "https://cratongen.github.io/minescheduling/",
+  "repository": "https://github.com/cratongen/minescheduling",
+  "license": "MIT",
+  "keywords": ["mining", "open pit", "underground", "mine scheduling", "production scheduling", "optimization"],
+  "suggestedPrompts": [
+    "Schedule an open-pit block model with minescheduling and check the LP gap and mass balance",
+    "Route an open-pit schedule through a grade-binned stockpile with a mill arsenic blending limit",
+    "Schedule underground development and primary-secondary stopes with backfill cure lags"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "minescheduling",
+        "shortDescription": "Mine production scheduling",
+        "longDescription": "How to write correct minescheduling code: open-pit, underground, stockpile, stochastic and short-term schedulers, balance checks, and where to look up signatures.",
+        "developerName": "Gustavo Pretto Scholze",
+        "category": "Coding",
+        "websiteURL": "https://cratongen.github.io/minescheduling/"
+      }
+    }
+  }
+}

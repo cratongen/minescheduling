@@ -11,6 +11,30 @@ repository is public. For a local preview, run `mise run docs` and open
 <http://127.0.0.1:8000>; `mise run docs-build` builds the site into `site/` with
 `mkdocs build --strict` and then checks the theme.
 
+## Agent plugin
+
+Without help, a coding agent guesses at `minescheduling` calls. The plugin gives it the library's rules (precedence arc orientation, grid convention, hard bounds, cure lags, balance checks) and tells it to read signatures from the installed package, so the code it writes matches your version. One plugin serves Claude, Codex, ChatGPT and Antigravity.
+
+In [Claude Code](https://claude.com/claude-code):
+
+```text
+/plugin marketplace add cratongen/minescheduling
+/plugin install minescheduling@minescheduling
+```
+
+In [Codex](https://developers.openai.com/codex), and from there in the ChatGPT desktop app:
+
+```sh
+codex plugin marketplace add cratongen/minescheduling
+codex plugin add minescheduling@minescheduling
+```
+
+In [Antigravity](https://antigravity.google):
+
+```sh
+agy plugin install https://github.com/cratongen/minescheduling/tree/main/packaging/plugin
+```
+
 ## Development
 
 ```sh
@@ -22,13 +46,24 @@ mise run verify       # lint, then test
 mise run examples     # rerun examples/NN-*/*.py
 mise run docs         # mkdocs serve
 mise run docs-build   # mkdocs build --strict, then the theme check
+mise run wheel        # release abi3 wheel in dist/
+mise run sdist        # source distribution in dist/ (bundles mineplanning-core and mineplanning-solver)
+mise run dist         # wheel and sdist in dist/
+mise run test-wheel   # install dist/ wheel in a fresh Python 3.11 venv and run pytest outside the checkout
+mise run dist:check   # twine check --strict and wheel/sdist content checks
 ```
 
-Layout: `crates/core` (horizon, destinations, capacities, the
-Bienstock-Zuckerberg LP, TopoSort rounding, local search, and balance checks),
-`crates/openpit` (block and panel scheduling, phase generation), `crates/py`
-(`pyo3` bindings), `python/minescheduling` (package, `.pyi` stub,
-`datasets`, `errors`), `python/tests`, `examples`, and `docs`.
+Layout: `crates/core` (horizon, destinations, capacities, the Bienstock-Zuckerberg LP,
+TopoSort rounding, local search, and balance checks), `crates/openpit` (direct block
+and panel scheduling, phase generation, Lane cut-offs, grade-binned stockpiles, blending,
+and SLP mixing), `crates/underground` (development and stope activity scheduling,
+primary/secondary colouring, cure lags, and strategic stope/level scheduling),
+`crates/stochastic` (two-stage stochastic scheduling with chunked realizations, recourse
+routing, and period CVaR), `crates/shortterm` (calendar-bucket scheduling with
+availability calendars and parent-period reconciliation), `crates/report` (period
+summaries and activity Gantt tables), `crates/py` (`pyo3` bindings), `packaging/plugin`
+(agent plugin), `python/minescheduling` (package, `.pyi` stub, `datasets`, `errors`,
+`plot`), `python/tests`, `examples`, and `docs`.
 
 ## Ecosystem and data flow
 
@@ -73,8 +108,8 @@ solver dependency. The `pyo3` boundary reads protocol arrays with
 - **Runtime dependencies**: `numpy` is the only required runtime dependency.
   `matplotlib` is an optional extra (`pip install "minescheduling[plot]"`).
 - **Tooling and testing**: `mise` for task execution and toolchain pinning, `uv`
-  for Python environments, `proptest` for property-based invariants, `criterion`
-  for benchmarks, and `mkdocs` for documentation.
+  for Python environments, `pytest` and Rust unit tests for invariants, and
+  `mkdocs` for documentation (a `criterion` benchmark harness is not built yet).
 
 ## Python API style
 
@@ -429,12 +464,12 @@ sub-blocks. Implementation may start from M1 once the solver crates exist in
 
 ## Performance
 
-No performance numbers are stated before the code exists. Every number reported
-for `minescheduling` will come from a benchmark we run on the same machine and in the
-same session using `criterion` (Rust) and interleaved rounds reporting medians
-and machine load (Python).
+Performance is not measured. The workloads below are design targets; every number
+reported for `minescheduling` will come from a benchmark run on the same machine and in
+the same session using `criterion` (Rust) and interleaved rounds reporting medians and
+machine load (Python).
 
-| Workload | Dataset | `minescheduling` | Baseline |
+| Workload (design target) | Dataset | `minescheduling` | Baseline |
 |---|---|---|---|
 | Strategic open-pit DBS LP relaxation (BZ) | 200k blocks, 15 periods, 3 capacities | not measured | not measured |
 | TopoSort rounding + 2-period window repair | 200k blocks, 15 periods | not measured | not measured |
