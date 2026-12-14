@@ -387,8 +387,9 @@ pub(crate) fn solve(
     max_memory_bytes: Option<u64>,
 ) -> Result<BzOut> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
-    let nv = n * tt;
-    debug_assert_eq!(te.gid.len(), nv);
+    // Nodes are the (unit, period) pairs at or after each unit's earliest period; without
+    // lagged arcs that is every pair, in the order i * T + t.
+    let nv = te.gid.len();
     let lay = m.layout();
     let k = lay.k();
 
@@ -397,7 +398,8 @@ pub(crate) fn solve(
     let mut cell = vec![0u32; nv];
     let mut cell_t: Vec<usize> = Vec::new();
     for u in 0..nv {
-        let (i, t) = (u / tt, u % tt);
+        let g = te.gid[u] as usize;
+        let (i, t) = (g / tt, g % tt);
         let sign = if ev[i] > 0.0 {
             1
         } else if ev[i] < 0.0 {
@@ -414,7 +416,8 @@ pub(crate) fn solve(
 
     let mut coef = Vec::new();
     let mut dest = Vec::new();
-    let mut w = vec![0.0; nv];
+    let mut w = vec![0.0; n * tt];
+    let mut wn = vec![0.0; nv];
     let mut y_nodes = vec![0.0; nv];
     let mut ub = f64::INFINITY;
     let mut lb;
@@ -437,7 +440,11 @@ pub(crate) fn solve(
                 let i = view.first_unit + u;
                 let rec = &coef[u * k..(u + 1) * k];
                 for t in 0..tt {
-                    let c = cell[i * tt + t] as usize;
+                    let node = te.node_of[i * tt + t];
+                    if node == u32::MAX {
+                        continue;
+                    }
+                    let c = cell[node as usize] as usize;
                     for sc in 0..s {
                         cv[c * s + sc] += rec[lay.v() + sc];
                     }
@@ -512,8 +519,11 @@ pub(crate) fn solve(
                 bound += (rc * eta.lo[t]).max(rc * eta.hi[t]);
             }
         }
-        let max_abs = w.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
-        let mut ws = PseudoflowWorkspace::new(&te.graph, &w)?;
+        for (x, &g) in wn.iter_mut().zip(&te.gid) {
+            *x = w[g as usize];
+        }
+        let max_abs = wn.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
+        let mut ws = PseudoflowWorkspace::new(&te.graph, &wn)?;
         // A tighter tie threshold than the solver default keeps the bound certified.
         ws.tie_threshold = 1e-12 * max_abs;
         run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
@@ -556,8 +566,12 @@ pub(crate) fn solve(
             }
         }
     }
+    let mut y_lp = vec![0.0; n * tt];
+    for (&g, &y) in te.gid.iter().zip(&y_nodes) {
+        y_lp[g as usize] = y;
+    }
     Ok(BzOut {
-        y_lp: y_nodes,
+        y_lp,
         upper_bound: ub.max(lb),
         master_lower_bound: lb,
         iterations,

@@ -186,3 +186,43 @@ for r in (before, sm):
     assert np.allclose(r.shortfall("fleet"), np.maximum(0.0, -change))
 assert sm.verify() <= 1e-9
 assert sm.objective <= sm.lp_upper_bound + 1e-6 * abs(sm.lp_upper_bound)
+
+# Underground stopes along strike, as units of the same two-stage model. Primary stopes 0, 2,
+# 4, 6 go first; each secondary stope waits for both touching primaries to be mined, filled,
+# and cured. With arc_lag_periods every arc is finish-to-start: a secondary may start only
+# 1 + lag years after the primary, here 1 + 1.
+m = 8
+faces = [(k, k + 1) for k in range(m - 1)]
+ug_arcs = np.array([(b, a) if a % 2 == 0 else (a, b) for a, b in faces], dtype=np.int64)
+cure = np.ones(len(ug_arcs), dtype=np.int64)
+ug_t = 6
+ug_tonnes = np.full(m, 20000.0)
+ug_cu = (0.6 + 0.05 * np.arange(m))[:, None] * rng.lognormal(0.0, 0.3, size=(m, S))
+ug = ms.schedule_stochastic(
+    m,
+    S,
+    ug_arcs,
+    ms.Horizon([1.0] * ug_t, discount_rate=0.08),
+    destinations,
+    [ms.TargetDeviationRow("hoist", "total_tonnes", upper=[40000.0] * ug_t, surplus_penalty=100.0)],
+    arc_lag_periods=cure,
+    tonnes=ug_tonnes,
+    realizations={"cu": ug_cu},
+    seed=42,
+)
+print("stope periods (primaries 0, 2, 4, 6):", ug.period.tolist(), ug.method)
+
+for (i, j), lag in zip(ug_arcs, cure):
+    if ug.period[i] >= 0:
+        assert ug.period[j] >= 0 and ug.period[i] >= ug.period[j] + 1 + lag
+route = ug.destination_by_scenario
+contained = ug_tonnes[:, None] * ug_cu
+for t in range(ug_t):
+    at = ug.period == t
+    assert np.allclose(ug.destination_tonnes[:, t].sum(axis=0), ug_tonnes[at].sum())
+    to_mill = (contained * (at[:, None] & (route == 0))).sum(axis=0)
+    to_waste = (contained * (at[:, None] & (route == 1))).sum(axis=0)
+    assert np.allclose(ug.destination_metal[0, t], to_mill)
+    assert np.allclose(to_mill + to_waste, contained[at].sum(axis=0))
+assert ug.verify() <= 1e-9
+assert ug.objective <= ug.lp_upper_bound + 1e-6 * abs(ug.lp_upper_bound)

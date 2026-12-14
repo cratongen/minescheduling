@@ -39,6 +39,17 @@ with `w` and `alpha` from `PeriodCvarConfig`. `CVaR_alpha` is the mean of the wo
 rows `CVaR_alpha(CF_t) >= floor_t`. A unit needs the units its precedence arcs name in
 the same or an earlier period.
 
+### Lagged precedence
+
+Underground stopes wait for their neighbours' backfill to cure. Pass `arc_lag_periods`, one
+whole number of periods per row of `precedence_arcs`, and every arc becomes finish-to-start:
+unit `i` may be mined only in period `t_j + 1 + lag` or later, so a lag of 0 already means
+the next period. In the relaxation the arc reads `y[i,t] <= y[j,t-1-lag]`, which keeps the
+closure form that pricing needs. Each unit's earliest period rises along the lagged chains, and
+the time-expanded graph leaves out the periods before it. Rounding, branch and bound, and the
+move search all honour the lags, and `provenance["lagged_precedence"]` records that they
+applied. A unit whose chain ends past the horizon stays unmined.
+
 ### Target rows
 
 A `TargetDeviationRow` measures one quantity per period and realization:

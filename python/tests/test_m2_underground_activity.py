@@ -653,3 +653,109 @@ def test_input_errors():
 def test_docstring_examples_run():
     failures, _ = doctest.testmod(ug, optionflags=doctest.ELLIPSIS)
     assert failures == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Mixed overhand and underhand blocks, and the combined arc handoff (L09)
+
+
+def _mixed_blocks():
+    """Two mining blocks of one vertical pair each: stopes 0 (-200) and 1 (-100) go overhand,
+    stopes 2 (-200) and 3 (-100) underhand. No development, so production is 0..3 and fill 4..7.
+    """
+    return {
+        "stope_level": [-200, -100, -200, -100],
+        "stope_tonnes": [1000.0, 2000.0, 1500.0, 2500.0],
+        "stope_attributes": {"au_gpt": np.array([3.0, 2.0, 4.0, 1.5])},
+        "stope_net_value": [1.0e5, 2.0e5, 1.5e5, 2.5e5],
+        "stope_backfill_m3": [400.0, 800.0, 600.0, 1000.0],
+        "stope_cure_lag_periods": [1, 1, 1, 1],
+        "vertical_stope_arcs": [[0, 1], [3, 2]],
+    }
+
+
+def test_mixed_overhand_underhand_blocks_hand_checked():
+    mine = _mixed_blocks()
+    horizon = ms.Horizon([0.25] * 6, discount_rate=0.1)
+    rates = [ms.RateEntry("true", rate_per_period=1e9)]
+    res = ms.schedule_underground_activities(
+        horizon, rates, ms.UndergroundCapacity(), level_progression=["overhand", "underhand"], **mine
+    )
+    rules = np.array(res.arc_rule)
+    p6 = {
+        (int(s), int(p), int(lag))
+        for (s, p), lag in zip(res.precedence_arcs[rules == "P6"], res.arc_lag_periods[rules == "P6"])
+    }
+    # Overhand: upper stope 1 after fill 0 and its cure. Underhand: lower stope 2 after fill 3.
+    assert p6 == {(1, 4, 1), (2, 7, 1)}
+    assert _toposort_ok(res.num_activities, res.precedence_arcs)
+    # Hand CPM, one period per activity: stopes 0 and 3 at 0, fills 0 and 3 at 1, stopes 1 and
+    # 2 at 1 + 1 + 1 = 3, their fills at 4.
+    assert res.early_start.tolist() == [0, 3, 3, 0, 1, 4, 4, 1]
+    assert res.start_period[[0, 1, 2, 3, 4, 7]].tolist() == [0, 3, 3, 0, 1, 1]
+    for s, p, lag in p6:
+        assert res.start_period[s] >= res.finish_period[p] + 1 + lag
+    # Mass, metal, and fill balance against the inputs.
+    table = res.period_table()
+    tonnes = np.asarray(mine["stope_tonnes"])
+    au = mine["stope_attributes"]["au_gpt"]
+    rel = lambda a, b: abs(a - b) / max(abs(b), 1.0)
+    assert rel(float(np.sum(table["hoisting_tonnes"])), tonnes.sum()) <= TOL
+    assert rel(float(np.sum(table["au_gpt_metal"])), float((tonnes * au).sum())) <= TOL
+    assert rel(float(np.sum(table["backfill_m3"])), float(np.sum(mine["stope_backfill_m3"]))) <= TOL
+    assert res.npv <= res.lp_upper_bound * (1 + 1e-7) + 1e-6
+    res.verify()
+    # One mine-wide string still means every pair.
+    over = ms.schedule_underground_activities(
+        horizon, rates, ms.UndergroundCapacity(), level_progression="overhand", **mine
+    )
+    rules = np.array(over.arc_rule)
+    assert {(int(s), int(p)) for s, p in over.precedence_arcs[rules == "P6"]} == {(1, 4), (3, 6)}
+
+
+def test_mixed_progression_cycle_and_length_are_rejected():
+    mine = _mixed_blocks()
+    horizon = ms.Horizon([0.25] * 6, discount_rate=0.1)
+    rates = [ms.RateEntry("true", rate_per_period=1e9)]
+    caps = ms.UndergroundCapacity()
+    # The same pair overhand in one row and underhand in another makes each stope wait for itself.
+    mine["vertical_stope_arcs"] = [[0, 1], [1, 0]]
+    with pytest.raises(ms.InvalidInput, match="cycle"):
+        ms.schedule_underground_activities(
+            horizon, rates, caps, level_progression=["overhand", "underhand"], **mine
+        )
+    with pytest.raises(ms.InvalidInput, match="level_progression has 3 entries"):
+        ms.schedule_underground_activities(horizon, rates, caps, level_progression=["overhand"] * 3, **mine)
+    with pytest.raises(ms.InvalidInput, match="level_progression must be"):
+        ms.schedule_underground_activities(
+            horizon, rates, caps, level_progression=["overhand", "sideways"], **mine
+        )
+    with pytest.raises(ms.InvalidInput, match="level_progression must be"):
+        ms.schedule_underground_activities(horizon, rates, caps, level_progression=3, **mine)
+
+
+def test_combined_precedence_arcs_match_the_split_arrays():
+    mine = _two_level_mine()
+    d = len(mine["dev_kind"])
+    combined = np.array(mine["dev_precedence_arcs"] + [[d + s, g] for s, g in mine["dev_to_stope_arcs"]])
+    horizon = ms.Horizon([1.0 / 12.0] * 20, discount_rate=0.10)
+    caps = ms.UndergroundCapacity(max_active_stopes_per_level=2)
+    split = ms.schedule_underground_activities(horizon, MINE_RATES, caps, seed=42, **mine)
+    del mine["dev_precedence_arcs"], mine["dev_to_stope_arcs"]
+    joined = ms.schedule_underground_activities(
+        horizon, MINE_RATES, caps, seed=42, precedence_arcs=combined[::-1], **mine
+    )
+    assert np.array_equal(joined.precedence_arcs, split.precedence_arcs)
+    assert np.array_equal(joined.start_period, split.start_period)
+    assert joined.npv == split.npv
+    joined.verify()
+    with pytest.raises(ms.InvalidInput, match="not both"):
+        ms.schedule_underground_activities(
+            horizon, MINE_RATES, caps, precedence_arcs=combined, dev_to_stope_arcs=[[0, 5]], **mine
+        )
+    with pytest.raises(ms.InvalidInput, match="as predecessor"):
+        ms.schedule_underground_activities(
+            horizon, MINE_RATES, caps, precedence_arcs=np.vstack([combined, [[d + 1, d]]]), **mine
+        )
+    with pytest.raises(ms.InvalidInput, match="outside"):
+        ms.schedule_underground_activities(horizon, MINE_RATES, caps, precedence_arcs=[[d + 6, 0]], **mine)

@@ -75,3 +75,37 @@ np.testing.assert_allclose(table["au_gpt_metal"].sum(), (tonnes * grade)[mined].
 assert res.npv <= res.lp_upper_bound * (1 + 1e-7) + 1e-6
 assert res.verify() <= 1e-9
 print(f"NPV {res.npv:,.0f}, LP upper bound {res.lp_upper_bound:,.0f}, method {res.method}")
+
+# The same mine as mineplanning hands it over: one precedence_arcs array over the segments
+# (0..9) and the stopes (10 + k). This time the stopes under stope 5 form an underhand block:
+# stope 2 waits for the fill and cure of stope 5 above it, while pairs (3, 0) and (4, 1) stay
+# overhand.
+d = len(dev["dev_kind"])
+combined = dev["dev_precedence_arcs"] + [[d + s, g] for s, g in stopes["dev_to_stope_arcs"]]
+mixed_stopes = {k: v for k, v in stopes.items() if k != "dev_to_stope_arcs"}
+mixed_dev = {k: v for k, v in dev.items() if k != "dev_precedence_arcs"}
+mixed = ms.schedule_underground_activities(
+    horizon,
+    rates,
+    caps,
+    precedence_arcs=combined,
+    level_progression=["overhand", "overhand", "underhand"],
+    seed=42,
+    **mixed_dev,
+    **mixed_stopes,
+)
+p_start = mixed.start_period[mixed.num_dev : mixed.num_dev + mixed.num_stopes]
+print("mixed blocks: stope start periods", p_start.tolist())
+print(f"NPV {mixed.npv:,.0f}, LP upper bound {mixed.lp_upper_bound:,.0f}, method {mixed.method}")
+
+for (s, p), lag in zip(mixed.precedence_arcs, mixed.arc_lag_periods):
+    if mixed.start_period[s] >= 0:
+        assert mixed.finish_period[p] >= 0 and mixed.start_period[s] >= mixed.finish_period[p] + 1 + lag
+# Stope 2 starts only after the fill of stope 5 and two periods of curing.
+fill5 = mixed.num_dev + mixed.num_stopes + 5
+assert p_start[2] >= mixed.finish_period[fill5] + 1 + 2
+mt = mixed.period_table()
+done = mixed.finish_period[mixed.num_dev : mixed.num_dev + mixed.num_stopes] >= 0
+np.testing.assert_allclose(mt["hoisting_tonnes"].sum(), tonnes[done].sum(), rtol=1e-9)
+np.testing.assert_allclose(mt["au_gpt_metal"].sum(), (tonnes * grade)[done].sum(), rtol=1e-9)
+assert mixed.verify() <= 1e-9

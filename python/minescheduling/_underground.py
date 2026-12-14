@@ -44,6 +44,20 @@ def _pairs(value: Any, what: str) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.int64)
 
 
+def _progression(value: Any) -> list[str]:
+    """``level_progression`` as a list: one mine-wide string, or one string per vertical pair."""
+    items = [value] if isinstance(value, str) else value
+    try:
+        items = list(items)
+    except TypeError:
+        items = None
+    if items is None or not all(isinstance(v, str) for v in items):
+        raise InvalidInput(
+            "level_progression must be 'overhand', 'underhand', or a sequence of them, one per vertical pair"
+        )
+    return items
+
+
 def _table_columns(obj: Any, what: str, kinds: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Columns and the protocol dict of a protocol object of one of ``kinds``."""
     d = protocol_dict(obj)
@@ -402,6 +416,7 @@ def schedule_underground_activities(
     *,
     dev_table: Any = None,
     stope_table: Any = None,
+    precedence_arcs: Any = None,
     dev_segment_id: Any = None,
     dev_kind: Any = None,
     dev_level: Any = None,
@@ -421,7 +436,7 @@ def schedule_underground_activities(
     shared_stope_faces: Any = None,
     vertical_stope_arcs: Any = None,
     primary_flags: Any = None,
-    level_progression: str = "overhand",
+    level_progression: str | Sequence[str] = "overhand",
     alpha_points: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
     max_window_free_vars: int = 600,
     node_limit: int = 5000,
@@ -437,7 +452,7 @@ def schedule_underground_activities(
     ``dev_to_stope_arcs``); backfill after production (P4); a secondary stope after the
     backfill of each touching primary plus its cure lag (P5); and a stope after the backfill
     and cure of the vertically adjacent stope below (``overhand``) or above (``underhand``)
-    (P6). A started activity finishes within the horizon, and a mined stope is also filled
+    (P6), set for the whole mine or for each vertical pair. A started activity finishes within the horizon, and a mined stope is also filled
     within it.
 
     The LP relaxation of the time-indexed model with completion indicators gives
@@ -460,6 +475,11 @@ def schedule_underground_activities(
         feature per segment) with columns ``kind`` (0/1/2, or names ``decline``,
         ``access``, ``drive``), ``level``, ``length_m`` (a polyline's length when absent),
         and optional ``segment_id`` and ``cost_per_m``. Explicit arrays override its columns.
+    precedence_arcs
+        Integer array (E, 2) of ``[succ, pred]`` rows over nodes ``0..D-1`` for the segments
+        and ``D + k`` for stope ``k``, as ``mineplanning``'s ``DevelopmentLayout.precedence_arcs``.
+        Segment rows become ``dev_precedence_arcs`` and stope rows ``dev_to_stope_arcs``; a
+        predecessor must be a segment. Pass it instead of those two arrays.
     stope_table
         Stopes as a protocol object of kind ``table`` with columns ``level``, ``tonnes`` (or
         ``diluted_tonnes``), ``net_value`` (or ``value``), and optional ``stope_id``,
@@ -491,7 +511,9 @@ def schedule_underground_activities(
         Boolean array of length M. None two-colours the shared faces, starting primary at
         the least stope id of each group.
     level_progression
-        ``"overhand"`` or ``"underhand"``.
+        ``"overhand"`` or ``"underhand"`` for the whole mine, or a sequence with one of them
+        per row of ``vertical_stope_arcs``, so overhand and underhand mining blocks share one
+        schedule.
     alpha_points
         LP thresholds in (0, 1) for the constructive repair.
     max_window_free_vars
@@ -515,7 +537,8 @@ def schedule_underground_activities(
     InvalidInput
         Bad arrays, a cycle in the network (the message names its activities), an odd cycle
         of shared faces, touching stopes with the same primary flag, or a memory need above
-        the budget.
+        the budget. A mix of overhand and underhand pairs that makes a stope wait for itself
+        is such a cycle.
     MissingColumn
         An activity no rate entry matches, or a table without a required column.
 
@@ -616,8 +639,24 @@ def schedule_underground_activities(
 
     if nd + ns == 0:
         raise InvalidInput("nothing to schedule: give development segments or stopes")
-    if isinstance(level_progression, str) is False:
-        raise InvalidInput("level_progression must be 'overhand' or 'underhand'")
+    progression = _progression(level_progression)
+    if precedence_arcs is not None:
+        if dev_precedence_arcs is not None or dev_to_stope_arcs is not None:
+            raise InvalidInput("pass precedence_arcs or dev_precedence_arcs and dev_to_stope_arcs, not both")
+        combined = _pairs(precedence_arcs, "precedence_arcs")
+        if combined.size and (combined.min() < 0 or combined.max() >= nd + ns):
+            raise InvalidInput(
+                f"precedence_arcs name nodes outside [0, {nd + ns}) ({nd} segments, {ns} stopes)"
+            )
+        if (combined[:, 1] >= nd).any():
+            row = int(np.flatnonzero(combined[:, 1] >= nd)[0])
+            raise InvalidInput(
+                f"precedence_arcs row {row} has stope {int(combined[row, 1]) - nd} as predecessor; "
+                "stope order comes from shared_stope_faces and vertical_stope_arcs"
+            )
+        on_stope = combined[:, 0] >= nd
+        dev_precedence_arcs = combined[~on_stope]
+        dev_to_stope_arcs = np.column_stack([combined[on_stope, 0] - nd, combined[on_stope, 1]])
     for name, v in (
         ("max_window_free_vars", max_window_free_vars),
         ("node_limit", node_limit),
@@ -656,7 +695,7 @@ def schedule_underground_activities(
         _pairs(shared_stope_faces, "shared_stope_faces"),
         _pairs(vertical_stope_arcs, "vertical_stope_arcs"),
         primary_flags,
-        level_progression,
+        progression,
         [float(a) for a in alpha_points],
         int(max_window_free_vars),
         int(node_limit),

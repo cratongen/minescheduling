@@ -2,7 +2,7 @@
 //! move search with seeded perturbations for instances above the exact threshold.
 
 use minescheduling_core::search::better;
-use minescheduling_core::{PrecedenceGraph, Result, UNMINED, Xoshiro256PlusPlus};
+use minescheduling_core::{Problem, Result, UNMINED, Xoshiro256PlusPlus};
 
 use crate::eval::{Agg, PeriodEval, total};
 use crate::model::Model;
@@ -54,21 +54,21 @@ impl State {
 }
 
 /// Feasible periods of unit `i` given the others: `[lo, hi]` and whether it may be unmined.
-fn window(m: &Model, g: &PrecedenceGraph, period: &[i32], i: usize) -> (i32, i32, bool) {
+fn window(m: &Model, p: &Problem, period: &[i32], i: usize) -> (i32, i32, bool) {
     let mut lo = 0i32;
-    for &j in g.predecessors(i as u32) {
-        let pj = period[j as usize];
+    for (j, off) in p.lagged_predecessors(i) {
+        let pj = period[j];
         if pj < 0 {
             return (1, 0, true);
         }
-        lo = lo.max(pj);
+        lo = lo.max(pj + off as i32);
     }
     let mut hi = m.tt as i32 - 1;
     let mut may_unmine = true;
-    for &j in g.successors(i as u32) {
+    for &j in p.graph.successors(i as u32) {
         let pj = period[j as usize];
         if pj >= 0 {
-            hi = hi.min(pj);
+            hi = hi.min(pj - p.arc_offset(j as usize, i) as i32);
             may_unmine = false;
         }
     }
@@ -124,7 +124,7 @@ fn sweep(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
-    g: &PrecedenceGraph,
+    p: &Problem,
     st: &mut State,
 ) -> Result<bool> {
     let lay = m.layout();
@@ -140,7 +140,7 @@ fn sweep(
             let i = view.first_unit + u;
             let rec = &coef[u * k..(u + 1) * k];
             let from = st.period[i];
-            let (lo, hi, may_unmine) = window(m, g, &st.period, i);
+            let (lo, hi, may_unmine) = window(m, p, &st.period, i);
             let mut cands: Vec<i32> = (lo..=hi).filter(|&q| q != from).collect();
             if may_unmine && from >= 0 {
                 cands.push(UNMINED);
@@ -179,14 +179,15 @@ fn sweep(
 }
 
 /// Sweeps until no single-unit move improves, then tries `perturbations` seeded kicks:
-/// a random mined unit moves one period later (out of the schedule after the last period)
-/// with every successor that would precede it, the sweeps run again, and the kick is kept
-/// only when the result beats the schedule before it.
+/// a random mined unit moves one period later (out of the schedule after the last period),
+/// every successor that it would no longer precede by the arc's offset moves just late enough
+/// (or out), the sweeps run again, and the kick is kept only when the result beats the
+/// schedule before it.
 pub(crate) fn improve(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
-    g: &PrecedenceGraph,
+    p: &Problem,
     st: State,
     perturbations: usize,
     seed: u64,
@@ -194,7 +195,7 @@ pub(crate) fn improve(
     const MAX_SWEEPS: usize = 50;
     let descend = |mut st: State| -> Result<State> {
         for _ in 0..MAX_SWEEPS {
-            if !sweep(m, src, chunk_units, g, &mut st)? {
+            if !sweep(m, src, chunk_units, p, &mut st)? {
                 break;
             }
         }
@@ -217,11 +218,20 @@ pub(crate) fn improve(
         let mut stack = vec![i];
         period[i] = to;
         while let Some(u) = stack.pop() {
-            for &j in g.successors(u as u32) {
+            let pu = period[u];
+            for &j in p.graph.successors(u as u32) {
                 let j = j as usize;
                 let pj = period[j];
-                if pj >= 0 && (to == UNMINED || pj < to) {
-                    period[j] = to;
+                if pj < 0 {
+                    continue;
+                }
+                let need = if pu < 0 {
+                    m.tt as i32
+                } else {
+                    pu + p.arc_offset(j, u) as i32
+                };
+                if pj < need {
+                    period[j] = if need < m.tt as i32 { need } else { UNMINED };
                     stack.push(j);
                 }
             }

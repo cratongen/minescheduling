@@ -325,9 +325,15 @@ Validation problem families (performance numbers not measured):
 
 ## 9. Departures in the Implementation
 
-- **Arc inputs**: the combined `precedence_arcs` keyword is not implemented. Pass
-  `dev_precedence_arcs` (`[succ, pred]` segment pairs) and `dev_to_stope_arcs`
-  (`[stope, segment]` pairs); P4 to P6 come from the stope inputs.
+- **Arc inputs**: the combined `precedence_arcs` keyword (L09) takes `[succ, pred]` rows over
+  segments `0..D-1` and stopes `D + k`, as `DevelopmentLayout.precedence_arcs` gives them. The
+  Python wrapper splits it into `dev_precedence_arcs` (segment rows) and `dev_to_stope_arcs`
+  (stope rows) before the Rust call. A stope as predecessor raises `InvalidInput`, and so does
+  passing it together with either split array. P4 to P6 come from the stope inputs.
+- **Level progression (L09)**: `level_progression` is one string for the whole mine or one per
+  `vertical_stope_arcs` row, which covers per-mining-block directions: each pair takes the
+  direction of its block. Rust holds it as `Vec<LevelProgression>` of length 1 or E_vert. The
+  Tarjan check of step 2 rejects a mix that makes a cycle.
 - **Vertical pairs**: `vertical_stope_arcs` rows are unordered pairs of stopes on
   different levels. The larger `level` is the upper stope, and `level_progression`
   sets the direction of the P6 arc. A pair on one level raises `InvalidInput`.

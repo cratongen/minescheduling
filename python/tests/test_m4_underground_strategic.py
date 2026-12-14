@@ -53,6 +53,7 @@ class _Case:
         )
         self.primary = np.asarray(self.__dict__.get("primary", np.ones(m, dtype=bool)))
         self.max_levels = self.__dict__.get("max_levels")
+        self.progression = self.__dict__.get("progression", "overhand")
 
     def horizon(self) -> ms.Horizon:
         return ms.Horizon([1.0] * self.T, discount_rate=0.1)
@@ -91,6 +92,7 @@ class _Case:
             "destination_limits": limits,
             "drive_cost_per_m": self.drive_cost,
             "max_active_levels_per_period": self.max_levels,
+            "level_progression": self.progression,
         }
         args.update(kw)
         return ms.schedule_underground_strategic(
@@ -100,14 +102,19 @@ class _Case:
     # -- independent rules -------------------------------------------------------------
 
     def arcs(self) -> list[tuple[int, int, int]]:
-        """(succ, pred, lag) from the shared faces (P5) and the overhand vertical pairs (P6)."""
+        """(succ, pred, lag) from the shared faces (P5) and the vertical pairs (P6), each pair
+        overhand or underhand as ``progression`` says."""
         out: dict[tuple[int, int], int] = {}
         for a, b in self.faces:
             p, s = (a, b) if self.primary[a] else (b, a)
             out[(s, p)] = max(out.get((s, p), 0), int(self.cure[p]))
-        for a, b in self.vertical:
+        modes = (
+            [self.progression] * len(self.vertical) if isinstance(self.progression, str) else self.progression
+        )
+        for (a, b), mode in zip(self.vertical, modes, strict=True):
             lower, upper = (a, b) if self.level[a] < self.level[b] else (b, a)
-            out[(upper, lower)] = max(out.get((upper, lower), 0), int(self.cure[lower]))
+            first, second = (lower, upper) if mode == "overhand" else (upper, lower)
+            out[(second, first)] = max(out.get((second, first), 0), int(self.cure[first]))
         return [(s, p, lag) for (s, p), lag in out.items()]
 
     def knapsack(self, stopes: list[int]) -> float:
@@ -282,7 +289,18 @@ def _three_levels_one_active() -> _Case:
     return case
 
 
-@pytest.mark.parametrize("make", [_three_levels, _three_levels_loose, _three_levels_one_active])
+def _mixed_blocks() -> _Case:
+    """Block A (stopes 0 and 2) goes overhand, block B (stopes 3 and 5) underhand."""
+    case = _three_levels_loose()
+    case.vertical = np.array([[0, 2], [3, 5]])
+    case.progression = ["overhand", "underhand"]
+    case.cure = np.array([0, 0, 1, 0, 0, 1])
+    return case
+
+
+@pytest.mark.parametrize(
+    "make", [_three_levels, _three_levels_loose, _three_levels_one_active, _mixed_blocks]
+)
 def test_exact_matches_brute_force(make: object) -> None:
     case = make()  # type: ignore[operator]
     res = case.run()
@@ -530,6 +548,10 @@ def test_input_errors() -> None:
         ms.LevelOpeningSpec([0, 1], [0.0, 0.0], [0.0, 0.0], [(0, 1), (1, 0)])
     with pytest.raises(ms.InvalidInput, match="same level"):
         case.run(vertical_stope_arcs=[[0, 1]])
+    with pytest.raises(ms.InvalidInput, match="cycle"):
+        case.run(vertical_stope_arcs=[[0, 2], [2, 0]], level_progression=["overhand", "underhand"])
+    with pytest.raises(ms.InvalidInput, match="level_progression has 0 entries"):
+        case.run(vertical_stope_arcs=[[0, 2], [1, 3]], level_progression=[])
     with pytest.raises(ms.InvalidInput, match="not both"):
         case.run(stope_cure_lag_days=[0.0] * 4)
     with pytest.raises(ms.InvalidInput, match="memory budget"):

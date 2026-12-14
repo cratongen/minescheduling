@@ -18,11 +18,17 @@ means `j` starts no earlier than the period after `i` finishes, plus `L` periods
 
 | Rule | Successor | Predecessor | Lag |
 |------|-----------|-------------|-----|
-| P1, P2 | a segment | a segment in `dev_precedence_arcs` | 0 |
-| P3 | a stope | a segment in `dev_to_stope_arcs` | 0 |
+| P1, P2 | a segment | a segment in `dev_precedence_arcs` (or a segment row of `precedence_arcs`) | 0 |
+| P3 | a stope | a segment in `dev_to_stope_arcs` (or a stope row of `precedence_arcs`) | 0 |
 | P4 | a stope's backfill | its production | 0 |
 | P5 | a secondary stope | the backfill of each touching primary | the primary's cure lag |
 | P6 | the upper stope (overhand) or the lower one (underhand) | the other stope's backfill | that stope's cure lag |
+
+`level_progression` sets the direction of P6. A string applies to the whole mine. A sequence
+gives one direction per row of `vertical_stope_arcs`, so a mine can run an overhand block and
+an underhand block in one schedule: tag each vertical pair with the direction of the block it
+belongs to. If two rows put the same pair both ways, each stope waits for the other's fill,
+and the cycle check raises `InvalidInput` naming the activities on the cycle.
 
 Stopes that share a face alternate between primary and secondary. Without
 `primary_flags`, the function two-colours the face graph by breadth-first search
@@ -101,7 +107,10 @@ polyline length. `stope_table` takes kind `table`, and `stope_attributes` takes 
 mapping of grade arrays or a `table`. Explicit arrays override table columns.
 Arcs are integer arrays of shape `(E, 2)`: `[succ, pred]` for segments,
 `[stope, segment]` for access, unordered pairs for shared faces and vertical
-neighbours. A larger `level` sits higher in the mine. Cure lags come as whole
+neighbours. `precedence_arcs` takes the development arcs in one array instead, as
+`mineplanning`'s `DevelopmentLayout.precedence_arcs` hands them over: `[succ, pred]` rows over
+nodes `0..D-1` for the segments and `D + k` for stope `k`. Its predecessors must be
+segments, and you pass it in place of `dev_precedence_arcs` and `dev_to_stope_arcs`. A larger `level` sits higher in the mine. Cure lags come as whole
 periods or as days; days convert with the shortest period and round up.
 
 ## Outputs

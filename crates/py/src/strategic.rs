@@ -385,7 +385,7 @@ fn _schedule_underground_strategic(
     shared_faces: PyReadonlyArray2<i64>,
     vertical_arcs: PyReadonlyArray2<i64>,
     primary_flags: Option<PyReadonlyArray1<bool>>,
-    level_progression: &str,
+    level_progression: Vec<String>,
     max_active_levels_per_period: Option<u32>,
     drive_cost_per_m: f64,
     run_mixing_pass: bool,
@@ -421,7 +421,11 @@ fn _schedule_underground_strategic(
         shared_faces: pairs(&shared_faces, "shared_stope_faces")?,
         vertical: pairs(&vertical_arcs, "vertical_stope_arcs")?,
         primary,
-        progression: LevelProgression::parse(level_progression).map_err(to_py)?,
+        progression: level_progression
+            .iter()
+            .map(|p| LevelProgression::parse(p))
+            .collect::<minescheduling_core::Result<Vec<_>>>()
+            .map_err(to_py)?,
         max_active_levels_per_period,
         drive_cost_per_m,
         run_mixing_pass,

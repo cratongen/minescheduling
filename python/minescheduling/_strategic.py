@@ -17,6 +17,7 @@ from minescheduling._underground import (
     _int_array,
     _pairs,
     _pick,
+    _progression,
     _table_columns,
 )
 from minescheduling.errors import InvalidInput, MissingColumn
@@ -373,7 +374,7 @@ def schedule_underground_strategic(
     blending: Sequence[_ext.BlendingConstraint] = (),
     destination_limits: Sequence[_ext.CapacityLimit] = (),
     drive_cost_per_m: float = 0.0,
-    level_progression: str = "overhand",
+    level_progression: str | Sequence[str] = "overhand",
     max_active_levels_per_period: int | None = None,
     run_mixing_pass: bool = False,
     exact_threshold_stope_periods: int = 2000,
@@ -390,7 +391,8 @@ def schedule_underground_strategic(
     inside the horizon. A stope needs its level open, and a level opens no earlier than its
     predecessor levels. A secondary stope waits for the fill of each touching primary plus
     the primary's cure lag (P5), and a stope waits for the fill and cure of the vertically
-    adjacent stope below (``overhand``) or above (``underhand``) (P6). Each period limits the
+    adjacent stope below (``overhand``) or above (``underhand``) (P6), for the whole mine or
+    for each vertical pair. Each period limits the
     development metres (level access when a level opens, ore drives when a stope is mined),
     the hoisted tonnes, the backfill volume, the levels opened, the stopes producing on one
     level, and the levels producing at once.
@@ -460,7 +462,9 @@ def schedule_underground_strategic(
     drive_cost_per_m
         Ore drive cost per metre.
     level_progression
-        ``"overhand"`` or ``"underhand"``.
+        ``"overhand"`` or ``"underhand"`` for the whole mine, or a sequence with one of them
+        per row of ``vertical_stope_arcs``, so overhand and underhand mining blocks share one
+        schedule.
     max_active_levels_per_period
         Most levels with a stope in production in one period; None for no limit.
     run_mixing_pass
@@ -587,8 +591,7 @@ def schedule_underground_strategic(
             raise InvalidInput("stope_attributes must be a mapping of arrays or a kind 'table' object")
     attrs = {str(k): _float_array(v, f"stope attribute {k!r}") for k, v in src.items()}
 
-    if not isinstance(level_progression, str):
-        raise InvalidInput("level_progression must be 'overhand' or 'underhand'")
+    progression = _progression(level_progression)
     drive_cost = float(drive_cost_per_m)
     if max_active_levels_per_period is not None:
         max_active_levels_per_period = _count("max_active_levels_per_period", max_active_levels_per_period, 1)
@@ -616,7 +619,7 @@ def schedule_underground_strategic(
         _pairs(shared_stope_faces, "shared_stope_faces"),
         _pairs(vertical_stope_arcs, "vertical_stope_arcs"),
         primary_flags,
-        level_progression,
+        progression,
         max_active_levels_per_period,
         drive_cost,
         bool(run_mixing_pass),

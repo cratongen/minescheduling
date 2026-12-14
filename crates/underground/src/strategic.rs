@@ -297,7 +297,8 @@ pub struct StrategicSettings {
     /// Vertically adjacent stope pairs on different levels (indices, either order).
     pub vertical: Vec<(u32, u32)>,
     pub primary: Option<Vec<bool>>,
-    pub progression: LevelProgression,
+    /// One direction for the whole mine, or one per row of `vertical`.
+    pub progression: Vec<LevelProgression>,
     pub max_active_levels_per_period: Option<u32>,
     pub drive_cost_per_m: f64,
     pub run_mixing_pass: bool,
@@ -317,7 +318,7 @@ impl Default for StrategicSettings {
             shared_faces: Vec::new(),
             vertical: Vec::new(),
             primary: None,
-            progression: LevelProgression::Overhand,
+            progression: vec![LevelProgression::Overhand],
             max_active_levels_per_period: None,
             drive_cost_per_m: 0.0,
             run_mixing_pass: false,
@@ -1372,6 +1373,7 @@ fn stope_arcs(
         let (p, s) = if primary[a] { (a, b) } else { (b, a) };
         add(s, p, stopes.cure_lag_periods[p]);
     }
+    let progression = LevelProgression::per_pair(&settings.progression, settings.vertical.len())?;
     for (row, &(a, b)) in settings.vertical.iter().enumerate() {
         let (a, b) = (a as usize, b as usize);
         if a >= m || b >= m {
@@ -1387,7 +1389,7 @@ fn stope_arcs(
             )));
         }
         let (lower, upper) = if la < lb { (a, b) } else { (b, a) };
-        let (first, second) = match settings.progression {
+        let (first, second) = match progression[row] {
             LevelProgression::Overhand => (lower, upper),
             LevelProgression::Underhand => (upper, lower),
         };

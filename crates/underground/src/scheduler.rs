@@ -640,7 +640,7 @@ mod tests {
             shared_faces: vec![],
             vertical: vec![],
             primary: None,
-            progression: LevelProgression::Overhand,
+            progression: vec![LevelProgression::Overhand],
         };
         let net = ActivityNetwork::build(&dev, &stopes, &seq).unwrap();
         let horizon = Horizon::new(vec![0.25; 6], 0.1, None, None).unwrap();

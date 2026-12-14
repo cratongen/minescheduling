@@ -107,6 +107,18 @@ impl LevelProgression {
             ))),
         }
     }
+
+    /// The direction of each of `pairs` vertical pairs from one mine-wide entry or one entry
+    /// per pair.
+    pub fn per_pair(list: &[Self], pairs: usize) -> Result<Vec<Self>> {
+        match list.len() {
+            1 => Ok(vec![list[0]; pairs]),
+            k if k == pairs => Ok(list.to_vec()),
+            k => Err(invalid(format!(
+                "level_progression has {k} entries; give one for the whole mine or one per vertical_stope_arcs row ({pairs})"
+            ))),
+        }
+    }
 }
 
 /// Development segments. `arcs` rows are `(succ, pred)` segment indices.
@@ -134,14 +146,16 @@ pub struct StopeInput {
 }
 
 /// Links between development and stopes. `dev_to_stope` rows are `(stope, segment)`;
-/// `shared_faces` and `vertical` rows are unordered stope pairs.
+/// `shared_faces` and `vertical` rows are unordered stope pairs. `progression` holds one
+/// direction for the whole mine or one per row of `vertical`, so overhand and underhand
+/// mining blocks can share a schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SequenceInput {
     pub dev_to_stope: Vec<(u32, u32)>,
     pub shared_faces: Vec<(u32, u32)>,
     pub vertical: Vec<(u32, u32)>,
     pub primary: Option<Vec<bool>>,
-    pub progression: LevelProgression,
+    pub progression: Vec<LevelProgression>,
 }
 
 /// Activities `0..D` are development segments, `D + m` the production of stope `m`, and
@@ -307,6 +321,7 @@ impl ActivityNetwork {
             let (p, s) = if primary[a] { (a, b) } else { (b, a) };
             add(prod(s), fill(p), stopes.cure_lag_periods[p], b"P5");
         }
+        let progression = LevelProgression::per_pair(&seq.progression, seq.vertical.len())?;
         for (row, &(a, b)) in seq.vertical.iter().enumerate() {
             let (a, b) = (a as usize, b as usize);
             if a >= m || b >= m {
@@ -322,7 +337,7 @@ impl ActivityNetwork {
                 )));
             }
             let (lower, upper) = if la < lb { (a, b) } else { (b, a) };
-            let (first, second) = match seq.progression {
+            let (first, second) = match progression[row] {
                 LevelProgression::Overhand => (lower, upper),
                 LevelProgression::Underhand => (upper, lower),
             };
@@ -457,7 +472,7 @@ mod tests {
             shared_faces: vec![(0, 1)],
             vertical: vec![],
             primary: None,
-            progression: LevelProgression::Overhand,
+            progression: vec![LevelProgression::Overhand],
         };
         let net = ActivityNetwork::build(&dev, &stopes, &seq).unwrap();
         let rules: Vec<(u32, u32, u16, [u8; 2])> = net
@@ -473,6 +488,46 @@ mod tests {
     }
 
     #[test]
+    fn progression_per_vertical_pair_and_contradictions_cycle() {
+        let stopes = StopeInput {
+            stope_id: vec![0, 1, 2, 3],
+            level: vec![0, 1, 0, 1],
+            tonnes: vec![10.0; 4],
+            net_value: vec![5.0; 4],
+            backfill_m3: vec![4.0; 4],
+            backfill_cost: vec![1.0; 4],
+            cure_lag_periods: vec![0, 1, 2, 3],
+        };
+        let dev = DevelopmentInput::default();
+        let mut seq = SequenceInput {
+            dev_to_stope: vec![],
+            shared_faces: vec![],
+            vertical: vec![(0, 1), (3, 2)],
+            primary: None,
+            progression: vec![LevelProgression::Overhand, LevelProgression::Underhand],
+        };
+        let net = ActivityNetwork::build(&dev, &stopes, &seq).unwrap();
+        let p6: Vec<(u32, u32, u16)> = net
+            .arcs
+            .iter()
+            .filter(|a| a.rule == *b"P6")
+            .map(|a| (a.succ, a.pred, a.lag_periods))
+            .collect();
+        // Overhand block: upper stope 1 after the fill of stope 0. Underhand block: lower
+        // stope 2 after the fill of stope 3 and its cure.
+        assert_eq!(p6, vec![(1, 4, 0), (2, 7, 3)]);
+        seq.progression = vec![LevelProgression::Overhand; 3];
+        let err = ActivityNetwork::build(&dev, &stopes, &seq).unwrap_err();
+        assert!(err.to_string().contains("level_progression has 3 entries"));
+        seq.vertical = vec![(0, 1), (1, 0)];
+        seq.progression = vec![LevelProgression::Overhand, LevelProgression::Underhand];
+        let err = ActivityNetwork::build(&dev, &stopes, &seq)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cycle") && err.contains("stope 0"), "{err}");
+    }
+
+    #[test]
     fn cycles_name_activities() {
         let (mut dev, stopes) = one_level();
         dev.arcs.push((0, 1));
@@ -481,7 +536,7 @@ mod tests {
             shared_faces: vec![],
             vertical: vec![],
             primary: None,
-            progression: LevelProgression::Overhand,
+            progression: vec![LevelProgression::Overhand],
         };
         let err = ActivityNetwork::build(&dev, &stopes, &seq)
             .unwrap_err()

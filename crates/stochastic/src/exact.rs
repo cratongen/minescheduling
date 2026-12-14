@@ -2,7 +2,7 @@
 
 use mineplanning_solver::{BranchAndBoundSolver, LpModel, MipModel, MipStatus, Sense};
 use minescheduling_core::search::mip_settings;
-use minescheduling_core::{PrecedenceGraph, Result, UNMINED};
+use minescheduling_core::{Problem, Result, UNMINED};
 
 use crate::bz::{EtaBox, first_stage_entries, second_stage_columns};
 use crate::eval::{Agg, PeriodEval};
@@ -17,20 +17,23 @@ pub(crate) struct ExactOut {
 }
 
 /// The extensive form with continuous `y`: precedence and monotonicity rows, the side rows,
-/// then the second-stage columns.
+/// then the second-stage columns. `y_{i,t}` is fixed at 0 before the unit's earliest period,
+/// and an arc with offset `d` reads `y_{i,t} <= y_{j,t-d}`.
 pub(crate) fn build(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
-    graph: &PrecedenceGraph,
+    p: &Problem,
     eta: &EtaBox,
 ) -> Result<LpModel> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
     let lay = m.layout();
     let k = lay.k();
     let mut lp = LpModel::new(Sense::Maximize);
-    for _ in 0..n * tt {
-        lp.add_col(0.0, 0.0, 1.0)?;
+    for i in 0..n {
+        for t in 0..tt {
+            lp.add_col(0.0, 0.0, if t < p.earliest[i] { 0.0 } else { 1.0 })?;
+        }
     }
     for i in 0..n {
         for t in 0..tt {
@@ -38,12 +41,14 @@ pub(crate) fn build(
             if t + 1 < tt {
                 lp.add_row(f64::NEG_INFINITY, 0.0, &[(a, 1.0), (a + 1, -1.0)])?;
             }
-            for &j in graph.predecessors(i as u32) {
-                lp.add_row(
-                    f64::NEG_INFINITY,
-                    0.0,
-                    &[(a, 1.0), (j as usize * tt + t, -1.0)],
-                )?;
+            for (j, off) in p.lagged_predecessors(i) {
+                if t >= off {
+                    lp.add_row(
+                        f64::NEG_INFINITY,
+                        0.0,
+                        &[(a, 1.0), (j * tt + t - off, -1.0)],
+                    )?;
+                }
             }
         }
     }
@@ -158,7 +163,7 @@ pub(crate) fn solve(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
-    graph: &PrecedenceGraph,
+    p: &Problem,
     eta: &EtaBox,
     start: &[i32],
     start_agg: &Agg,
@@ -167,7 +172,7 @@ pub(crate) fn solve(
     seed: u64,
 ) -> Result<ExactOut> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
-    let lp = build(m, src, chunk_units, graph, eta)?;
+    let lp = build(m, src, chunk_units, p, eta)?;
     let mut integer = vec![true; n * tt];
     integer.resize(lp.num_cols(), false);
 

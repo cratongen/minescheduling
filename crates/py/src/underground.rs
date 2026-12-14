@@ -543,7 +543,7 @@ fn _schedule_underground_activities(
     shared_faces: PyReadonlyArray2<i64>,
     vertical_arcs: PyReadonlyArray2<i64>,
     primary_flags: Option<PyReadonlyArray1<bool>>,
-    level_progression: &str,
+    level_progression: Vec<String>,
     alpha_points: Vec<f64>,
     max_window_free_vars: usize,
     node_limit: u64,
@@ -576,7 +576,11 @@ fn _schedule_underground_activities(
         shared_faces: pairs(&shared_faces, "shared_stope_faces")?,
         vertical: pairs(&vertical_arcs, "vertical_stope_arcs")?,
         primary,
-        progression: LevelProgression::parse(level_progression).map_err(to_py)?,
+        progression: level_progression
+            .iter()
+            .map(|p| LevelProgression::parse(p))
+            .collect::<minescheduling_core::Result<Vec<_>>>()
+            .map_err(to_py)?,
     };
     let mut attrs = BTreeMap::new();
     for (name, values) in &attributes {

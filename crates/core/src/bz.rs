@@ -99,8 +99,9 @@ impl TimeExpandedGraph {
         for i in 0..n {
             for t in p.earliest[i]..tt {
                 let u = node_of[i * tt + t];
-                for &j in p.graph.predecessors(i as u32) {
-                    arcs.push((u, node_of[j as usize * tt + t]));
+                // t >= earliest[i] >= earliest[j] + off, so node (j, t - off) exists.
+                for (j, off) in p.lagged_predecessors(i) {
+                    arcs.push((u, node_of[j * tt + t - off]));
                 }
                 if t + 1 < tt {
                     arcs.push((u, node_of[i * tt + t + 1]));

@@ -39,6 +39,10 @@ pub struct Problem {
     pub order: Vec<u32>,
     /// Longest predecessor chain above each unit.
     pub depth: Vec<u32>,
+    /// Period offset of each arc, aligned with `graph.out_targets()`: unit `i` mined in period
+    /// `t` needs predecessor `j` mined by `t - offset`. Empty when every offset is 0. Set by
+    /// `with_lags`; the deterministic unit search of `schedule_units` rejects it.
+    pub offset: Vec<usize>,
 }
 
 /// Kahn's topological order (predecessors first, ties by node id) and the depth of each node.
@@ -120,7 +124,64 @@ impl Problem {
             bench,
             order,
             depth,
+            offset: Vec::new(),
         })
+    }
+
+    /// Makes every arc finish-to-start: arc `(i, j)` with lag `L` lets unit `i` be mined only
+    /// `1 + L` or more periods after unit `j`. `arcs` are the arcs `graph` was built from and
+    /// `lags` their lags; a repeated arc keeps its longest lag. Raises `earliest` along the
+    /// offsets.
+    pub fn with_lags(mut self, arcs: &[(u32, u32)], lags: &[u32]) -> Result<Self> {
+        if arcs.len() != lags.len() {
+            return Err(invalid(format!(
+                "arc_lag_periods has {} entries; there are {} precedence arcs",
+                lags.len(),
+                arcs.len()
+            )));
+        }
+        let starts = self.graph.out_offsets().to_vec();
+        let mut offset = vec![0usize; self.graph.n_arcs()];
+        for (&(i, j), &lag) in arcs.iter().zip(lags) {
+            let k =
+                self.graph.predecessors(i).binary_search(&j).map_err(|_| {
+                    invalid(format!("arc ({i}, {j}) is not in the precedence graph"))
+                })?;
+            let at = starts[i as usize] as usize + k;
+            offset[at] = offset[at].max(1 + lag as usize);
+        }
+        self.offset = offset;
+        for idx in 0..self.order.len() {
+            let u = self.order[idx] as usize;
+            let mut e = self.earliest[u];
+            for (j, off) in self.lagged_predecessors(u) {
+                e = e.max(self.earliest[j].saturating_add(off));
+            }
+            self.earliest[u] = e;
+        }
+        Ok(self)
+    }
+
+    /// Predecessors `(j, offset)` of unit `i`.
+    pub fn lagged_predecessors(&self, i: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let start = self.graph.out_offsets()[i] as usize;
+        self.graph
+            .predecessors(i as u32)
+            .iter()
+            .enumerate()
+            .map(move |(k, &j)| (j as usize, self.offset.get(start + k).copied().unwrap_or(0)))
+    }
+
+    /// Offset of arc `(succ, pred)`, 0 when there is no such arc.
+    pub fn arc_offset(&self, succ: usize, pred: usize) -> usize {
+        if self.offset.is_empty() {
+            return 0;
+        }
+        let start = self.graph.out_offsets()[succ] as usize;
+        self.graph
+            .predecessors(succ as u32)
+            .binary_search(&(pred as u32))
+            .map_or(0, |k| self.offset[start + k])
     }
 
     pub fn n(&self) -> usize {
@@ -225,8 +286,8 @@ impl Problem {
         worst.map(|(r, t, a, _)| (r, t, a))
     }
 
-    /// Every mined unit has its predecessors mined no later, and no unit is mined before
-    /// its earliest period.
+    /// Every mined unit has each predecessor mined at least its offset earlier (no later
+    /// without offsets), and no unit is mined before its earliest period.
     pub fn precedence_feasible(&self, period: &[i32]) -> bool {
         (0..self.n()).all(|i| {
             let p = period[i];
@@ -235,9 +296,9 @@ impl Problem {
             }
             (p as usize) >= self.earliest[i]
                 && (p as usize) < self.t()
-                && self.graph.predecessors(i as u32).iter().all(|&j| {
-                    let q = period[j as usize];
-                    q >= 0 && q <= p
+                && self.lagged_predecessors(i).all(|(j, off)| {
+                    let q = period[j];
+                    q >= 0 && q as usize + off <= p as usize
                 })
         })
     }

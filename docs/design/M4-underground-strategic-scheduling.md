@@ -313,6 +313,9 @@ Validation instances (performance numbers not measured):
   `StockpileScheduleResult` of the mined stopes with fixed periods, which carries the
   bin flows (`bin_closing_tonnes` among them). The result adds `level_table()` and
   `period_table()`.
+- **Level progression (L09)**: `level_progression` takes one string for the whole mine or one
+  per `vertical_stope_arcs` row, as in M2, and the stope arc cycle check rejects a mix that
+  makes a cycle.
 - **Extra keywords**: `destination_limits` (per-period `CapacityLimit` rows on the
   routed tonnes and metal), `alpha_points`, `node_limit`, and `max_memory_bytes`.
   `predecessor_levels` takes `(succ, pred)` level id pairs.

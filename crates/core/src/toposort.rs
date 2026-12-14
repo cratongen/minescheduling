@@ -3,7 +3,7 @@
 use crate::problem::{Problem, UNMINED};
 
 /// Projects cumulative fractions onto `[0, 1]`, makes them non-decreasing in time, zeroes them
-/// before each unit's earliest period, and enforces `y_{i,t} <= y_{j,t}` on every arc. The LP
+/// before each unit's earliest period, and enforces `y_{i,t} <= y_{j,t-offset}` on every arc. The LP
 /// solution already satisfies these up to solver tolerance; after the projection they hold
 /// exactly, so expected extraction times are monotone along every arc.
 pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
@@ -22,11 +22,11 @@ pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
     }
     for &u in &p.order {
         let i = u as usize;
-        for &j in p.graph.predecessors(u) {
-            let j = j as usize;
+        for (j, off) in p.lagged_predecessors(i) {
             for t in 0..tt {
-                if y[i * tt + t] > y[j * tt + t] {
-                    y[i * tt + t] = y[j * tt + t];
+                let cap = if t >= off { y[j * tt + t - off] } else { 0.0 };
+                if y[i * tt + t] > cap {
+                    y[i * tt + t] = cap;
                 }
             }
         }

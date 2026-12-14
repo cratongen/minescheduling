@@ -149,6 +149,9 @@ pub struct Provenance {
     pub scenario_probabilities: Vec<f64>,
     pub attribute_names: Vec<String>,
     pub num_precedence_arcs: usize,
+    /// The arcs were finish-to-start with `arc_lag_periods`.
+    #[serde(default)]
+    pub lagged_precedence: bool,
     pub horizon: Horizon,
     pub destinations: Vec<DestinationRule>,
     pub target_rows: Vec<TargetRow>,
@@ -378,7 +381,7 @@ fn estimate_bytes(m: &Model, arcs: usize, chunk: usize, time_expanded: bool) -> 
     let k = m.layout().k() as u64;
     let report = (m.dests.len() as u64 + 2 * m.nr as u64 + 2) * tt * s * 8;
     let graph = if time_expanded {
-        nodes * 160 + te_arcs * 48 + nodes * 40
+        nodes * 160 + te_arcs * 48 + nodes * 48
     } else {
         0
     };
@@ -392,7 +395,6 @@ fn estimate_bytes(m: &Model, arcs: usize, chunk: usize, time_expanded: bool) -> 
 
 pub(crate) struct Prepared {
     pub m: Model,
-    pub graph: PrecedenceGraph,
     pub ev: Vec<f64>,
     pub eta: EtaBox,
     pub p: Problem,
@@ -401,11 +403,13 @@ pub(crate) struct Prepared {
 
 /// Validates the inputs, streams the realizations once (checks, expected values, and the
 /// cash-flow box of eta), and resolves automatic penalties. `time_expanded` is false when no
-/// time-expanded graph will be built (a fixed schedule is only evaluated).
+/// time-expanded graph will be built (a fixed schedule is only evaluated). With `arc_lags`,
+/// every arc is finish-to-start with its lag in whole periods.
 pub(crate) fn prepare(
     source: &dyn ChunkedRealizationSource,
     scenario_probabilities: Option<&[f64]>,
     arcs: &[(u32, u32)],
+    arc_lags: Option<&[u32]>,
     horizon: &Horizon,
     dests: &[DestinationRule],
     rows: &[TargetRow],
@@ -550,17 +554,19 @@ pub(crate) fn prepare(
         eta.lo[t] = m.df[t] * vneg - m.rf[t] * pen - 1.0;
     }
 
-    let p = Problem::new(
-        graph.clone(),
+    let mut p = Problem::new(
+        graph,
         vec![0.0; n],
         m.df.clone(),
         Vec::new(),
         vec![0; n],
         vec![0; n],
     )?;
+    if let Some(lags) = arc_lags {
+        p = p.with_lags(arcs, lags)?;
+    }
     Ok(Prepared {
         m,
-        graph,
         ev,
         eta,
         p,
@@ -628,6 +634,7 @@ fn echo(
     ids: &[usize],
     attribute_names: &[String],
     num_arcs: usize,
+    lagged: bool,
     horizon: &Horizon,
     rows: &[TargetRow],
     stockpiles: &[StockpileSpec],
@@ -643,6 +650,7 @@ fn echo(
         scenario_probabilities: m.probs.clone(),
         attribute_names: attribute_names.to_vec(),
         num_precedence_arcs: num_arcs,
+        lagged_precedence: lagged,
         horizon: horizon.clone(),
         destinations: m.dests.clone(),
         target_rows: rows.to_vec(),
@@ -669,11 +677,14 @@ fn echo(
 /// a subset of the source's scenarios, in the given order, with `scenario_probabilities`
 /// (over all scenarios) renormalized on it. `scenario_warnings` are the
 /// `(scenario, code, message)` validation warnings of the input; the result keeps those of the
-/// scenarios it used.
+/// scenarios it used. Without `arc_lags`, arc `(i, j)` lets unit `i` be mined in the period of
+/// `j` or later; with them, every arc is finish-to-start and unit `i` waits `1 + lag` periods
+/// or more after `j`.
 pub fn schedule_stochastic(
     source: &dyn ChunkedRealizationSource,
     scenario_probabilities: Option<&[f64]>,
     arcs: &[(u32, u32)],
+    arc_lags: Option<&[u32]>,
     horizon: &Horizon,
     dests: &[DestinationRule],
     rows: &[TargetRow],
@@ -693,7 +704,6 @@ pub fn schedule_stochastic(
     };
     let Prepared {
         m,
-        graph,
         ev,
         eta,
         p,
@@ -702,6 +712,7 @@ pub fn schedule_stochastic(
         source,
         sel.probabilities.as_deref(),
         arcs,
+        arc_lags,
         horizon,
         dests,
         rows,
@@ -718,6 +729,7 @@ pub fn schedule_stochastic(
         &sel.ids,
         source.attribute_names(),
         arcs.len(),
+        arc_lags.is_some(),
         horizon,
         rows,
         stockpiles,
@@ -789,7 +801,7 @@ pub fn schedule_stochastic(
             &m,
             source,
             chunk,
-            &graph,
+            &p,
             &eta,
             &state.period,
             &state.agg,
@@ -820,7 +832,7 @@ pub fn schedule_stochastic(
                 &m,
                 source,
                 chunk,
-                &graph,
+                &p,
                 state,
                 settings.perturbations,
                 settings.seed,
@@ -831,7 +843,7 @@ pub fn schedule_stochastic(
             &m,
             source,
             chunk,
-            &graph,
+            &p,
             state,
             settings.perturbations,
             settings.seed,
@@ -949,6 +961,7 @@ pub fn evaluate_fixed_schedule(
         source,
         scenario_probabilities,
         &[],
+        None,
         horizon,
         dests,
         rows,
@@ -965,6 +978,7 @@ pub fn evaluate_fixed_schedule(
         &(0..m.s).collect::<Vec<_>>(),
         source.attribute_names(),
         0,
+        false,
         horizon,
         rows,
         &[],
@@ -1471,6 +1485,7 @@ mod tests {
                 &src,
                 None,
                 &c.arcs,
+                None,
                 &horizon,
                 &dests(),
                 &rows(tt),
@@ -1494,7 +1509,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.graph, &prep.eta).unwrap();
+            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta).unwrap();
             let sol = SimplexSolver::default().solve(&lp).unwrap();
             assert_eq!(sol.status, LpStatus::Optimal);
             let tol = 1e-6 * sol.objective.abs().max(1.0);
@@ -1515,6 +1530,7 @@ mod tests {
                 &src,
                 None,
                 &c.arcs,
+                None,
                 &horizon,
                 &dests(),
                 &rows(tt),
@@ -1585,6 +1601,7 @@ mod tests {
                 &src,
                 None,
                 &c.arcs,
+                None,
                 &horizon,
                 &dests(),
                 &rows,
@@ -1608,7 +1625,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.graph, &prep.eta).unwrap();
+            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta).unwrap();
             let sol = SimplexSolver::default().solve(&lp).unwrap();
             assert_eq!(sol.status, LpStatus::Optimal);
             let tol = 1e-6 * sol.objective.abs().max(1.0);
@@ -1623,6 +1640,7 @@ mod tests {
                     &src,
                     None,
                     &c.arcs,
+                    None,
                     &horizon,
                     &dests(),
                     &rows,
@@ -1671,6 +1689,7 @@ mod tests {
                 &src,
                 None,
                 &c.arcs,
+                None,
                 &horizon,
                 &dests(),
                 &rows(tt),
@@ -1705,6 +1724,7 @@ mod tests {
             &src,
             None,
             &c.arcs,
+            None,
             &horizon,
             &dests(),
             &rows(tt),
@@ -1773,6 +1793,7 @@ mod tests {
                 &src,
                 None,
                 &c.arcs,
+                None,
                 &horizon,
                 &dests(),
                 &all_rows,
@@ -1802,6 +1823,7 @@ mod tests {
             &src,
             None,
             &c.arcs,
+            None,
             &horizon,
             &dests(),
             &rows(tt),
@@ -1832,6 +1854,7 @@ mod tests {
             &src,
             Some(&p),
             &c.arcs,
+            None,
             &horizon,
             &dests(),
             &rows(tt),
@@ -1854,6 +1877,7 @@ mod tests {
             &sliced,
             Some(&[0.25 / 0.45, 0.2 / 0.45]),
             &c.arcs,
+            None,
             &horizon,
             &dests(),
             &rows(tt),
@@ -1876,6 +1900,7 @@ mod tests {
             &src,
             Some(&p),
             &c.arcs,
+            None,
             &horizon,
             &dests(),
             &rows(tt),
@@ -1890,5 +1915,86 @@ mod tests {
         .unwrap();
         assert_eq!(full.scenario_warnings, warnings);
         assert_eq!(full.scenario_ids, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn lagged_arcs_match_the_extensive_lp_and_hold_in_the_schedule() {
+        let tt = 4;
+        let c = case(17, 4, 3);
+        let lags: Vec<u32> = (0..c.arcs.len() as u32).map(|k| k % 2).collect();
+        let src =
+            DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
+        let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        let settings = StochasticSettings::default();
+        let prep = prepare(
+            &src,
+            None,
+            &c.arcs,
+            Some(&lags),
+            &horizon,
+            &dests(),
+            &rows(tt),
+            &[],
+            None,
+            DestinationStage::Recourse,
+            &BTreeMap::new(),
+            &settings,
+            true,
+        )
+        .unwrap();
+        // A lower unit waits one period after its lag-0 parent and two after a lag-1 parent.
+        assert!(prep.p.earliest[c.n / 2..].iter().all(|&e| e >= 1));
+        let te = TimeExpandedGraph::build(&prep.p).unwrap();
+        assert!(te.gid.len() < c.n * tt);
+        let out = bz::solve(
+            &prep.m,
+            &src,
+            3,
+            &te,
+            &prep.ev,
+            &prep.eta,
+            &settings.bz,
+            None,
+        )
+        .unwrap();
+        let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta).unwrap();
+        let sol = SimplexSolver::default().solve(&lp).unwrap();
+        assert_eq!(sol.status, LpStatus::Optimal);
+        let tol = 1e-6 * sol.objective.abs().max(1.0);
+        assert!(
+            (out.upper_bound - sol.objective).abs() <= tol,
+            "{} vs {}",
+            out.upper_bound,
+            sol.objective
+        );
+        for threshold in [settings.exact_threshold, 0] {
+            let res = schedule_stochastic(
+                &src,
+                None,
+                &c.arcs,
+                Some(&lags),
+                &horizon,
+                &dests(),
+                &rows(tt),
+                &[],
+                None,
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                None,
+                &[],
+                &StochasticSettings {
+                    exact_threshold: threshold,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for (&(i, j), &lag) in c.arcs.iter().zip(&lags) {
+                let (pi, pj) = (res.period[i as usize], res.period[j as usize]);
+                assert!(pi < 0 || (pj >= 0 && pi >= pj + 1 + lag as i32));
+            }
+            assert!(res.provenance.lagged_precedence);
+            assert!(res.objective <= res.lp_upper_bound.unwrap() + tol);
+            res.verify().unwrap();
+        }
     }
 }

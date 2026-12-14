@@ -5,9 +5,12 @@ realizations. It holds one period per block across all realizations, routes each
 on its own, penalizes misses of the mining, milling and head-grade targets, and adds 0.3 times
 the lower-tail CVaR of period cash flow. A second run adds a low-grade stockpile on the first 10
 realizations and carries a validation warning on realization 3. A third run adds truck hours per
-tonne, which grow with depth, and a smooth row that charges each yearly fall in fleet hours. The
-asserts check precedence, the mass balance in every period and realization with and without the
-stockpile, the bound on the binned stockpile value, the truck hours of each year, and the report.
+tonne, which grow with depth, and a smooth row that charges each yearly fall in fleet hours. A
+fourth run schedules eight underground stopes along strike. A secondary stope starts two years
+or more after both touching primaries: the year they are mined, then a year of backfill cure
+(`arc_lag_periods`). The asserts check precedence and the cure lags, the mass balance in every
+period and realization with and without the stockpile, the copper sent from the stopes, the
+bound on the binned stockpile value, the truck hours of each year, and the report.
 
 Run it from a built clone ([Install](../../install.md)):
 
@@ -41,6 +44,7 @@ scenario warnings: [(3, 'variogram_misfit', 'realization 3 misses the model vari
 truck hours per year without the fleet row: [156. 228. 290. 226.]
 truck hours per year with the fleet row:    [112. 208. 266. 314.]
 mean yearly fall in truck hours, without and with: 16.0 0.0
+stope periods (primaries 0, 2, 4, 6): [1, 3, 1, 3, 0, 2, 0, 2] exact
 ```
 
 The schedule mines all 50 blocks. Mill tonnes vary between realizations in the first three
@@ -50,7 +54,10 @@ ore to the pile, which lifts its head grade toward the 0.45 target, and the last
 2000 t on average. Valued at the perfectly mixed grades, the stockpile plan earns more than its
 binned value, by less than the bound. The first schedule needs 290 truck hours in year 3 and
 226 in year 4, so a fleet sized for year 3 sits idle in year 4. With the fleet row, the hours
-climb every year from 112 to 314, and you can add trucks as the pit deepens. The guide page is
+climb every year from 112 to 314, and you can add trucks as the pit deepens. In the stope run,
+primaries 4 and 6 go in year 0 and secondaries 5 and 7 in year 2, one year of mining plus one of
+cure later. Secondary 3 touches primaries 2 and 4, so it waits for the later of the two. The
+guide page is
 [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
 ## The script

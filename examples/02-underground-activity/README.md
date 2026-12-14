@@ -5,6 +5,9 @@ monthly periods: four decline segments, two level accesses, four ore drives, six
 their backfill. Touching stopes alternate between primary and secondary, and each stope above
 another waits for its backfill and 45 days of curing. The asserts check every finish-to-start
 lag, the primary and secondary order, the capacities, and the stope tonnes and metal.
+A second run passes the development network as one `precedence_arcs` array, the form
+`mineplanning`'s `DevelopmentLayout.precedence_arcs` takes, and mines stopes 2 and 5 as an
+underhand block while the other two vertical pairs stay overhand.
 
 Run it from a built clone ([Install](../../install.md)):
 
@@ -40,11 +43,16 @@ primary stopes [0, 2, 3, 5]
 20 backfill  4: periods 19..19, total float 0
 21 backfill  5: periods 15..15, total float 0
 NPV 7,463,278, LP upper bound 7,488,459, method exact
+mixed blocks: stope start periods [7, 16, 11, 11, -1, 7]
+NPV 5,785,897, LP upper bound 5,816,083, method exact
 ```
 
 Every activity is scheduled and branch and bound proves the optimum (`method exact`). Total
 float 0 marks the critical path, from the decline through the lower access and drives to the
-last stopes and fills. The guide page is
+last stopes and fills. In the second run, stope 5 starts in period 7 because nothing sits
+above it, and stope 2 waits for its fill and cure until period 11. Stope 1 then waits for stope
+2 as before, and stope 4, overhand above stope 1, would need period 20, so it stays unmined
+and the NPV drops. The guide page is
 [Underground activity scheduling](../../guide/underground-activity.md).
 
 ## The script

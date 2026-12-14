@@ -8,7 +8,9 @@ use minescheduling_stochastic::{
     RealizationChunkView, StochasticSchedule, StochasticSettings, TargetRow,
     evaluate_fixed_schedule, schedule_stochastic,
 };
-use numpy::{PyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use numpy::{
+    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator};
 
@@ -622,12 +624,13 @@ impl ChunkedRealizationSource for CallbackSource {
 }
 
 #[pyfunction]
-#[pyo3(signature = (num_units, num_scenarios, arcs, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, stockpiles, scenarios, scenario_warnings, chunk_blocks, bz_rel_tol, bz_max_iters, alpha_points, exact_threshold_unit_periods, node_limit, perturbations, max_memory_bytes, seed))]
+#[pyo3(signature = (num_units, num_scenarios, arcs, arc_lag_periods, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, stockpiles, scenarios, scenario_warnings, chunk_blocks, bz_rel_tol, bz_max_iters, alpha_points, exact_threshold_unit_periods, node_limit, perturbations, max_memory_bytes, seed))]
 fn _schedule_stochastic(
     py: Python,
     num_units: usize,
     num_scenarios: usize,
     arcs: PyReadonlyArray2<i64>,
+    arc_lag_periods: Option<PyReadonlyArray1<i64>>,
     horizon: PyRef<PyHorizon>,
     destinations: Vec<PyRef<PyDestinationRule>>,
     target_rows: Vec<PyRef<PyTargetDeviationRow>>,
@@ -669,6 +672,21 @@ fn _schedule_stochastic(
         }
         pairs.push((i as u32, j as u32));
     }
+    let lags = match &arc_lag_periods {
+        Some(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for (k, &l) in a.as_slice()?.iter().enumerate() {
+                out.push(u32::try_from(l).map_err(|_| {
+                    invalid(format!(
+                        "arc_lag_periods[{k}] = {l} must be a whole number of periods in [0, {}]",
+                        u32::MAX
+                    ))
+                })?);
+            }
+            Some(out)
+        }
+        None => None,
+    };
     let stage = DestinationStage::parse(destination_stage).map_err(to_py)?;
     let settings = StochasticSettings {
         chunk_units: chunk_blocks,
@@ -694,6 +712,7 @@ fn _schedule_stochastic(
             source,
             probs.as_deref(),
             &pairs,
+            lags.as_deref(),
             &horizon,
             &dests,
             &rows,

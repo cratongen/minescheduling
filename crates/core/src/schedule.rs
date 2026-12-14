@@ -72,6 +72,11 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
     if s.max_window_free_vars == 0 {
         return Err(invalid("max_window_free_vars must be at least 1"));
     }
+    if !p.offset.is_empty() {
+        return Err(invalid(
+            "schedule_units takes plain precedence only; lagged arcs need the stochastic scheduler",
+        ));
+    }
     ensure_budget(
         estimate_bytes(p),
         s.max_memory_bytes,

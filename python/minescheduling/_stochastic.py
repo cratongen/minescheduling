@@ -635,6 +635,7 @@ def schedule_stochastic(
     destinations: Sequence[_ext.DestinationRule],
     target_rows: Sequence[_ext.TargetDeviationRow],
     *,
+    arc_lag_periods: Any = None,
     block_model: Any = None,
     density_column: str = "density",
     realizations: Mapping[str, Any] | None = None,
@@ -682,7 +683,8 @@ def schedule_stochastic(
         N units and S realizations.
     precedence_arcs
         Integer array of shape (E, 2). Row ``(i, j)`` means unit ``i`` needs unit ``j`` mined in
-        the same or an earlier period.
+        the same or an earlier period, or with ``arc_lag_periods`` at least ``1 + lag`` periods
+        later.
     horizon
         Period lengths, the economic discount rate, and the geological-risk rate.
     destinations
@@ -690,6 +692,11 @@ def schedule_stochastic(
         allowed destination of highest value; ties go to waste first, then to list order.
     target_rows
         Soft periodic targets.
+    arc_lag_periods
+        Non-negative integer lags of shape (E,), one per row of ``precedence_arcs``. With them,
+        every arc is finish-to-start: unit ``i`` may be mined only in period ``t_j + 1 + lag``
+        or later, as for an underground stope that waits for its neighbour's backfill to cure.
+        A unit whose lagged chain ends past the horizon stays unmined.
     block_model
         A ``__minetypes__`` object of kind ``block_model`` (regular or masked) or ``grid``,
         or a mapping of the same keys, with N cells. The origin is the minimum corner of cell
@@ -800,6 +807,18 @@ def schedule_stochastic(
     if arcs.ndim != 2 or arcs.shape[1] != 2 or arcs.dtype.kind not in "iu":
         raise InvalidInput(f"precedence_arcs must be an integer array of shape (E, 2); got {arcs.shape}")
     arcs = np.ascontiguousarray(arcs, dtype=np.int64)
+    lags = None
+    if arc_lag_periods is not None:
+        lags = np.asarray(arc_lag_periods)
+        if lags.size == 0:
+            lags = np.zeros(0, dtype=np.int64)
+        if lags.ndim != 1 or lags.dtype.kind not in "iu" or len(lags) != len(arcs):
+            raise InvalidInput(
+                f"arc_lag_periods must be an integer array of shape ({len(arcs)},); got {lags.shape} {lags.dtype}"
+            )
+        if lags.size and lags.min() < 0:
+            raise InvalidInput("arc_lag_periods must be >= 0")
+        lags = np.ascontiguousarray(lags, dtype=np.int64)
     needed, probs, allowed, t_arr, reals, dom = _inputs(
         n,
         s,
@@ -831,6 +850,7 @@ def schedule_stochastic(
         n,
         s,
         arcs,
+        lags,
         horizon,
         list(destinations),
         list(target_rows),

@@ -35,6 +35,10 @@ Two rules from the activity scheduler carry over, with arcs between stopes:
 | P5 | a secondary stope | each touching primary | mined at least `1 + cure` periods after the primary's fill |
 | P6 | the upper stope (overhand) or the lower one (underhand) | the other stope of a vertical pair | the same, with that stope's cure |
 
+`level_progression` takes one direction for the whole mine, or a sequence with one direction
+per row of `vertical_stope_arcs` when overhand and underhand blocks share the schedule. A
+sequence that sends one pair both ways makes a cycle, and the function raises `InvalidInput`.
+
 Without `primary_flags`, the function two-colours the shared faces and makes the least
 stope id of each group primary. Cure lags come in whole periods or in days; days
 convert with the shortest period and round up.

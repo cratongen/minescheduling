@@ -1037,3 +1037,92 @@ def test_provenance_echoes_every_parameter() -> None:
     ev = _fixed(case, res.period)
     assert ev.provenance["bz_rel_tol"] is None and ev.provenance["seed"] is None
     assert ev.provenance["chunk_blocks"] == 8192 and ev.provenance["scenarios"] == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------------------------
+# Lagged finish-to-start precedence (L09)
+
+
+def _lagged_ok(case: _Case, period: np.ndarray, lags: np.ndarray) -> bool:
+    for (i, j), lag in zip(case.arcs, lags, strict=True):
+        if period[i] >= 0 and (period[j] < 0 or period[i] < period[j] + 1 + lag):
+            return False
+    return True
+
+
+def _lagged_brute(case: _Case, lags: np.ndarray) -> float:
+    best = -np.inf
+    for combo in itertools.product(range(-1, case.T), repeat=case.n):
+        period = np.array(combo)
+        if _lagged_ok(case, period, lags):
+            best = max(best, _evaluate(case, period)["objective"])
+    return best
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_lagged_precedence_matches_brute_force(seed: int) -> None:
+    case = _Case(seed, n=5, t=3, s=3)
+    assert len(case.arcs) > 0
+    lags = np.random.default_rng(seed).integers(0, 2, size=len(case.arcs))
+    best = _lagged_brute(case, lags)
+    res = case.run(arc_lag_periods=lags)
+    assert res.method == "exact"
+    assert _close(res.objective, best, 1e-6)
+    assert _lagged_ok(case, np.asarray(res.period), lags)
+    assert res.lp_upper_bound >= best - 1e-6 * max(1.0, abs(best))
+    assert res.verify() <= 1e-9
+    assert res.provenance["lagged_precedence"] is True
+    heur = case.run(arc_lag_periods=lags, exact_threshold_unit_periods=0)
+    assert heur.method == "heuristic"
+    assert _lagged_ok(case, np.asarray(heur.period), lags)
+    assert _close(_evaluate(case, np.asarray(heur.period))["objective"], heur.objective)
+    assert heur.objective <= best + 1e-6 * max(1.0, abs(best))
+    # Plain arcs allow the same period, so the unlagged optimum is at least as good.
+    assert case.run().objective >= res.objective - 1e-6 * max(1.0, abs(best))
+
+
+def test_cure_lags_delay_a_stope_chain_by_hand() -> None:
+    """Stope 1 waits for stope 0 plus a 1-period cure, stope 2 for stope 1 plus none."""
+    tonnes = np.full((3, 2), 100.0)
+    cu = np.array([[1.0, 1.2], [1.1, 0.9], [1.3, 1.1]])
+    arcs = np.array([[1, 0], [2, 1]])
+    res = ms.schedule_stochastic(
+        3, 2, arcs, _horizon(5), _dests(), [], tonnes=tonnes, realizations={"cu": cu}, arc_lag_periods=[1, 0]
+    )
+    # Every stope pays, so each goes as early as its arcs allow: 0, then 0 + 1 + 1, then 2 + 1.
+    assert res.period.tolist() == [0, 2, 3]
+    short = ms.schedule_stochastic(
+        3, 2, arcs, _horizon(3), _dests(), [], tonnes=tonnes, realizations={"cu": cu}, arc_lag_periods=[1, 0]
+    )
+    assert short.period.tolist() == [0, 2, -1], "a stope whose chain ends past the horizon stays unmined"
+
+
+def test_lagged_schedule_balances_mass_and_metal() -> None:
+    case = _Case(14, n=12, t=4, s=5)
+    lags = np.ones(len(case.arcs), dtype=np.int64)
+    res = case.run(arc_lag_periods=lags, exact_threshold_unit_periods=0)
+    assert _lagged_ok(case, np.asarray(res.period), lags)
+    route = res.destination_by_scenario
+    for t in range(case.T):
+        at = res.period == t
+        np.testing.assert_allclose(res.mined_tonnes[t], case.tonnes[at].sum(axis=0), rtol=1e-12)
+        np.testing.assert_allclose(res.destination_tonnes[:, t].sum(axis=0), res.mined_tonnes[t], rtol=1e-12)
+        mill = at[:, None] & (route == 0)
+        np.testing.assert_allclose(
+            res.destination_metal[0, t], (case.tonnes * case.cu * mill).sum(axis=0), rtol=1e-12
+        )
+    mined = res.period >= 0
+    np.testing.assert_allclose(res.mined_tonnes.sum(axis=0), case.tonnes[mined].sum(axis=0), rtol=1e-12)
+    assert res.objective <= res.lp_upper_bound + 1e-7 * max(1.0, abs(res.lp_upper_bound))
+    assert res.verify() <= 1e-9
+
+
+def test_lagged_precedence_input_errors() -> None:
+    case = _Case(1, n=5, t=2, s=2)
+    e = len(case.arcs)
+    with pytest.raises(ms.InvalidInput, match="arc_lag_periods"):
+        case.run(arc_lag_periods=np.zeros(e + 1, dtype=np.int64))
+    with pytest.raises(ms.InvalidInput, match="arc_lag_periods"):
+        case.run(arc_lag_periods=-np.ones(e, dtype=np.int64))
+    with pytest.raises(ms.InvalidInput, match="arc_lag_periods"):
+        case.run(arc_lag_periods=np.zeros(e))
