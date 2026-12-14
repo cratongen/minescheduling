@@ -13,6 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator};
 
 use crate::inputs::{PyDestinationRule, PyHorizon};
+use crate::stockpile::PyStockpileSpec;
 use crate::{frozen, invalid, to_py};
 
 #[pyclass(module = "minescheduling", name = "TargetDeviationRow", frozen)]
@@ -414,6 +415,87 @@ impl PyStochasticSchedule {
         self.inner.seed
     }
 
+    #[getter]
+    fn attribute_names(&self) -> Vec<String> {
+        self.inner.attribute_names.clone()
+    }
+
+    #[getter]
+    fn stockpile_names(&self) -> Vec<String> {
+        self.inner.stockpile_names.clone()
+    }
+
+    #[getter]
+    fn bin_edges(&self) -> Vec<Vec<f64>> {
+        self.inner.bin_edges.clone()
+    }
+
+    #[getter]
+    fn max_bins(&self) -> usize {
+        self.inner.max_bins
+    }
+
+    #[getter]
+    fn stockpile_fraction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.stockpile_fraction.clone())
+    }
+
+    #[getter]
+    fn bin_inflow_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.bin_inflow_tonnes.clone())
+    }
+
+    #[getter]
+    fn bin_closing_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.bin_closing_tonnes.clone())
+    }
+
+    #[getter]
+    fn bin_reclaim_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.bin_reclaim_tonnes.clone())
+    }
+
+    #[getter]
+    fn bin_inflow_metal<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.bin_inflow_metal.clone())
+    }
+
+    #[getter]
+    fn bin_closing_metal<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.bin_closing_metal.clone())
+    }
+
+    #[getter]
+    fn v_bin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.v_bin.clone())
+    }
+
+    #[getter]
+    fn v_true<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.v_true.clone())
+    }
+
+    #[getter]
+    fn delta_v_bound<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.delta_v_bound.clone())
+    }
+
+    #[getter]
+    fn scenario_ids(&self) -> Vec<usize> {
+        self.inner.scenario_ids.clone()
+    }
+
+    #[getter]
+    fn scenario_warnings(&self) -> Vec<(usize, String, String)> {
+        self.inner.scenario_warnings.clone()
+    }
+
+    /// The provenance echo as a JSON object.
+    fn provenance_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.provenance)
+            .map_err(|e| invalid(format!("provenance to_json: {e}")))
+    }
+
     fn verify(&self) -> PyResult<f64> {
         self.inner.verify().map_err(to_py)
     }
@@ -533,7 +615,7 @@ impl ChunkedRealizationSource for CallbackSource {
 }
 
 #[pyfunction]
-#[pyo3(signature = (num_units, num_scenarios, arcs, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, chunk_blocks, bz_rel_tol, bz_max_iters, alpha_points, exact_threshold_unit_periods, node_limit, perturbations, max_memory_bytes, seed))]
+#[pyo3(signature = (num_units, num_scenarios, arcs, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, stockpiles, scenarios, scenario_warnings, chunk_blocks, bz_rel_tol, bz_max_iters, alpha_points, exact_threshold_unit_periods, node_limit, perturbations, max_memory_bytes, seed))]
 fn _schedule_stochastic(
     py: Python,
     num_units: usize,
@@ -551,6 +633,9 @@ fn _schedule_stochastic(
     period_cvar: Option<PyRef<PyPeriodCvarConfig>>,
     destination_stage: &str,
     domain_destinations: BTreeMap<i32, Vec<String>>,
+    stockpiles: Vec<PyRef<PyStockpileSpec>>,
+    scenarios: Option<Vec<usize>>,
+    scenario_warnings: Vec<(usize, String, String)>,
     chunk_blocks: usize,
     bz_rel_tol: f64,
     bz_max_iters: usize,
@@ -595,6 +680,7 @@ fn _schedule_stochastic(
     let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
     let rows: Vec<_> = target_rows.iter().map(|r| r.inner.clone()).collect();
     let cvar = period_cvar.map(|c| c.inner.clone());
+    let piles: Vec<_> = stockpiles.iter().map(|p| p.inner.clone()).collect();
     let probs = scenario_probabilities;
     let run = |source: &dyn ChunkedRealizationSource| {
         schedule_stochastic(
@@ -604,9 +690,12 @@ fn _schedule_stochastic(
             &horizon,
             &dests,
             &rows,
+            &piles,
             cvar.clone(),
             stage,
             &domain_destinations,
+            scenarios.as_deref(),
+            &scenario_warnings,
             &settings,
         )
     };

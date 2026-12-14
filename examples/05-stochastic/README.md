@@ -3,8 +3,10 @@
 This example schedules a section of 5 benches by 10 blocks over four years against 20 copper
 realizations. It holds one period per block across all realizations, routes each realization
 on its own, penalizes misses of the mining, milling and head-grade targets, and adds 0.3 times
-the lower-tail CVaR of period cash flow. The asserts check precedence, the mass balance in every
-period and realization, and the report.
+the lower-tail CVaR of period cash flow. A second run adds a low-grade stockpile on the first 10
+realizations and carries a validation warning on realization 3. The asserts check precedence,
+the mass balance in every period and realization with and without the stockpile, the bound on
+the binned stockpile value, and the report.
 
 Run it from a built clone ([Install](../../install.md)):
 
@@ -28,11 +30,21 @@ period 0: expected cash flow     -65328, CVaR    -214933, mill tonnes 9000 to 13
 period 1: expected cash flow     173455, CVaR      92778, mill tonnes 12000 to 14000
 period 2: expected cash flow     232463, CVaR     203541, mill tonnes 12000 to 13000
 period 3: expected cash flow     210027, CVaR     178744, mill tonnes 9000 to 9000
+stockpile bin edges: [0.3   0.42  0.554 0.699]
+period 0: into stockpile    2686 t, reclaimed       0 t
+period 1: into stockpile       0 t, reclaimed     200 t
+period 2: into stockpile     100 t, reclaimed     586 t
+period 3: into stockpile       0 t, reclaimed    2000 t
+binned value 607528, true mixed value 611661, mean bound 37521
+scenario warnings: [(3, 'variogram_misfit', 'realization 3 misses the model variogram at short lags')]
 ```
 
 The schedule mines all 50 blocks. Mill tonnes vary between realizations in the first three
 years because routing adapts to each realization's grades. The first year mines the top bench, the
-poorest, and has a negative expected cash flow. The guide page is
+poorest, and has a negative expected cash flow. With the stockpile, the first year sends low-grade
+ore to the pile, which lifts its head grade toward the 0.45 target, and the last year reclaims
+2000 t on average. Valued at the perfectly mixed grades, the stockpile plan earns more than its
+binned value, by less than the bound. The guide page is
 [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
 ## The script

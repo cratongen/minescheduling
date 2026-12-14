@@ -14,10 +14,14 @@ mod exact;
 pub mod model;
 pub mod schedule;
 mod search;
+mod stockpile;
 pub mod store;
 
 pub use model::{DestinationStage, PeriodCvar, TargetKind, TargetRow};
 pub use schedule::{
-    StochasticSchedule, StochasticSettings, evaluate_fixed_schedule, schedule_stochastic,
+    Provenance, StochasticSchedule, StochasticSettings, evaluate_fixed_schedule,
+    schedule_stochastic,
 };
-pub use store::{ChunkedRealizationSource, DenseRealizations, RealizationChunkView, stream};
+pub use store::{
+    ChunkedRealizationSource, DenseRealizations, RealizationChunkView, ScenarioSubset, stream,
+};

@@ -126,6 +126,63 @@ have shape `(T, S)`; `period_cvar` and `period_var` have shape `(T,)`. `warnings
 a tail of fewer than 5 scenarios (`alpha * S < 5`) and a decomposition stopped at
 `bz_max_iters`. The result supports `to_json`/`from_json` and pickling.
 
+## Stockpiles
+
+Pass `stockpiles=[ms.StockpileSpec(...)]` to hold low-grade ore for later periods in each
+realization. The bin edges are global: `bin_edges` when you give them, or else edges that
+`edge_method` picks from every eligible grade of every realization, weighted by probability
+times tonnes. In realization `s`, a mined unit joins the bin that holds its binning grade, in
+the first listed stockpile whose `[min_grade, max_grade]` window holds it and whose reclaim
+destinations its domain allows. A unit can therefore sit in different bins in different
+realizations.
+
+The scheduler fixes the periods first, without the stockpiles. Then, for each realization, an
+LP chooses `stockpile_fraction[k, j, t, s]`, the share of the members of bin `j` mined in
+period `t` that go to stockpile `k` instead of their destination, and the tonnes reclaimed
+from each bin to each reclaim destination. It maximizes that realization's cash flow net of the
+target penalties, under the closing inventory `c[t] = c[t-1] + inflow[t] - reclaim[t] >= 0`
+and `max_capacity_tonnes`. Diverted tonnes pay the mining cost of the first reclaim
+destination, closing inventory pays `holding_cost_per_t`, and reclaimed tonnes pay
+`reclaim_cost_per_t` plus the processing cost.
+
+Reclaimed material enters the value and the target rows at a conservative edge of its bin, the
+lowest or highest grade of the bin's mined members in that realization. Perfect mixing keeps
+the true reclaimed grade between those two, so for every realization
+
+$$0 \le V_{\text{true}} - V_{\text{bin}} \le \Delta V$$
+
+with `v_bin`, `v_true_of_binned_plan`, and `delta_v_bound` of shape `(S,)`, and
+`mean_delta_v_bound` their probability-weighted mean. The cash flows, surplus, and shortfall
+of the result are priced at the edges. `destination_tonnes` and `destination_metal` count
+what reaches each destination, reclaim included at the mixed grade, and `bin_inflow_tonnes`,
+`bin_reclaim_tonnes`, `bin_closing_tonnes`, `bin_inflow_metal`, and `bin_closing_metal` give
+the flows per bin, period, and realization. `verify()` checks the mass balance with the
+stockpiles and the bound above.
+
+The decomposition does not price the stockpiles, so a result with stockpiles has no LP bound
+(`lp_upper_bound` is NaN) and carries a `stockpile_recourse` warning. Stockpiles need
+`destination_stage` `"recourse"` or `"both"`, and no CVaR floor. With a CVaR weight, each
+realization's LP still maximizes its own cash flow; the CVaR is then measured on the result.
+
+## Scenario subsets, warnings, and provenance
+
+`scenarios=[4, 1]` runs on those realizations of the input, in that order.
+`scenario_probabilities` keeps one entry per input realization and must sum to 1; the run
+renormalizes the chosen ones. `scenario_ids` on the result maps each result column back to
+its input index.
+
+`scenario_warnings` takes `(scenario, code, message)` tuples, for example the validation
+warnings a geostatistical store attached to its realizations. They never stop a run. The
+result's `scenario_warnings` keeps those of the realizations it used, with their input
+indices, so a run on a subset carries only that subset's warnings. `warnings` stays the list of
+`(period or -1, code, message)` notes from the run itself.
+
+`provenance` is a dict of every parameter as applied: the input and used scenarios, the
+renormalized probabilities, the horizon, destinations, target rows, stockpiles, CVaR settings,
+the domain map, and every search setting (`chunk_blocks`, `bz_rel_tol`, `bz_max_iters`,
+`alpha_points`, `exact_threshold_unit_periods`, `node_limit`, `perturbations`,
+`max_memory_bytes`, `seed`). It survives `to_json`/`from_json` and pickling.
+
 ## Evaluating a fixed schedule
 
 `evaluate_fixed_schedule` takes a period per unit and the realization inputs of
@@ -145,8 +202,9 @@ wait-and-see value with its cross-evaluation matrix (Froyland et al., AASMP ch. 
 
 ## Limits
 
-- Stockpiles and lagged underground precedence are not part of this scheduler. Units
-  follow plain precedence arcs.
+- The periods ignore the stockpiles, which only adapt the second stage. Lagged underground
+  precedence is not part of this scheduler; units follow plain precedence arcs.
+- `evaluate_fixed_schedule` and `summarize_period_schedule` do not take stockpiles.
 - Above the exact threshold, the move search can stop well below the optimum. On the
   example instance with the exact path forced, branch and bound found an objective
   about 30% higher than the move search. Check `gap_rel`.

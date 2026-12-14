@@ -10,6 +10,7 @@ publish = true
 
 [dependencies]
 minescheduling-core.workspace = true
+minescheduling-openpit.workspace = true
 mineplanning-core.workspace = true
 mineplanning-solver.workspace = true
 rayon.workspace = true

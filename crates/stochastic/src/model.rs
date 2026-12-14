@@ -7,6 +7,7 @@ use minescheduling_core::economics::check_destinations;
 use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError};
 use serde::{Deserialize, Serialize};
 
+use crate::stockpile::Pile;
 use crate::store::RealizationChunkView;
 
 pub(crate) fn invalid(m: impl Into<String>) -> SchedulingError {
@@ -313,6 +314,12 @@ pub(crate) struct Model {
     pub floor: Vec<Option<f64>>,
     /// True when the LP carries the Rockafellar-Uryasev rows.
     pub cvar_rows: bool,
+    /// Number of realization attributes.
+    pub nq: usize,
+    pub attribute_names: Vec<String>,
+    pub piles: Vec<Pile>,
+    /// Most bins of any pile.
+    pub jmax: usize,
 }
 
 /// Offsets of a unit's coefficient record (`K` floats).
@@ -506,6 +513,10 @@ impl Model {
             alpha,
             floor,
             cvar_rows,
+            nq: attribute_names.len(),
+            attribute_names: attribute_names.to_vec(),
+            piles: Vec::new(),
+            jmax: 0,
         })
     }
 
@@ -516,7 +527,11 @@ impl Model {
         }
     }
 
-    fn mask<'a>(&'a self, view: &RealizationChunkView<'_>, idx: usize) -> Option<&'a [bool]> {
+    pub(crate) fn mask<'a>(
+        &'a self,
+        view: &RealizationChunkView<'_>,
+        idx: usize,
+    ) -> Option<&'a [bool]> {
         let code = view.domains?[idx];
         self.allowed.get(&code).map(Vec::as_slice)
     }

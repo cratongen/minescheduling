@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
@@ -85,8 +86,11 @@ def _codes(values: Any, what: str) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.int32)
 
 
-def _needed(destinations: Sequence[Any], target_rows: Sequence[Any]) -> list[str]:
+def _needed(
+    destinations: Sequence[Any], target_rows: Sequence[Any], stockpiles: Sequence[Any] = ()
+) -> list[str]:
     names = [d.metal_attribute for d in destinations if d.metal_attribute is not None]
+    names += [p.binning_attribute for p in stockpiles]
     for r in target_rows:
         if r.kind.startswith("metal:"):
             names.append(r.kind.split(":", 1)[1])
@@ -131,8 +135,14 @@ class StochasticScheduleResult:
     The object is protocol kind ``table`` with one row per period and scenario: ``period``,
     ``scenario``, ``probability``, ``cash_flow`` (discounted, net of the risk-discounted
     deviation penalties), ``mined_tonnes``, ``<destination>_tonnes``,
-    ``<destination>_metal`` for processing destinations, and per target row its measured
-    quantity (head grade for grade rows), ``<row>_surplus``, and ``<row>_shortfall``.
+    ``<destination>_metal`` for processing destinations, per target row its measured
+    quantity (head grade for grade rows), ``<row>_surplus``, and ``<row>_shortfall``, and per
+    stockpile ``<stockpile>_inflow_tonnes`` and ``<stockpile>_closing_tonnes``.
+
+    With stockpiles, ``destination_tonnes`` and ``destination_metal`` hold what reaches each
+    destination (direct feed less the diverted share, plus the reclaim at the mixed grade), the
+    row quantities are measured at the mixed grades, and the surplus, shortfall, and cash flows
+    are priced at the conservative bin edges.
     """
 
     __slots__ = ("_inner",)
@@ -363,11 +373,109 @@ class StochasticScheduleResult:
     def seed(self) -> int:
         return self._inner.seed
 
+    @property
+    def scenario_ids(self) -> np.ndarray:
+        """Input index of each scenario of the result, shape (S,); ``0..S`` without ``scenarios``."""
+        return np.asarray(self._inner.scenario_ids, dtype=np.int64)
+
+    @property
+    def scenario_warnings(self) -> list[tuple[int, str, str]]:
+        """``(input scenario index, code, message)`` validation warnings of the scenarios used."""
+        return self._inner.scenario_warnings
+
+    @property
+    def provenance(self) -> dict[str, Any]:
+        """Every parameter of the run as applied, a JSON-compatible dict.
+
+        Keys: ``num_units``, ``num_scenarios`` (of the input), ``scenarios`` (input indices used),
+        ``scenario_probabilities`` (renormalized on them), ``attribute_names``,
+        ``num_precedence_arcs``, ``horizon``, ``destinations``, ``target_rows``, ``stockpiles``,
+        ``period_cvar``, ``destination_stage``, ``domain_destinations``, ``chunk_blocks``,
+        ``max_memory_bytes``, ``bz_rel_tol``, ``bz_max_iters``, ``alpha_points``,
+        ``exact_threshold_unit_periods``, ``node_limit``, ``perturbations``, and ``seed``. The
+        search settings are None for an evaluated schedule.
+        """
+        return json.loads(self._inner.provenance_json())
+
+    @property
+    def attribute_names(self) -> list[str]:
+        """Realization attributes, the Q axis of ``bin_inflow_metal`` and ``bin_closing_metal``."""
+        return self._inner.attribute_names
+
+    @property
+    def stockpile_names(self) -> list[str]:
+        return self._inner.stockpile_names
+
+    @property
+    def bin_edges(self) -> list[np.ndarray]:
+        """Global bin edges of each stockpile, shared by every scenario; empty when no grade was eligible."""
+        return [np.asarray(e, dtype=np.float64) for e in self._inner.bin_edges]
+
+    def _bins(self, flat: np.ndarray, *mid: int) -> np.ndarray:
+        k, j = len(self.stockpile_names), self._inner.max_bins
+        return flat.reshape(k, j, *mid, self.num_periods, self.num_scenarios)
+
+    @property
+    def stockpile_fraction(self) -> np.ndarray:
+        """Share of the members of each bin mined in a period that enter the stockpile instead of
+        their destination, shape (K, J, T, S)."""
+        return self._bins(self._inner.stockpile_fraction)
+
+    @property
+    def bin_inflow_tonnes(self) -> np.ndarray:
+        """Tonnes entering each bin, shape (K, J, T, S)."""
+        return self._bins(self._inner.bin_inflow_tonnes)
+
+    @property
+    def bin_reclaim_tonnes(self) -> np.ndarray:
+        """Tonnes reclaimed from each bin to each destination, shape (K, J, D, T, S)."""
+        return self._bins(self._inner.bin_reclaim_tonnes, len(self.destination_names))
+
+    @property
+    def bin_closing_tonnes(self) -> np.ndarray:
+        """Closing inventory of each bin, shape (K, J, T, S)."""
+        return self._bins(self._inner.bin_closing_tonnes)
+
+    @property
+    def bin_inflow_metal(self) -> np.ndarray:
+        """Attribute mass (tonnes times grade) entering each bin, shape (K, J, Q, T, S)."""
+        return self._bins(self._inner.bin_inflow_metal, len(self.attribute_names))
+
+    @property
+    def bin_closing_metal(self) -> np.ndarray:
+        """Attribute mass of each bin's closing inventory under perfect mixing, shape (K, J, Q, T, S)."""
+        return self._bins(self._inner.bin_closing_metal, len(self.attribute_names))
+
+    @property
+    def v_bin(self) -> np.ndarray:
+        """Per scenario, the cash flow summed over the periods with reclaim valued at the
+        conservative bin edges (the value the schedule reports), shape (S,)."""
+        return self._inner.v_bin
+
+    @property
+    def v_true_of_binned_plan(self) -> np.ndarray:
+        """Per scenario, the same plan valued at the perfectly mixed reclaimed grades, shape (S,)."""
+        return self._inner.v_true
+
+    @property
+    def delta_v_bound(self) -> np.ndarray:
+        """Per scenario, the bound ``0 <= v_true_of_binned_plan - v_bin <= delta_v_bound``, shape (S,);
+        0 without stockpiles."""
+        return self._inner.delta_v_bound
+
+    @property
+    def mean_delta_v_bound(self) -> float:
+        """``delta_v_bound`` weighted by the scenario probabilities."""
+        return float(self.delta_v_bound @ self.scenario_probabilities)
+
     def verify(self) -> float:
         """Recheck the report; returns the largest relative residual.
 
-        Routed tonnes must close on mined tonnes in every period and scenario, the period
-        terms must add up to the objective, and the objective must not exceed the LP bound.
+        Routed tonnes must close on mined tonnes less the stockpile inflow plus the reclaim in
+        every period and scenario, every bin must close at its opening plus inflow minus reclaim
+        and never fall below zero, each scenario's periods must add up to its ``v_bin`` with
+        ``0 <= v_true_of_binned_plan - v_bin <= delta_v_bound``, the period terms must add up to
+        the objective, and the objective must not exceed the LP bound.
 
         Raises
         ------
@@ -397,6 +505,11 @@ class StochasticScheduleResult:
             cols[f"{name}_shortfall"] = self.shortfall(name).reshape(-1)
         units = {"mined_tonnes": "t"}
         units.update({f"{name}_tonnes": "t" for name in self.destination_names})
+        inflow, closing = self.bin_inflow_tonnes, self.bin_closing_tonnes
+        for k, name in enumerate(self.stockpile_names):
+            for what, x in (("inflow", inflow), ("closing", closing)):
+                cols[f"{name}_{what}_tonnes"] = x[k].sum(axis=0).reshape(-1)
+                units[f"{name}_{what}_tonnes"] = "t"
         return Table(cols, units=units)
 
     def __minetypes__(self) -> dict[str, Any]:
@@ -451,9 +564,10 @@ def _inputs(
     domain_destinations: Mapping[int, Sequence[str]] | None,
     chunk_supplier: Any,
     scenario_probabilities: Any,
+    stockpiles: Sequence[Any] = (),
 ) -> tuple[Any, ...]:
     """The realization arguments of the Rust call, checked and converted."""
-    needed = _needed(destinations, target_rows)
+    needed = _needed(destinations, target_rows, stockpiles)
     probs = (
         None if scenario_probabilities is None else _floats(scenario_probabilities, "scenario_probabilities")
     )
@@ -524,6 +638,9 @@ def schedule_stochastic(
     domain_destinations: Mapping[int, Sequence[str]] | None = None,
     chunk_supplier: Callable[[], Iterable[RealizationChunk]] | None = None,
     scenario_probabilities: Any = None,
+    stockpiles: Sequence[_ext.StockpileSpec] = (),
+    scenarios: Sequence[int] | None = None,
+    scenario_warnings: Sequence[tuple[int, str, str]] = (),
     period_cvar: _ext.PeriodCvarConfig | None = None,
     destination_stage: str = "recourse",
     chunk_blocks: int = 8192,
@@ -593,6 +710,24 @@ def schedule_stochastic(
     scenario_probabilities
         Probabilities of the S realizations, each > 0, summing to 1 within 1e-9. None gives
         ``1 / S`` each.
+    stockpiles
+        Grade-binned stockpiles (:class:`StockpileSpec`) as second-stage recourse. Their bin edges
+        are global: ``bin_edges``, or edges chosen by ``edge_method`` from every eligible grade of
+        every realization, weighted by probability times tonnes. In each realization a mined unit
+        joins the bin that holds its grade, in the first stockpile whose grade window holds it and
+        whose reclaim destinations its domain allows. The first stage is scheduled without the
+        stockpiles. Then, per realization, an LP sends a share of each bin's members mined in a
+        period to the stockpile and reclaims it to the reclaim destinations, maximizing that
+        realization's cash flow; reclaim is valued at the conservative bin edges. The result
+        then has no LP bound. Needs ``destination_stage`` ``"recourse"`` or ``"both"`` and no CVaR
+        floor.
+    scenarios
+        Input indices of the realizations to run on, in the order of the result. The
+        probabilities, checked over all S, are renormalized on them.
+    scenario_warnings
+        ``(scenario, code, message)`` validation warnings of the input realizations, for example
+        from a geostatistical store. The result's ``scenario_warnings`` keeps those of the
+        realizations it used. Warnings never stop a run.
     period_cvar
         Weight, tail probability, and optional floors of the period cash-flow CVaR.
     destination_stage
@@ -626,9 +761,13 @@ def schedule_stochastic(
     ------
     InvalidInput
         Bad arrays, a non-finite realization (the message names the unit and scenario),
-        probabilities that do not sum to 1, cyclic precedence, or a memory budget too small.
+        probabilities that do not sum to 1, cyclic precedence, a memory budget too small, a
+        repeated or out-of-range scenario index, a warning naming an unknown scenario, or
+        stockpiles that reclaim to waste, repeat a name, or come with first-stage destinations
+        or a CVaR floor.
     MissingColumn
-        A destination or target row reads an attribute that is not among the realizations.
+        A destination, target row, or stockpile reads an attribute that is not among the
+        realizations.
     InfeasibleSchedule
         No schedule found meets a CVaR floor.
 
@@ -669,7 +808,20 @@ def schedule_stochastic(
         domain_destinations,
         chunk_supplier,
         scenario_probabilities,
+        stockpiles,
     )
+    keep = None
+    if scenarios is not None:
+        idx = np.asarray(scenarios)
+        if idx.ndim != 1 or (idx.size and idx.dtype.kind not in "iu") or (idx.size and idx.min() < 0):
+            raise InvalidInput(f"scenarios must be non-negative integer indices; got {scenarios!r}")
+        keep = [int(k) for k in idx]
+    try:
+        warns = [(int(k), str(code), str(msg)) for k, code, msg in scenario_warnings]
+    except (TypeError, ValueError) as err:
+        raise InvalidInput("scenario_warnings must be (scenario, code, message) tuples") from err
+    if any(k < 0 for k, _, _ in warns):
+        raise InvalidInput("scenario_warnings name a negative scenario index")
     inner = _ext._schedule_stochastic(
         n,
         s,
@@ -686,6 +838,9 @@ def schedule_stochastic(
         period_cvar,
         destination_stage,
         allowed,
+        list(stockpiles),
+        keep,
+        warns,
         int(chunk_blocks),
         float(bz_rel_tol),
         int(bz_max_iters),

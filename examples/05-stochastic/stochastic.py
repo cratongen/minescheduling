@@ -84,3 +84,56 @@ assert res.verify() <= 1e-9
 assert res.objective <= res.lp_upper_bound + 1e-6 * abs(res.lp_upper_bound)
 assert np.all(res.recourse_value >= res.first_stage_value - 1e-9)
 assert res.value_of_recourse_information >= 0.0
+
+# The same section with a low-grade stockpile, on the first 10 realizations only. In each
+# realization, ore that would overfill the mill in one year can wait in the stockpile for a
+# year with room. A geostatistical check flagged realization 3; the warning follows it.
+pile = ms.StockpileSpec(
+    "low_grade",
+    "cu",
+    num_bins=3,
+    min_grade=0.3,
+    max_grade=0.7,
+    max_capacity_tonnes=6000.0,
+    reclaim_cost_per_t=0.6,
+)
+flagged = [(3, "variogram_misfit", "realization 3 misses the model variogram at short lags")]
+sp = ms.schedule_stochastic(
+    n,
+    S,
+    arcs,
+    horizon,
+    destinations,
+    targets,
+    tonnes=tonnes,
+    realizations={"cu": cu},
+    stockpiles=[pile],
+    scenarios=list(range(10)),
+    scenario_warnings=flagged,
+    period_cvar=cvar,
+    exact_threshold_unit_periods=0,
+    seed=42,
+)
+print("stockpile bin edges:", np.round(sp.bin_edges[0], 3))
+mean = sp.scenario_probabilities
+for t in range(T):
+    print(
+        f"period {t}: into stockpile {sp.bin_inflow_tonnes[0, :, t].sum(axis=0) @ mean:>7.0f} t,"
+        f" reclaimed {sp.bin_reclaim_tonnes[0, :, :, t].sum(axis=(0, 1)) @ mean:>7.0f} t"
+    )
+print(
+    f"binned value {sp.v_bin @ mean:.0f}, true mixed value {sp.v_true_of_binned_plan @ mean:.0f},"
+    f" mean bound {sp.mean_delta_v_bound:.0f}"
+)
+print("scenario warnings:", sp.scenario_warnings)
+
+# Per realization: mined tonnes reach a destination or the stockpile, and mixing can only
+# lift the binned value, by at most the bound.
+for t in range(T):
+    mined = tonnes[sp.period == t].sum()
+    held = sp.bin_inflow_tonnes[0, :, t].sum(axis=0) - sp.bin_reclaim_tonnes[0, :, :, t].sum(axis=(0, 1))
+    assert np.allclose(sp.destination_tonnes[:, t].sum(axis=0) + held, mined)
+gap = sp.v_true_of_binned_plan - sp.v_bin
+assert np.all(gap >= -1e-6) and np.all(gap <= sp.delta_v_bound + 1e-6)
+assert sp.verify() <= 1e-9
+assert sp.scenario_warnings == flagged and sp.provenance["scenarios"] == list(range(10))

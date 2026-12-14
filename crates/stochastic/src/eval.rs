@@ -101,7 +101,29 @@ impl Model {
             ev.add(self.probs[sc] * value);
             pen.add(self.probs[sc] * penalty);
         }
-        let (ev, pen) = (ev.total(), pen.total());
+        self.finish(t, ev.total(), pen.total(), cf)
+    }
+
+    /// Period terms from the discounted value and the risk-discounted penalty of each
+    /// scenario, with the cash flows written to `cf`.
+    pub fn period_terms(
+        &self,
+        t: usize,
+        value: &[f64],
+        penalty: &[f64],
+        cf: &mut [f64],
+    ) -> PeriodEval {
+        let mut ev = NeumaierSum::new();
+        let mut pen = NeumaierSum::new();
+        for sc in 0..self.s {
+            cf[sc] = value[sc] - penalty[sc];
+            ev.add(self.probs[sc] * value[sc]);
+            pen.add(self.probs[sc] * penalty[sc]);
+        }
+        self.finish(t, ev.total(), pen.total(), cf)
+    }
+
+    fn finish(&self, t: usize, ev: f64, pen: f64, cf: &[f64]) -> PeriodEval {
         let mut out = PeriodEval {
             expected_value: ev,
             expected_penalty: pen,

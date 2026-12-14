@@ -19,7 +19,9 @@ use crate::eval::{PeriodEval, total};
 use crate::exact;
 use crate::model::{DestinationStage, Measure, Model, PeriodCvar, TargetRow, invalid};
 use crate::search::{State, aggregate, improve};
-use crate::store::{ChunkedRealizationSource, stream};
+use crate::stockpile::{self, BinSums, Pile, plan_scenario};
+use crate::store::{ChunkedRealizationSource, ScenarioSubset, stream};
+use minescheduling_openpit::stockpile::{StockpileSpec, bin_edges};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StochasticSettings {
@@ -106,6 +108,64 @@ pub struct StochasticSchedule {
     pub mip_status: Option<String>,
     pub toposort_threshold: Option<f64>,
     pub seed: u64,
+    /// Realization attributes, the `Q` axis of the stockpile metal arrays.
+    pub attribute_names: Vec<String>,
+    pub stockpile_names: Vec<String>,
+    /// Global bin edges of each stockpile; empty when no grade was eligible.
+    pub bin_edges: Vec<Vec<f64>>,
+    pub max_bins: usize,
+    /// Share of the members of bin `j` of stockpile `k` mined in period `t` that enter the
+    /// stockpile in scenario `s`, at `((k J + j) T + t) S + s`, as are the bin inflow and
+    /// closing tonnes.
+    pub stockpile_fraction: Vec<f64>,
+    pub bin_inflow_tonnes: Vec<f64>,
+    pub bin_closing_tonnes: Vec<f64>,
+    /// Reclaim to destination `d` at `(((k J + j) D + d) T + t) S + s`.
+    pub bin_reclaim_tonnes: Vec<f64>,
+    /// Attribute mass at `(((k J + j) Q + q) T + t) S + s`, perfectly mixed within each bin.
+    pub bin_inflow_metal: Vec<f64>,
+    pub bin_closing_metal: Vec<f64>,
+    /// Per scenario: the cash flow summed over the periods with reclaim valued at the
+    /// conservative bin edges, the same at the true mixed grades, and the bound
+    /// `0 <= v_true - v_bin <= delta_v_bound`. Without stockpiles `v_true == v_bin`.
+    pub v_bin: Vec<f64>,
+    pub v_true: Vec<f64>,
+    pub delta_v_bound: Vec<f64>,
+    /// Input index of each scenario of the result.
+    pub scenario_ids: Vec<usize>,
+    /// `(input scenario index, code, message)` of the validation warnings of the scenarios used.
+    pub scenario_warnings: Vec<(usize, String, String)>,
+    pub provenance: Provenance,
+}
+
+/// Every parameter of a run as it was applied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub num_units: usize,
+    /// Scenarios of the input, before `scenarios` picks a subset.
+    pub num_scenarios: usize,
+    pub scenarios: Vec<usize>,
+    /// Probabilities of the scenarios used, renormalized to sum to 1.
+    pub scenario_probabilities: Vec<f64>,
+    pub attribute_names: Vec<String>,
+    pub num_precedence_arcs: usize,
+    pub horizon: Horizon,
+    pub destinations: Vec<DestinationRule>,
+    pub target_rows: Vec<TargetRow>,
+    pub stockpiles: Vec<StockpileSpec>,
+    pub period_cvar: Option<PeriodCvar>,
+    pub destination_stage: DestinationStage,
+    pub domain_destinations: BTreeMap<i32, Vec<String>>,
+    pub chunk_blocks: usize,
+    pub max_memory_bytes: Option<u64>,
+    /// The search settings; None for a schedule evaluated by `evaluate_fixed_schedule`.
+    pub bz_rel_tol: Option<f64>,
+    pub bz_max_iters: Option<usize>,
+    pub alpha_points: Option<Vec<f64>>,
+    pub exact_threshold_unit_periods: Option<usize>,
+    pub node_limit: Option<u64>,
+    pub perturbations: Option<usize>,
+    pub seed: Option<u64>,
 }
 
 impl StochasticSchedule {
@@ -132,21 +192,59 @@ impl StochasticSchedule {
         serde_json::from_str(text).map_err(|e| invalid(format!("schedule from_json: {e}")))
     }
 
-    /// Rechecks the report: routed tonnes close on mined tonnes in every period and
-    /// scenario, the period terms add up to the objective, and the objective does not
-    /// exceed the LP bound when there is one. Returns the largest relative residual.
+    /// Rechecks the report: routed tonnes close on mined tonnes less the stockpile inflow plus
+    /// the reclaim in every period and scenario, every bin closes at its opening plus inflow
+    /// minus reclaim and never below zero, each scenario's periods add up to its `v_bin` with
+    /// `0 <= v_true - v_bin <= delta_v_bound`, the period terms add up to the objective, and
+    /// the objective does not exceed the LP bound when there is one. Returns the largest
+    /// relative residual.
     pub fn verify(&self) -> Result<f64> {
         let (tt, s) = (self.num_periods(), self.num_scenarios);
         let nd = self.destination_names.len();
+        let nkj = self.stockpile_names.len() * self.max_bins;
         let mut worst: f64 = 0.0;
         for t in 0..tt {
             for sc in 0..s {
                 let mined = self.mined_tonnes[t * s + sc];
+                let mut held = 0.0;
+                for kj in 0..nkj {
+                    held += self.bin_inflow_tonnes[(kj * tt + t) * s + sc];
+                    for d in 0..nd {
+                        held -= self.bin_reclaim_tonnes[((kj * nd + d) * tt + t) * s + sc];
+                    }
+                }
                 let routed: f64 = (0..nd)
                     .map(|d| self.destination_tonnes[(d * tt + t) * s + sc])
                     .sum();
-                worst = worst.max((routed - mined).abs() / mined.abs().max(1.0));
+                worst = worst.max((routed - (mined - held)).abs() / mined.abs().max(1.0));
             }
+        }
+        for kj in 0..nkj {
+            for sc in 0..s {
+                let mut open = 0.0;
+                for t in 0..tt {
+                    let i = (kj * tt + t) * s + sc;
+                    let out: f64 = (0..nd)
+                        .map(|d| self.bin_reclaim_tonnes[((kj * nd + d) * tt + t) * s + sc])
+                        .sum();
+                    let avail = open + self.bin_inflow_tonnes[i];
+                    let close = self.bin_closing_tonnes[i];
+                    let scale = avail.max(1.0);
+                    worst = worst
+                        .max((close - (avail - out)).abs() / scale)
+                        .max(-close / scale);
+                    open = close;
+                }
+            }
+        }
+        for sc in 0..s {
+            let sum: f64 = (0..tt).map(|t| self.period_cash_flow[t * s + sc]).sum();
+            let scale = self.v_bin[sc].abs().max(1.0);
+            let gap = self.v_true[sc] - self.v_bin[sc];
+            worst = worst
+                .max((sum - self.v_bin[sc]).abs() / scale)
+                .max(-gap / scale)
+                .max((gap - self.delta_v_bound[sc]) / scale);
         }
         let sum: f64 = self.period_objective.iter().sum();
         worst = worst.max((sum - self.objective).abs() / self.objective.abs().max(1.0));
@@ -284,7 +382,12 @@ fn estimate_bytes(m: &Model, arcs: usize, chunk: usize, time_expanded: bool) -> 
     } else {
         0
     };
-    graph + chunk.min(m.n) as u64 * (k * 8 + s * 4) + n * s * 4 + n * 32 + report
+    // Stockpiles: the pooled grades of default bin edges, then the bin sums and flows.
+    let pooled = m.piles.iter().filter(|p| p.default_edges).count() as u64 * n * s * 16;
+    let (nd, nq) = (m.dests.len() as u64, m.nq as u64);
+    let nkj = m.piles.len() as u64 * m.piles.iter().map(Pile::max_bins).max().unwrap_or(0) as u64;
+    let piles = nkj * tt * s * (2 * (2 + 2 * m.nr as u64 + 2 * nd + nq) + 6 + nd + 2 * nq) * 8;
+    graph + chunk.min(m.n) as u64 * (k * 8 + s * 4) + n * s * 4 + n * 32 + report + pooled + piles
 }
 
 pub(crate) struct Prepared {
@@ -306,6 +409,7 @@ pub(crate) fn prepare(
     horizon: &Horizon,
     dests: &[DestinationRule],
     rows: &[TargetRow],
+    stockpiles: &[StockpileSpec],
     period_cvar: Option<PeriodCvar>,
     stage: DestinationStage,
     domain_destinations: &BTreeMap<i32, Vec<String>>,
@@ -340,6 +444,19 @@ pub(crate) fn prepare(
         stage,
         domain_destinations,
     )?;
+    m.piles = stockpile::compile(stockpiles, dests, &m.dest_attr, &names)?;
+    if !m.piles.is_empty() {
+        if stage == DestinationStage::FirstStage {
+            return Err(invalid(
+                "stockpiles take each realization's grades, so they need destination_stage \"recourse\" or \"both\"",
+            ));
+        }
+        if m.floor.iter().any(Option::is_some) {
+            return Err(invalid(
+                "CVaR floors are not supported with stockpiles; use the CVaR weight",
+            ));
+        }
+    }
     let chunk = settings.chunk_units;
     ensure_budget(
         estimate_bytes(&m, arcs.len(), chunk, time_expanded),
@@ -357,6 +474,8 @@ pub(crate) fn prepare(
     let mut vneg = NeumaierSum::new();
     let mut dmax_up = vec![0.0; nr * tt];
     let mut dmax_lo = vec![0.0; nr * tt];
+    // Eligible grades and their weights, probability times tonnes, for default bin edges.
+    let mut pooled: Vec<(Vec<f64>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); m.piles.len()];
     {
         let mut coef = Vec::new();
         let mut dest = Vec::new();
@@ -364,6 +483,17 @@ pub(crate) fn prepare(
             m.validate_chunk(&view, &names)?;
             m.chunk(&view, &mut coef, &mut dest);
             for u in 0..view.num_units {
+                for (k, p) in m.piles.iter().enumerate() {
+                    if !p.default_edges {
+                        continue;
+                    }
+                    for sc in 0..s {
+                        if m.eligible(k, &view, u, sc) {
+                            pooled[k].0.push(view.attributes[p.q][u * s + sc]);
+                            pooled[k].1.push(m.probs[sc] * view.tonnes(u, sc));
+                        }
+                    }
+                }
                 let rec = &coef[u * k..(u + 1) * k];
                 ev[view.first_unit + u] = rec[lay.ev()];
                 let v = &rec[lay.v()..lay.v() + s];
@@ -386,6 +516,12 @@ pub(crate) fn prepare(
             Ok(())
         })?;
     }
+    for (p, (g, w)) in m.piles.iter_mut().zip(pooled) {
+        if p.default_edges && !g.is_empty() {
+            p.edges = bin_edges(&g, &w, p.num_bins, p.method)?.0;
+        }
+    }
+    m.jmax = m.piles.iter().map(Pile::bins).max().unwrap_or(0);
     let resolved_penalties = resolve_penalties(&mut m, rows, &ev)?;
     let (vpos, vneg) = (vpos.total(), vneg.total());
     let mut eta = EtaBox {
@@ -420,6 +556,108 @@ pub(crate) fn prepare(
     })
 }
 
+/// The scenarios a run uses: a subset of the source, their probabilities, and their warnings.
+struct Selection<'a> {
+    subset: Option<ScenarioSubset<'a>>,
+    probabilities: Option<Vec<f64>>,
+    ids: Vec<usize>,
+    warnings: Vec<(usize, String, String)>,
+}
+
+impl<'a> Selection<'a> {
+    /// With `scenarios`, the probabilities (checked over every scenario) are renormalized on the
+    /// subset and only the subset's warnings are kept.
+    fn new(
+        source: &'a dyn ChunkedRealizationSource,
+        given: Option<&[f64]>,
+        scenarios: Option<&[usize]>,
+        warnings: &[(usize, String, String)],
+    ) -> Result<Self> {
+        let s = source.num_scenarios();
+        if let Some((k, code, _)) = warnings.iter().find(|w| w.0 >= s) {
+            return Err(invalid(format!(
+                "scenario warning {code:?} names scenario {k}; there are {s} scenarios"
+            )));
+        }
+        let Some(keep) = scenarios else {
+            return Ok(Self {
+                subset: None,
+                probabilities: given.map(<[f64]>::to_vec),
+                ids: (0..s).collect(),
+                warnings: warnings.to_vec(),
+            });
+        };
+        let subset = ScenarioSubset::new(source, keep.to_vec())?;
+        let probabilities = match given {
+            Some(p) => {
+                let all = probabilities(Some(p), s)?;
+                let sum: f64 = keep.iter().map(|&k| all[k]).sum();
+                Some(keep.iter().map(|&k| all[k] / sum).collect())
+            }
+            None => None,
+        };
+        Ok(Self {
+            subset: Some(subset),
+            probabilities,
+            ids: keep.to_vec(),
+            warnings: warnings
+                .iter()
+                .filter(|w| keep.contains(&w.0))
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+/// The provenance echo of a run; `settings` is None for an evaluated schedule.
+fn echo(
+    m: &Model,
+    num_scenarios: usize,
+    ids: &[usize],
+    attribute_names: &[String],
+    num_arcs: usize,
+    horizon: &Horizon,
+    rows: &[TargetRow],
+    stockpiles: &[StockpileSpec],
+    domain_destinations: &BTreeMap<i32, Vec<String>>,
+    chunk_blocks: usize,
+    max_memory_bytes: Option<u64>,
+    settings: Option<&StochasticSettings>,
+) -> Provenance {
+    Provenance {
+        num_units: m.n,
+        num_scenarios,
+        scenarios: ids.to_vec(),
+        scenario_probabilities: m.probs.clone(),
+        attribute_names: attribute_names.to_vec(),
+        num_precedence_arcs: num_arcs,
+        horizon: horizon.clone(),
+        destinations: m.dests.clone(),
+        target_rows: rows.to_vec(),
+        stockpiles: stockpiles.to_vec(),
+        period_cvar: m.cvar.clone(),
+        destination_stage: m.stage,
+        domain_destinations: domain_destinations.clone(),
+        chunk_blocks,
+        max_memory_bytes,
+        bz_rel_tol: settings.map(|s| s.bz.rel_tol),
+        bz_max_iters: settings.map(|s| s.bz.max_iters),
+        alpha_points: settings.map(|s| s.alpha_points.clone()),
+        exact_threshold_unit_periods: settings.map(|s| s.exact_threshold),
+        node_limit: settings.map(|s| s.node_limit),
+        perturbations: settings.map(|s| s.perturbations),
+        seed: settings.map(|s| s.seed),
+    }
+}
+
+/// Schedules the units against the realizations; see the crate documentation for the model.
+///
+/// `stockpiles` add grade-binned stockpiles as second-stage recourse on the scheduled first
+/// stage (see `crate::stockpile`); with any, the result has no LP bound. `scenarios` runs on
+/// a subset of the source's scenarios, in the given order, with `scenario_probabilities`
+/// (over all scenarios) renormalized on it. `scenario_warnings` are the
+/// `(scenario, code, message)` validation warnings of the input; the result keeps those of the
+/// scenarios it used.
 pub fn schedule_stochastic(
     source: &dyn ChunkedRealizationSource,
     scenario_probabilities: Option<&[f64]>,
@@ -427,11 +665,20 @@ pub fn schedule_stochastic(
     horizon: &Horizon,
     dests: &[DestinationRule],
     rows: &[TargetRow],
+    stockpiles: &[StockpileSpec],
     period_cvar: Option<PeriodCvar>,
     stage: DestinationStage,
     domain_destinations: &BTreeMap<i32, Vec<String>>,
+    scenarios: Option<&[usize]>,
+    scenario_warnings: &[(usize, String, String)],
     settings: &StochasticSettings,
 ) -> Result<StochasticSchedule> {
+    let num_scenarios = source.num_scenarios();
+    let sel = Selection::new(source, scenario_probabilities, scenarios, scenario_warnings)?;
+    let source: &dyn ChunkedRealizationSource = match &sel.subset {
+        Some(sub) => sub,
+        None => source,
+    };
     let Prepared {
         m,
         graph,
@@ -441,17 +688,32 @@ pub fn schedule_stochastic(
         resolved_penalties,
     } = prepare(
         source,
-        scenario_probabilities,
+        sel.probabilities.as_deref(),
         arcs,
         horizon,
         dests,
         rows,
+        stockpiles,
         period_cvar,
         stage,
         domain_destinations,
         settings,
         true,
     )?;
+    let provenance = echo(
+        &m,
+        num_scenarios,
+        &sel.ids,
+        source.attribute_names(),
+        arcs.len(),
+        horizon,
+        rows,
+        stockpiles,
+        domain_destinations,
+        settings.chunk_units,
+        settings.max_memory_bytes,
+        Some(settings),
+    );
     let (n, s, tt) = (m.n, m.s, m.tt);
     let chunk = settings.chunk_units;
     let te = TimeExpandedGraph::build(&p)?;
@@ -569,7 +831,15 @@ pub fn schedule_stochastic(
         ));
     }
 
-    let (out, per) = report(&m, source, chunk, horizon, state.period, resolved_penalties)?;
+    let (out, per) = report(
+        &m,
+        source,
+        chunk,
+        horizon,
+        state.period,
+        resolved_penalties,
+        provenance,
+    )?;
     for (t, e) in per.iter().enumerate() {
         if e.violation > 0.0 {
             return Err(SchedulingError::InfeasibleSchedule {
@@ -590,11 +860,20 @@ pub fn schedule_stochastic(
             ),
         ));
     }
+    // The relaxation prices no stockpile column, so with stockpiles it bounds nothing.
+    let piles = !m.piles.is_empty();
+    if piles {
+        warnings.push((
+            -1,
+            "stockpile_recourse".to_string(),
+            "the first stage was scheduled without the stockpiles and their reclaim was solved per scenario on it, so the result has no LP bound".to_string(),
+        ));
+    }
     Ok(StochasticSchedule {
         y_lp: y,
-        lp_upper_bound: Some(bz.upper_bound),
+        lp_upper_bound: (!piles).then_some(bz.upper_bound),
         // Without a floor-feasible master the schedule, which meets the floors, is the bound.
-        master_lower_bound: Some(if bz.master_lower_bound.is_finite() {
+        master_lower_bound: (!piles).then_some(if bz.master_lower_bound.is_finite() {
             bz.master_lower_bound
         } else {
             out.objective
@@ -606,6 +885,8 @@ pub fn schedule_stochastic(
         mip_status,
         toposort_threshold: Some(beta),
         seed: settings.seed,
+        scenario_ids: sel.ids,
+        scenario_warnings: sel.warnings,
         ..out
     })
 }
@@ -659,12 +940,27 @@ pub fn evaluate_fixed_schedule(
         horizon,
         dests,
         rows,
+        &[],
         period_cvar,
         stage,
         domain_destinations,
         &settings,
         false,
     )?;
+    let provenance = echo(
+        &m,
+        m.s,
+        &(0..m.s).collect::<Vec<_>>(),
+        source.attribute_names(),
+        0,
+        horizon,
+        rows,
+        &[],
+        domain_destinations,
+        chunk_units,
+        max_memory_bytes,
+        None,
+    );
     let (mut out, per) = report(
         &m,
         source,
@@ -672,6 +968,7 @@ pub fn evaluate_fixed_schedule(
         horizon,
         period.to_vec(),
         resolved_penalties,
+        provenance,
     )?;
     for (t, e) in per.iter().enumerate() {
         if e.violation > 0.0 {
@@ -708,6 +1005,7 @@ fn report(
     horizon: &Horizon,
     period: Vec<i32>,
     resolved_penalties: Vec<(String, f64, f64)>,
+    provenance: Provenance,
 ) -> Result<(StochasticSchedule, Vec<PeriodEval>)> {
     let (n, s, tt) = (m.n, m.s, m.tt);
     let lay = m.layout();
@@ -728,6 +1026,8 @@ fn report(
     let mut destination_tonnes = vec![0.0; nd * tt * s];
     let mut destination_metal = vec![0.0; nd * tt * s];
     let mut vri = NeumaierSum::new();
+    let piles = !m.piles.is_empty();
+    let mut sums = BinSums::new(m);
     {
         let mut coef = Vec::new();
         let mut dest = Vec::new();
@@ -755,6 +1055,9 @@ fn report(
                     mined_tonnes[t * s + sc] += ton;
                     destination_tonnes[(d * tt + t) * s + sc] += ton;
                     destination_metal[(d * tt + t) * s + sc] += rec[lay.met() + sc];
+                    if piles && let Some((pk, j)) = m.bin(&view, u, sc) {
+                        sums.add(m, &view, u, (pk, j, t, sc), rec, d);
+                    }
                 }
             }
             Ok(())
@@ -776,6 +1079,76 @@ fn report(
                 shortfall[j] = lo;
             }
         }
+    }
+    let (nk, jj, nd_, nq) = (m.piles.len(), m.jmax, nd, m.nq);
+    let mut fraction = vec![0.0; nk * jj * tt * s];
+    let mut inflow = vec![0.0; nk * jj * tt * s];
+    let mut closing = vec![0.0; nk * jj * tt * s];
+    let mut reclaim = vec![0.0; nk * jj * nd_ * tt * s];
+    let mut inflow_mass = vec![0.0; nk * jj * nq * tt * s];
+    let mut closing_mass = vec![0.0; nk * jj * nq * tt * s];
+    let mut v_true = vec![0.0; s];
+    let mut delta_v_bound = vec![0.0; s];
+    if piles {
+        use rayon::prelude::*;
+        // Each scenario's LP depends on that scenario alone, so the thread count does not matter.
+        let plans = (0..s)
+            .into_par_iter()
+            .map(|sc| plan_scenario(m, &sums, &agg, sc))
+            .collect::<Result<Vec<_>>>()?;
+        for (sc, pl) in plans.iter().enumerate() {
+            for kj in 0..nk * jj {
+                for t in 0..tt {
+                    let i = (kj * tt + t) * s + sc;
+                    fraction[i] = pl.theta[kj * tt + t];
+                    inflow[i] = pl.inflow[kj * tt + t];
+                    closing[i] = pl.closing[kj * tt + t];
+                    for d in 0..nd_ {
+                        reclaim[((kj * nd_ + d) * tt + t) * s + sc] =
+                            pl.reclaim[(kj * nd_ + d) * tt + t];
+                    }
+                    for q in 0..nq {
+                        inflow_mass[((kj * nq + q) * tt + t) * s + sc] =
+                            pl.inflow_mass[(kj * nq + q) * tt + t];
+                        closing_mass[((kj * nq + q) * tt + t) * s + sc] =
+                            pl.closing_mass[(kj * nq + q) * tt + t];
+                    }
+                }
+            }
+            for d in 0..nd_ {
+                for t in 0..tt {
+                    destination_tonnes[(d * tt + t) * s + sc] += pl.dest_tonnes[d * tt + t];
+                    destination_metal[(d * tt + t) * s + sc] += pl.dest_metal[d * tt + t];
+                }
+            }
+            for r in 0..nr {
+                for t in 0..tt {
+                    let j = (r * tt + t) * s + sc;
+                    row_a[j] = pl.row_a[r * tt + t];
+                    row_b[j] = pl.row_b[r * tt + t];
+                    surplus[j] = pl.surplus[r * tt + t];
+                    shortfall[j] = pl.shortfall[r * tt + t];
+                }
+            }
+            v_true[sc] = pl.cash_true.iter().sum();
+            delta_v_bound[sc] = pl.delta.iter().sum();
+        }
+        for (t, e) in per.iter_mut().enumerate() {
+            let value: Vec<f64> = plans.iter().map(|pl| pl.value_bin[t]).collect();
+            let penalty: Vec<f64> = plans.iter().map(|pl| pl.penalty_bin[t]).collect();
+            *e = m.period_terms(
+                t,
+                &value,
+                &penalty,
+                &mut period_cash_flow[t * s..(t + 1) * s],
+            );
+        }
+    }
+    let v_bin: Vec<f64> = (0..s)
+        .map(|sc| (0..tt).map(|t| period_cash_flow[t * s + sc]).sum())
+        .collect();
+    if !piles {
+        v_true.clone_from(&v_bin);
     }
     let (_, objective) = total(&per);
     let mut sums = [NeumaierSum::new(), NeumaierSum::new(), NeumaierSum::new()];
@@ -855,6 +1228,22 @@ fn report(
         mip_status: None,
         toposort_threshold: None,
         seed: 0,
+        attribute_names: m.attribute_names.clone(),
+        stockpile_names: m.piles.iter().map(|p| p.name.clone()).collect(),
+        bin_edges: m.piles.iter().map(|p| p.edges.clone()).collect(),
+        max_bins: jj,
+        stockpile_fraction: fraction,
+        bin_inflow_tonnes: inflow,
+        bin_closing_tonnes: closing,
+        bin_reclaim_tonnes: reclaim,
+        bin_inflow_metal: inflow_mass,
+        bin_closing_metal: closing_mass,
+        v_bin,
+        v_true,
+        delta_v_bound,
+        scenario_ids: (0..s).collect(),
+        scenario_warnings: Vec::new(),
+        provenance,
     };
     Ok((out, per))
 }
@@ -1066,6 +1455,7 @@ mod tests {
                 &horizon,
                 &dests(),
                 &rows(tt),
+                &[],
                 cvar.clone(),
                 DestinationStage::Recourse,
                 &BTreeMap::new(),
@@ -1109,9 +1499,12 @@ mod tests {
                 &horizon,
                 &dests(),
                 &rows(tt),
+                &[],
                 cvar,
                 DestinationStage::Recourse,
                 &BTreeMap::new(),
+                None,
+                &[],
                 &settings,
             )
             .unwrap();
@@ -1140,9 +1533,12 @@ mod tests {
                 &horizon,
                 &dests(),
                 &rows(tt),
+                &[],
                 Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
                 DestinationStage::Both,
                 &BTreeMap::new(),
+                None,
+                &[],
                 &settings,
             )
             .unwrap()
@@ -1171,9 +1567,12 @@ mod tests {
             &horizon,
             &dests(),
             &rows(tt),
+            &[],
             cvar.clone(),
             DestinationStage::Both,
             &BTreeMap::new(),
+            None,
+            &[],
             &StochasticSettings::default(),
         )
         .unwrap();
@@ -1202,5 +1601,153 @@ mod tests {
         ev.verify().unwrap();
         let back = StochasticSchedule::from_json(&ev.to_json().unwrap()).unwrap();
         assert_eq!(back, ev);
+    }
+
+    fn pile() -> StockpileSpec {
+        StockpileSpec {
+            name: "lg".into(),
+            binning_attribute: "cu".into(),
+            num_bins: 3,
+            bin_edges: None,
+            edge_method: minescheduling_openpit::EdgeMethod::Dp,
+            min_grade: Some(0.3),
+            max_grade: Some(1.0),
+            max_capacity_tonnes: Some(400.0),
+            holding_cost_per_t: 0.1,
+            reclaim_destinations: vec!["mill".into()],
+            reclaim_cost_per_t: 0.5,
+        }
+    }
+
+    #[test]
+    fn stockpile_recourse_balances_and_brackets_the_true_value() {
+        let tt = 3;
+        let c = case(3, 6, 4);
+        let src =
+            DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
+        let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        let all_rows = rows(tt);
+        let run = |piles: &[StockpileSpec]| {
+            schedule_stochastic(
+                &src,
+                None,
+                &c.arcs,
+                &horizon,
+                &dests(),
+                &all_rows,
+                piles,
+                Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                None,
+                &[],
+                &StochasticSettings::default(),
+            )
+            .unwrap()
+        };
+        let (plain, sp) = (run(&[]), run(&[pile()]));
+        assert_eq!(plain.period, sp.period);
+        assert_eq!(sp.lp_upper_bound, None);
+        let tol = 1e-9 * plain.objective.abs().max(1.0);
+        for sc in 0..c.s {
+            // Sending nothing to the stockpile is one recourse plan, so the LP does no worse.
+            let without: f64 = (0..tt).map(|t| plain.period_cash_flow[t * c.s + sc]).sum();
+            assert!(sp.v_bin[sc] >= without - tol);
+        }
+        sp.verify().unwrap();
+        let back = StochasticSchedule::from_json(&sp.to_json().unwrap()).unwrap();
+        assert_eq!(back, sp);
+        let first = schedule_stochastic(
+            &src,
+            None,
+            &c.arcs,
+            &horizon,
+            &dests(),
+            &rows(tt),
+            &[pile()],
+            None,
+            DestinationStage::FirstStage,
+            &BTreeMap::new(),
+            None,
+            &[],
+            &StochasticSettings::default(),
+        );
+        assert!(first.is_err());
+    }
+
+    #[test]
+    fn a_scenario_subset_equals_the_sliced_realizations() {
+        let tt = 2;
+        let c = case(7, 4, 5);
+        let src =
+            DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
+        let horizon = Horizon::new(vec![1.0; tt], 0.1, None, None).unwrap();
+        let keep = [3usize, 1];
+        let p = [0.1, 0.2, 0.3, 0.25, 0.15];
+        let warn = |k: usize, code: &str| (k, code.to_string(), "flagged".to_string());
+        let warnings = vec![warn(1, "a"), warn(2, "b"), warn(3, "c")];
+        let settings = StochasticSettings::default();
+        let sub = schedule_stochastic(
+            &src,
+            Some(&p),
+            &c.arcs,
+            &horizon,
+            &dests(),
+            &rows(tt),
+            &[],
+            None,
+            DestinationStage::Recourse,
+            &BTreeMap::new(),
+            Some(&keep),
+            &warnings,
+            &settings,
+        )
+        .unwrap();
+        let cu: Vec<f64> = (0..c.n)
+            .flat_map(|i| keep.iter().map(move |&k| (i, k)))
+            .map(|(i, k)| c.cu[i * c.s + k])
+            .collect();
+        let sliced =
+            DenseRealizations::new(c.n, 2, &c.tonnes, vec![("cu".into(), &cu)], None).unwrap();
+        let direct = schedule_stochastic(
+            &sliced,
+            Some(&[0.25 / 0.45, 0.2 / 0.45]),
+            &c.arcs,
+            &horizon,
+            &dests(),
+            &rows(tt),
+            &[],
+            None,
+            DestinationStage::Recourse,
+            &BTreeMap::new(),
+            None,
+            &[],
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(sub.period, direct.period);
+        assert!((sub.objective - direct.objective).abs() <= 1e-9 * direct.objective.abs());
+        assert_eq!(sub.scenario_ids, vec![3, 1]);
+        assert_eq!(sub.scenario_warnings, vec![warn(1, "a"), warn(3, "c")]);
+        assert_eq!(sub.provenance.scenarios, vec![3, 1]);
+        assert_eq!(sub.provenance.num_scenarios, 5);
+        let full = schedule_stochastic(
+            &src,
+            Some(&p),
+            &c.arcs,
+            &horizon,
+            &dests(),
+            &rows(tt),
+            &[],
+            None,
+            DestinationStage::Recourse,
+            &BTreeMap::new(),
+            None,
+            &warnings,
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(full.scenario_warnings, warnings);
+        assert_eq!(full.scenario_ids, vec![0, 1, 2, 3, 4]);
     }
 }

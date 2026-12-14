@@ -307,6 +307,11 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
             "a stochastic schedule does not keep its destination rules; pass destinations=[...] "
             "as given to schedule_stochastic"
         )
+    if res.stockpile_names:
+        raise InvalidInput(
+            "summarize_period_schedule does not cover the stockpiles of a stochastic schedule; "
+            "read bin_inflow_tonnes, bin_reclaim_tonnes, and bin_closing_tonnes from the result"
+        )
     dests = list(destinations)
     if [d.name for d in dests] != list(res.destination_names):
         raise InvalidInput(
@@ -379,8 +384,8 @@ def summarize_period_schedule(schedule: Any, *, destinations: Sequence[Any] | No
         net of soft blending penalties, so the discounted cash flow sums to the objective), or
         :class:`StochasticScheduleResult` (expected tonnes and cash flow; the minimum, mean,
         maximum, P10, P50, and P90 over the realizations of ore tonnes, ore metal, and cumulative
-        discounted cash flow; and the period CVaR), from :func:`schedule_stochastic` or
-        :func:`evaluate_fixed_schedule`.
+        discounted cash flow; and the period CVaR), from :func:`schedule_stochastic` without
+        stockpiles or :func:`evaluate_fixed_schedule`.
     destinations
         The destination rules of a stochastic schedule, which does not keep them. Ignored for
         the other schedules.
@@ -393,7 +398,8 @@ def summarize_period_schedule(schedule: Any, *, destinations: Sequence[Any] | No
     Raises
     ------
     InvalidInput
-        An unsupported schedule, or missing or mismatched destinations for a stochastic one.
+        An unsupported schedule (a stochastic schedule with stockpiles among them), or missing
+        or mismatched destinations for a stochastic one.
     SolverError
         When the schedule's flows do not balance.
 

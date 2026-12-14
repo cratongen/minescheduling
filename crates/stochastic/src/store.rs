@@ -143,6 +143,92 @@ impl ChunkedRealizationSource for DenseRealizations<'_> {
     }
 }
 
+/// The scenarios `keep` of another source, in that order.
+pub struct ScenarioSubset<'a> {
+    inner: &'a dyn ChunkedRealizationSource,
+    keep: Vec<usize>,
+}
+
+impl<'a> ScenarioSubset<'a> {
+    /// Fails on an empty, repeated, or out-of-range scenario index.
+    pub fn new(inner: &'a dyn ChunkedRealizationSource, keep: Vec<usize>) -> Result<Self> {
+        let s = inner.num_scenarios();
+        if keep.is_empty() {
+            return Err(SchedulingError::InvalidInput(
+                "scenarios needs at least one scenario index".into(),
+            ));
+        }
+        for (i, &k) in keep.iter().enumerate() {
+            if k >= s {
+                return Err(SchedulingError::InvalidInput(format!(
+                    "scenarios[{i}] = {k} is outside [0, {s})"
+                )));
+            }
+            if keep[..i].contains(&k) {
+                return Err(SchedulingError::InvalidInput(format!(
+                    "scenarios names scenario {k} twice"
+                )));
+            }
+        }
+        Ok(Self { inner, keep })
+    }
+}
+
+impl ChunkedRealizationSource for ScenarioSubset<'_> {
+    fn num_units(&self) -> usize {
+        self.inner.num_units()
+    }
+
+    fn num_scenarios(&self) -> usize {
+        self.keep.len()
+    }
+
+    fn attribute_names(&self) -> &[String] {
+        self.inner.attribute_names()
+    }
+
+    fn for_each_chunk(
+        &self,
+        chunk_units: usize,
+        f: &mut dyn FnMut(RealizationChunkView<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let s_in = self.inner.num_scenarios();
+        let keep = &self.keep;
+        let mut tonnes = Vec::new();
+        let mut attrs: Vec<Vec<f64>> = vec![Vec::new(); self.attribute_names().len()];
+        let mut domains = Vec::new();
+        // `stream` checks the lengths of the inner chunks before they are indexed here.
+        stream(self.inner, chunk_units, &mut |view| {
+            let n = view.num_units;
+            fn pick<T: Copy>(src: &[T], n: usize, s_in: usize, keep: &[usize], out: &mut Vec<T>) {
+                out.clear();
+                for u in 0..n {
+                    out.extend(keep.iter().map(|&k| src[u * s_in + k]));
+                }
+            }
+            let per_scenario = view.tonnes.len() != n;
+            if per_scenario {
+                pick(view.tonnes, n, s_in, keep, &mut tonnes);
+            }
+            for (out, src) in attrs.iter_mut().zip(view.attributes) {
+                pick(src, n, s_in, keep, out);
+            }
+            if let Some(d) = view.domains {
+                pick(d, n, s_in, keep, &mut domains);
+            }
+            let slices: Vec<&[f64]> = attrs.iter().map(Vec::as_slice).collect();
+            f(RealizationChunkView {
+                first_unit: view.first_unit,
+                num_units: n,
+                num_scenarios: keep.len(),
+                tonnes: if per_scenario { &tonnes } else { view.tonnes },
+                attributes: &slices,
+                domains: view.domains.map(|_| domains.as_slice()),
+            })
+        })
+    }
+}
+
 /// Streams `source`, checking that its chunks are consecutive, cover every unit once, and have
 /// consistent array lengths before `f` sees them.
 pub fn stream(

@@ -664,3 +664,252 @@ def test_fixed_schedule_reports_a_missed_cvar_floor_and_checks_its_inputs() -> N
         bad = case.cu.copy()
         bad[1, 3] = np.inf
         _fixed(case, period, realizations={"cu": bad})
+
+
+# ---------------------------------------------------------------------------------------------
+# Stockpiles as second-stage recourse, scenario subsets and warnings, provenance (L08)
+
+
+def _pile(**kw: object) -> ms.StockpileSpec:
+    args: dict[str, object] = {"num_bins": 3, "min_grade": 0.35, "max_grade": 0.9, "reclaim_cost_per_t": 0.5}
+    args.update(kw)
+    return ms.StockpileSpec("lg", "cu", **args)
+
+
+def test_stockpile_recourse_matches_the_hand_optimum() -> None:
+    """Units B (low grade), A (needs B), C (needs A, 200 t); a 200 t/period mining cap leaves
+    A and B in period 0 and C in period 1, where the mill has room. Diverting B and reclaiming
+    it in period 1 saves the period-0 surplus penalty of 10 per tonne in both realizations."""
+    cu = np.array([[0.8, 0.6], [2.0, 2.0], [1.5, 1.5]])
+    tonnes = np.array([100.0, 100.0, 200.0])
+    arcs = np.array([[1, 0], [2, 1]])
+    rows = [
+        ms.TargetDeviationRow("mining", "total_tonnes", upper=[200.0, 200.0], surplus_penalty=1e5),
+        ms.TargetDeviationRow("feed", "ore_tonnes:mill", upper=[100.0, 300.0], surplus_penalty=10.0),
+    ]
+    h = ms.Horizon([1.0, 1.0], discount_rate=0.1, geological_risk_rate=0.1)
+    pile = ms.StockpileSpec("lg", "cu", num_bins=1, min_grade=0.5, max_grade=1.0, reclaim_cost_per_t=0.5)
+    kw: dict[str, object] = {"tonnes": tonnes, "realizations": {"cu": cu}}
+    plain = ms.schedule_stochastic(3, 2, arcs, h, _dests(), rows, **kw)
+    res = ms.schedule_stochastic(3, 2, arcs, h, _dests(), rows, stockpiles=[pile], **kw)
+    assert plain.period.tolist() == [0, 0, 1] and res.period.tolist() == [0, 0, 1]
+    df = np.asarray(h.discount_factors)
+    unit = REC * PRICE
+    g = cu[0]
+    # Period 0: A to the mill, B mined into the pile at the mill's mining cost. Period 1: C and
+    # the reclaimed B, valued at B's own grade (a one-member bin has equal edges).
+    want = df[0] * (100 * (2.0 * unit - PROC - MINE) - 100 * MINE) + df[1] * (
+        200 * (1.5 * unit - PROC - MINE) + 100 * (g * unit - PROC - 0.5)
+    )
+    np.testing.assert_allclose(res.v_bin, want, rtol=1e-12)
+    np.testing.assert_allclose(res.v_true_of_binned_plan, res.v_bin, rtol=1e-12)
+    assert np.all(res.delta_v_bound == 0.0) and res.mean_delta_v_bound == 0.0
+    assert _close(res.objective, float(want.mean()), 1e-12)
+    np.testing.assert_allclose(res.stockpile_fraction[0, 0, 0], 1.0)
+    np.testing.assert_allclose(res.bin_reclaim_tonnes[0, 0, 0, 1], 100.0)
+    np.testing.assert_allclose(res.bin_closing_tonnes[0, 0, 0], 100.0)
+    np.testing.assert_allclose(res.destination_tonnes[0], [[100.0, 100.0], [300.0, 300.0]])
+    assert np.all(res.surplus("feed") <= 1e-9)
+    np.testing.assert_array_equal(res.bin_edges[0], [0.6, 0.8])
+    # The stockpile-free relaxation does not bound the stockpile recourse, so it is left out.
+    assert res.objective > plain.lp_upper_bound and np.isnan(res.lp_upper_bound)
+    assert [w[1] for w in res.warnings] == ["stockpile_recourse"]
+    assert res.verify() <= 1e-9
+    table = res.table()
+    assert np.allclose(table["lg_inflow_tonnes"], [100.0, 100.0, 0.0, 0.0])
+
+
+def _bin_oracle(case: _Case, res: ms.StochasticScheduleResult, pile: ms.StockpileSpec) -> np.ndarray:
+    """Bin of every unit in every realization under the global edges, -1 outside: grade window
+    and edges, a_j <= g < a_{j+1} with the last bin closed."""
+    edges = res.bin_edges[0]
+    lo, hi = pile.min_grade, pile.max_grade
+    inside = (case.cu >= max(lo, edges[0])) & (case.cu <= min(hi, edges[-1])) & (case.tonnes > 0)
+    j = np.searchsorted(edges[1:-1], case.cu, side="right")
+    return np.where(inside, j, -1)
+
+
+def test_stockpile_balances_and_brackets_per_realization() -> None:
+    case = _Case(45, n=14, t=3, s=5)
+    cap = case.tonnes.sum(axis=0).mean() / case.T
+    case.rows.append(
+        ms.TargetDeviationRow(
+            "band",
+            "ore_tonnes:mill",
+            lower=[0.4 * cap] * case.T,
+            upper=[0.4 * cap] * case.T,
+            shortfall_penalty=12.0,
+            surplus_penalty=12.0,
+        )
+    )
+    pile = _pile(num_bins=2, max_capacity_tonnes=0.5 * cap, holding_cost_per_t=0.05)
+    kw: dict[str, object] = {
+        "exact_threshold_unit_periods": 0,
+        "period_cvar": ms.PeriodCvarConfig(0.4, weight=0.2),
+    }
+    plain = case.run(**kw)
+    res = case.run(stockpiles=[pile], **kw)
+    assert np.array_equal(res.period, plain.period)
+    assert res.bin_inflow_tonnes.sum() > 0.0 and res.bin_reclaim_tonnes.sum() > 0.0
+    assert res.verify() <= 1e-9
+    # No stockpile use is one recourse plan, so each realization's LP does no worse.
+    without = plain.period_cash_flow_by_scenario.sum(axis=0)
+    assert np.all(res.v_bin >= without - 1e-9 * np.abs(without).max())
+    np.testing.assert_allclose(res.period_cash_flow_by_scenario.sum(axis=0), res.v_bin, rtol=1e-12)
+    gap = res.v_true_of_binned_plan - res.v_bin
+    tol = 1e-9 * np.abs(res.v_bin).max()
+    assert np.all(gap >= -tol) and np.all(gap <= res.delta_v_bound + tol)
+    assert np.all(res.delta_v_bound > 0.0) and gap.max() > 0.0
+    assert _close(res.mean_delta_v_bound, float(res.delta_v_bound @ res.scenario_probabilities), 1e-12)
+
+    route = res.destination_by_scenario
+    member = _bin_oracle(case, res, pile)
+    theta = res.stockpile_fraction[0]  # (J, T, S)
+    inflow, reclaim, closing = res.bin_inflow_tonnes[0], res.bin_reclaim_tonnes[0], res.bin_closing_tonnes[0]
+    in_cu, close_cu = res.bin_inflow_metal[0, :, 0], res.bin_closing_metal[0, :, 0]
+    metal = case.tonnes * case.cu
+    assert np.all(closing >= -1e-9) and np.all(closing.sum(axis=0) <= 0.5 * cap + 1e-6)
+    total_mined_cu = np.zeros(case.S)
+    total_out_cu = np.zeros(case.S)
+    for t in range(case.T):
+        at = (res.period == t)[:, None]
+        share = np.zeros_like(case.tonnes)
+        for j in range(theta.shape[0]):
+            share += np.where(at & (member == j), theta[j, t][None, :], 0.0)
+        np.testing.assert_allclose(
+            inflow[:, t].sum(axis=0), (case.tonnes * share).sum(axis=0), rtol=1e-12, atol=1e-9
+        )
+        np.testing.assert_allclose(
+            in_cu[:, t].sum(axis=0), (metal * share).sum(axis=0), rtol=1e-12, atol=1e-9
+        )
+        opening = closing[:, t - 1] if t else 0.0
+        np.testing.assert_allclose(
+            closing[:, t], opening + inflow[:, t] - reclaim[:, :, t].sum(axis=1), atol=1e-9
+        )
+        reclaimed_cu = (close_cu[:, t - 1] if t else 0.0) + in_cu[:, t] - close_cu[:, t]
+        direct = case.tonnes * (1.0 - share) * at
+        mined = (case.tonnes * at).sum(axis=0)
+        np.testing.assert_allclose(res.mined_tonnes[t], mined, rtol=1e-12)
+        for d in range(2):
+            want = (direct * (route == d)).sum(axis=0) + reclaim[:, d, t].sum(axis=0)
+            np.testing.assert_allclose(res.destination_tonnes[d, t], want, rtol=1e-12, atol=1e-9)
+        # Mass: what leaves the pit reaches a destination or the stockpile.
+        np.testing.assert_allclose(
+            res.destination_tonnes[:, t].sum(axis=0)
+            + inflow[:, t].sum(axis=0)
+            - reclaim[:, :, t].sum(axis=(0, 1)),
+            mined,
+            rtol=1e-12,
+        )
+        # Metal: the mill gets its direct metal and the reclaimed metal at the mixed grade.
+        mill_cu = (direct * case.cu * (route == 0)).sum(axis=0) + reclaimed_cu.sum(axis=0)
+        np.testing.assert_allclose(res.destination_metal[0, t], mill_cu, rtol=1e-12, atol=1e-9)
+        total_mined_cu += (metal * at).sum(axis=0)
+        total_out_cu += mill_cu + (direct * case.cu * (route == 1)).sum(axis=0)
+    np.testing.assert_allclose(total_mined_cu, total_out_cu + close_cu[:, -1].sum(axis=0), rtol=1e-12)
+    assert ms.StochasticScheduleResult.from_json(res.to_json()) == res
+    assert pickle.loads(pickle.dumps(res)) == res
+    with pytest.raises(ms.InvalidInput, match="stockpiles"):
+        ms.summarize_period_schedule(res, destinations=_dests())
+
+
+def test_stockpile_input_errors() -> None:
+    case = _Case(41, n=5, t=2, s=3)
+    with pytest.raises(ms.InvalidInput, match="recourse"):
+        case.run(stockpiles=[_pile()], destination_stage="first_stage")
+    with pytest.raises(ms.InvalidInput, match="floor"):
+        case.run(stockpiles=[_pile()], period_cvar=ms.PeriodCvarConfig(0.3, floor_per_period=[0.0, None]))
+    with pytest.raises(ms.InvalidInput, match="waste"):
+        case.run(stockpiles=[_pile(reclaim_destinations=["waste"])])
+    with pytest.raises(ms.InvalidInput, match="repeats"):
+        case.run(stockpiles=[ms.StockpileSpec("mill", "cu")])
+    with pytest.raises(ms.MissingColumn):
+        case.run(stockpiles=[ms.StockpileSpec("au_pile", "au")])
+
+
+def test_scenario_warnings_follow_the_scenarios_used() -> None:
+    case = _Case(42, n=6, t=2, s=5)
+    warns = [
+        (3, "variogram_misfit", "scenario 3 misses the model variogram"),
+        (4, "low_mean", "mean below the data"),
+    ]
+    full = case.run(scenario_warnings=warns)
+    assert full.scenario_warnings == warns
+    assert full.scenario_ids.tolist() == [0, 1, 2, 3, 4]
+    assert case.run(scenarios=[0, 1, 2], scenario_warnings=warns).scenario_warnings == []
+    sub = case.run(scenarios=[4, 1], scenario_warnings=warns)
+    assert sub.scenario_ids.tolist() == [4, 1] and sub.scenario_warnings == [warns[1]]
+    assert sub.num_scenarios == 2
+    # A subset run is the run on the sliced realizations with renormalized probabilities.
+    p = np.array([0.1, 0.3, 0.2, 0.15, 0.25])
+    sub = case.run(scenarios=[4, 1], scenario_probabilities=p)
+    sliced = _Case(42, n=6, t=2, s=5)
+    sliced.S, sliced.tonnes, sliced.cu = 2, case.tonnes[:, [4, 1]], case.cu[:, [4, 1]]
+    direct = sliced.run(scenario_probabilities=p[[4, 1]] / p[[4, 1]].sum())
+    assert np.array_equal(sub.period, direct.period)
+    assert _close(sub.objective, direct.objective, 1e-12)
+    np.testing.assert_allclose(sub.scenario_probabilities, [0.25 / 0.55, 0.3 / 0.55], rtol=1e-12)
+    np.testing.assert_allclose(
+        sub.period_cash_flow_by_scenario, direct.period_cash_flow_by_scenario, rtol=1e-12
+    )
+    with pytest.raises(ms.InvalidInput, match="twice"):
+        case.run(scenarios=[1, 1])
+    with pytest.raises(ms.InvalidInput, match="outside"):
+        case.run(scenarios=[5])
+    with pytest.raises(ms.InvalidInput, match="non-negative"):
+        case.run(scenarios=[-1])
+    with pytest.raises(ms.InvalidInput, match="names scenario 7"):
+        case.run(scenario_warnings=[(7, "x", "y")])
+    with pytest.raises(ms.InvalidInput, match="tuples"):
+        case.run(scenario_warnings=[(1, "x")])
+
+
+def test_provenance_echoes_every_parameter() -> None:
+    case = _Case(43, n=6, t=2, s=4)
+    cvar = ms.PeriodCvarConfig(0.5, weight=0.25)
+    pile = _pile()
+    res = case.run(
+        scenarios=[2, 0, 3],
+        scenario_probabilities=[0.4, 0.1, 0.2, 0.3],
+        stockpiles=[pile],
+        period_cvar=cvar,
+        destination_stage="both",
+        domain_destinations={7: ["waste"]},
+        chunk_blocks=5,
+        bz_rel_tol=1e-5,
+        bz_max_iters=150,
+        alpha_points=(0.3, 0.6),
+        exact_threshold_unit_periods=7,
+        node_limit=900,
+        perturbations=3,
+        max_memory_bytes=1 << 30,
+        seed=11,
+    )
+    prov = res.provenance
+    assert prov["num_units"] == 6 and prov["num_scenarios"] == 4 and prov["scenarios"] == [2, 0, 3]
+    np.testing.assert_allclose(prov["scenario_probabilities"], np.array([0.2, 0.4, 0.3]) / 0.9, rtol=1e-12)
+    assert prov["attribute_names"] == ["cu"] and prov["num_precedence_arcs"] == len(case.arcs)
+    assert prov["horizon"]["discount_rate"] == 0.1 and prov["horizon"]["period_years"] == [1.0, 1.0]
+    assert [d["name"] for d in prov["destinations"]] == ["mill", "waste"]
+    assert [r["name"] for r in prov["target_rows"]] == [r.name for r in case.rows]
+    assert prov["stockpiles"] == [json.loads(pile.to_json())]
+    assert prov["period_cvar"] == json.loads(cvar.to_json())
+    assert prov["destination_stage"] == "both" and prov["domain_destinations"] == {"7": ["waste"]}
+    settings = {
+        "chunk_blocks": 5,
+        "bz_rel_tol": 1e-5,
+        "bz_max_iters": 150,
+        "alpha_points": [0.3, 0.6],
+        "exact_threshold_unit_periods": 7,
+        "node_limit": 900,
+        "perturbations": 3,
+        "max_memory_bytes": 1 << 30,
+        "seed": 11,
+    }
+    assert {k: prov[k] for k in settings} == settings
+    back = ms.StochasticScheduleResult.from_json(res.to_json())
+    assert back == res and back.provenance == prov
+    assert pickle.loads(pickle.dumps(res)).provenance == prov
+    ev = _fixed(case, res.period)
+    assert ev.provenance["bz_rel_tol"] is None and ev.provenance["seed"] is None
+    assert ev.provenance["chunk_blocks"] == 8192 and ev.provenance["scenarios"] == [0, 1, 2, 3]
