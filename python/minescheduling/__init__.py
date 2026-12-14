@@ -4,6 +4,7 @@ import copyreg
 
 from minescheduling import datasets
 from minescheduling._containers import OpenPitScheduleResult, Table
+from minescheduling._dumps import DumpScheduleResult, schedule_waste_dumps
 from minescheduling._minescheduling import (
     AvailabilityCalendar,
     BlendingConstraint,
@@ -21,6 +22,7 @@ from minescheduling._minescheduling import (
     TargetDeviationRow,
     UndergroundCapacity,
     __version__,
+    _DumpSchedule,
     _LaneCutoffSchedule,
     _OpenPitSchedule,
     _PeriodReport,
@@ -85,6 +87,7 @@ for _cls in (
     StockpileSpec,
     TargetDeviationRow,
     UndergroundCapacity,
+    _DumpSchedule,
     _LaneCutoffSchedule,
     _OpenPitSchedule,
     _PeriodReport,
@@ -104,6 +107,7 @@ __all__ = [
     "BlendingConstraint",
     "CapacityLimit",
     "DestinationRule",
+    "DumpScheduleResult",
     "EquipmentRateLimit",
     "Horizon",
     "InfeasibleSchedule",
@@ -148,6 +152,7 @@ __all__ = [
     "schedule_stochastic",
     "schedule_underground_activities",
     "schedule_underground_strategic",
+    "schedule_waste_dumps",
     "stockpile_bin_edges",
     "summarize_period_schedule",
 ]

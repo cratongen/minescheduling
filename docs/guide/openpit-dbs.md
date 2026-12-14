@@ -120,6 +120,41 @@ memory budget, and seed. The panel schedule meets every row of that LP, so
 `v_lp_design - v_lp` takes either sign, because a design can drop a
 predecessor outside its wall.
 
+## Waste dump placement
+
+The pit schedule fixes what leaves the pit in each period. `schedule_waste_dumps` decides
+where that material goes: the dump block that takes each source's volume in each period, the
+order in which the lifts fill, and the haulage work it costs. It solves the landform
+progression MIP of Li, Topal and Ramazan (AASMP ch. 39).
+
+You give the volume of each source (a material and location aggregate) per period, the
+capacity of each dump block, and a distance or truck hours per unit volume for every source,
+block and period. A NaN distance closes a pair in that period, which covers restriction zones
+and pit exits that open later. A lift arc `(lower, upper)` keeps the upper lift closed until
+the lower lift is full at the end of the period before; the MIP carries one binary per upper
+lift and period for that rule. `full_by` sets construction deadlines such as a tailings wall.
+Stockpile blocks hold growth medium for rehandling to dump blocks and end the horizon empty.
+
+The haulage work of period $t$ is $W_t = \sum D\,x$ over its flows. The `objective` keyword
+picks one of four goals:
+
+- `"work"` minimizes $\sum_t W_t$.
+- `"balance"` minimizes $\sum_t \lvert W_t - W_{t-1} \rvert$, the change of truck demand
+  between periods.
+- `"weighted"` minimizes $\sum_t W_t + \lambda \sum_t \lvert W_t - W_{t-1} \rvert$ with
+  $\lambda$ = `balance_weight`.
+- `"productivity"` maximizes $\sum x / D$, the OP model of the source. Its optimum can carry
+  more haulage work than the `"work"` optimum, because a ratio of volume to distance ranks
+  pairs differently from their product.
+
+`DumpScheduleResult.verify` rechecks the volume balance per source and period, the
+capacities, the lift order, the deadlines, and the stockpile inventories. On the toy of
+mining-kb `scheduling-extensions/py/test_landform_dump_mip.py` the three objectives of the
+source reach the optima of that check. The solve time at the size of the source case (about
+643,000 continuous variables and 1,719 binaries): not measured. Example
+[09-waste-dumps](../examples/09-waste-dumps/README.md) places the waste of two pits in a
+tailings wall, two dumps, and a growth-medium stockpile.
+
 ## Try it
 
 ```python

@@ -113,6 +113,7 @@ nav:
       - Short-term and reports: examples/06-shortterm-reports/README.md
       - Risk profiles of a fixed schedule: examples/07-risk-profiles/README.md
       - Open-pit to underground transition depth: examples/08-transition-depth/README.md
+      - Waste dump placement: examples/09-waste-dumps/README.md
   - API reference:
       - Core: api/core.md
       - Open pit: api/openpit.md

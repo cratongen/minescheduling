@@ -3,6 +3,7 @@ use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+mod dumps;
 mod inputs;
 mod openpit;
 mod report;
@@ -92,6 +93,7 @@ fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     inputs::register(m)?;
     openpit::register(m)?;
+    dumps::register(m)?;
     stockpile::register(m)?;
     underground::register(m)?;
     strategic::register(m)?;

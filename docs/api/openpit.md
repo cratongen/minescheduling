@@ -1,6 +1,7 @@
 # Open pit
 
-Strategic direct block scheduling, phases from the schedule, and phase-bench scheduling. The
+Strategic direct block scheduling, phases from the schedule, phase-bench scheduling, and waste
+dump placement. The
 [guide page](../guide/openpit-dbs.md) explains the model and the solver.
 
 ::: minescheduling.schedule_openpit_dbs
@@ -16,3 +17,7 @@ Strategic direct block scheduling, phases from the schedule, and phase-bench sch
 ::: minescheduling.benchmark_designed_phases
 
 ::: minescheduling.PhaseBenchmarkResult
+
+::: minescheduling.schedule_waste_dumps
+
+::: minescheduling.DumpScheduleResult

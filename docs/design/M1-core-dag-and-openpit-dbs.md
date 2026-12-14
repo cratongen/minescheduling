@@ -470,5 +470,19 @@ Status: done. What shipped, and where it departs from the sections above:
     `v_lp_design_ns`, `design_effect = v_lp_design - v_lp`, the designed
     block ids and tonnes, and both panel schedules. NaN marks an infeasible
     schedule.
+- **Waste dump placement (L12)**: `schedule_waste_dumps`
+  (`crates/openpit/src/dumps.rs`) places a fixed pit schedule, aggregated to sources by
+  period, in dump blocks with the landform MIP of AASMP ch. 39. Continuous flows source to
+  block and stockpile to block, one binary per upper lift and period (the source's `z[j, t]`;
+  the issue text says one per block, which cannot express the opening period), capacity rows,
+  `full_by` deadlines, stockpile inventory rows that end at zero, and deviation pairs on the
+  period haulage work. An upper lift takes material in period `t` only when every lower lift
+  is full at the end of `t - 1`. Objectives: `work`, `balance`, `weighted`, and
+  `productivity` (the source's OP model; the issue lists only the first three, and the KB
+  toy needs it). The KB toy's growth-medium cap on lift A2 is a separate block of capacity 5
+  above A1, because the toy does not count the cap against A2's capacity. Restriction zones
+  and timed exits are NaN distances. Solve time at the source's size: not measured. Test:
+  `python/tests/test_l12_waste_dumps.py`, matched against mining-kb
+  `scheduling-extensions/py/test_landform_dump_mip.py` to 1e-12.
 - There is no `criterion` harness and no `mise run bench` task yet.
 - Benchmarks of section 7 are not measured.
