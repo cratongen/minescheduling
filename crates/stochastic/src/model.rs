@@ -364,6 +364,11 @@ pub(crate) struct Model {
     pub piles: Vec<Pile>,
     /// Most bins of any pile.
     pub jmax: usize,
+    /// Undiscounted cost of each unit, charged in the period it is mined whatever its
+    /// destination; empty when no unit has one.
+    pub unit_cost: Vec<f64>,
+    /// Every unit must be mined within the horizon.
+    pub mine_all: bool,
 }
 
 /// Offsets of a unit's coefficient record (`K` floats).
@@ -578,6 +583,8 @@ impl Model {
             attribute_names: attribute_names.to_vec(),
             piles: Vec::new(),
             jmax: 0,
+            unit_cost: Vec::new(),
+            mine_all: false,
         })
     }
 
@@ -678,6 +685,12 @@ impl Model {
         let s = self.s;
         let lay = self.layout();
         let fs = self.first_stage_dest(view, u);
+        // The unit cost is the same for every destination, so it never changes a routing.
+        let cost = self
+            .unit_cost
+            .get(view.first_unit + u)
+            .copied()
+            .unwrap_or(0.0);
         let mut ev = NeumaierSum::new();
         let mut ev_rec = NeumaierSum::new();
         for sc in 0..s {
@@ -696,7 +709,7 @@ impl Model {
                     rec = d;
                 }
             }
-            ev_rec.add(self.probs[sc] * best);
+            ev_rec.add(self.probs[sc] * (best - cost));
             let d = match self.stage {
                 DestinationStage::FirstStage => fs.expect("validated").0,
                 _ => rec,
@@ -705,7 +718,7 @@ impl Model {
                 best
             } else {
                 self.value(d, view, idx, t)
-            };
+            } - cost;
             ev.add(self.probs[sc] * v);
             dest[sc] = d as u32;
             out[lay.v() + sc] = v;
@@ -749,7 +762,7 @@ impl Model {
         }
         out[lay.ev()] = ev.total();
         out[lay.ev() + 1] = ev_rec.total();
-        out[lay.ev() + 2] = fs.map_or(f64::NAN, |(_, v)| v);
+        out[lay.ev() + 2] = fs.map_or(f64::NAN, |(_, v)| v - cost);
     }
 
     /// Coefficient records and destinations of every unit of a chunk, computed in parallel

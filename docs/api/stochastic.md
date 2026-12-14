@@ -7,6 +7,10 @@ Two-stage stochastic scheduling over equally probable realizations. The
 
 ::: minescheduling.evaluate_fixed_schedule
 
+::: minescheduling.optimize_transition_depth
+
+::: minescheduling.TransitionStudyResult
+
 ::: minescheduling.StochasticScheduleResult
 
 ::: minescheduling.RealizationChunk

@@ -254,7 +254,13 @@ fn solve_master(
             &cb[k * rs..(k + 1) * rs],
             &mut e,
         );
-        lp.add_col_with(obj, 0.0, 1.0, &e)?;
+        // With every unit forced, the cells of the last period hold y = 1.
+        let lb = if m.mine_all && cell_t[k] + 1 == m.tt {
+            1.0
+        } else {
+            0.0
+        };
+        lp.add_col_with(obj, lb, 1.0, &e)?;
     }
     second_stage_columns(m, &mut lp, &idx.up, &idx.lo, &idx.cv, &idx.fl, eta)?;
     let mut slack = Vec::new();
@@ -523,12 +529,39 @@ pub(crate) fn solve(
             *x = w[g as usize];
         }
         let max_abs = wn.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
+        // Forced extraction: a weight above twice the total absolute weight puts every node
+        // of the last period in the maximum closure, which is then the closure with
+        // y_{i,T-1} = 1; the weight is taken back out of the bound.
+        let mut forced = 0usize;
+        let mut big = 0.0;
+        if m.mine_all {
+            big = 2.0 * wn.iter().map(|x| x.abs()).sum::<f64>() + 1.0;
+            for (x, &g) in wn.iter_mut().zip(&te.gid) {
+                if g as usize % tt + 1 == tt {
+                    *x += big;
+                    forced += 1;
+                }
+            }
+        }
         let mut ws = PseudoflowWorkspace::new(&te.graph, &wn)?;
         // A tighter tie threshold than the solver default keeps the bound certified.
         ws.tie_threshold = 1e-12 * max_abs;
         run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
         let mask = ws.closure_mask(&te.graph);
-        bound += ws.closure_weight(&mask);
+        if forced > 0 {
+            let inside = te
+                .gid
+                .iter()
+                .zip(&mask)
+                .filter(|&(&g, &k)| k && g as usize % tt + 1 == tt)
+                .count();
+            if inside != forced {
+                return Err(SchedulingError::SolverError(
+                    "the forced pricing closure left out a unit that must be mined".into(),
+                ));
+            }
+        }
+        bound += ws.closure_weight(&mask) - big * forced as f64;
         // Every excluded strong root holds at most the tie threshold of excess.
         bound += nv as f64 * ws.tie_threshold;
         ub = ub.min(bound);

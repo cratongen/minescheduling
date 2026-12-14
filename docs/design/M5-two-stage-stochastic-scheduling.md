@@ -362,4 +362,19 @@ The shipped M5 differs from this design in these points:
   over every period assignment with the lagged feasibility rule.
 - **Acceptance oracles**: NumPy brute force over every period assignment on 5-unit, 2-period, 4-scenario instances (with and without CVaR, with a CVaR floor), the Rockafellar-Uryasev maximum over breakpoints, `schedule_openpit_dbs` with a hard capacity against a 1e8 surplus penalty at `S = 1`, the `S` identical realizations reduction, and the mean-grade reduction of the first-stage mode. The geological-risk discount is checked through the brute-force cash flows, not as a separate shift property.
 - **Fixed-schedule evaluation (L10)**: `evaluate_fixed_schedule` replays a given period vector through the report pass of `schedule_stochastic` and returns a `StochasticSchedule` with `method = "fixed"`. `lp_upper_bound`, `master_lower_bound`, and `toposort_threshold` are `Option<f64>` in Rust (None for an evaluated schedule, NaN in Python), so the JSON round trip keeps working. Its memory estimate leaves out the time-expanded graph, which it never builds. A missed CVaR floor is a `cvar_floor` warning, not an error. `summarize_period_schedule` reports the minimum, mean, maximum, P10, P50, and P90 over the realizations of ore tonnes, ore metal, and cumulative NPV. The value of the stochastic solution and the wait-and-see matrix live in example 07, not in library functions.
+- **Transition depth (L13)**: `optimize_transition_depth` (`crates/stochastic/src/transition.rs`)
+  loops over nested shells (AASMP ch. 37 and ch. 19). Per shell it schedules the whole shell
+  over the periods before the transition period and the stopes left by the pit and the crown
+  pillar from that period on, with this engine, and returns `E[NPV_OP] + E[NPV_UG] - C_z`, the
+  value per realization, the stope status, and the tonnes and metal of the pit, pillar, stope,
+  and other block sets. It needs three engine terms that `schedule_stochastic` does not expose
+  (`UnitTerms`): a per-unit cost subtracted from every destination value, a per-unit earliest
+  period (the core `Problem.earliest`, now also honoured by the move search), and forced
+  extraction of every unit. Forced extraction fixes the master cells of the last period at 1,
+  adds `2 sum |w| + 1` to the pricing weight of every last-period node so the closure holds all
+  of them (the weight is taken back out of the bound), bounds `y_{i,T-1}` below by 1 in the
+  extensive form, and keeps the move search and its kicks from unmining a unit. The stope
+  adjacency (eq. 12) and backfill exposure cap of the KB check are not rows here; the caller
+  declares a stope DAG that implies them (blueprint 06 §1.7). Oracle: the exact enumeration of
+  mining-kb `scheduling-extensions/py/test_op_ug_transition.py`, matched within 1e-6 per shell.
 - **Performance**: not measured.

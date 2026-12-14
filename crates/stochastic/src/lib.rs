@@ -16,6 +16,7 @@ pub mod schedule;
 mod search;
 mod stockpile;
 pub mod store;
+pub mod transition;
 
 pub use model::{DestinationStage, PeriodCvar, TargetKind, TargetRow};
 pub use schedule::{
@@ -25,3 +26,4 @@ pub use schedule::{
 pub use store::{
     ChunkedRealizationSource, DenseRealizations, RealizationChunkView, ScenarioSubset, stream,
 };
+pub use transition::{TransitionInputs, TransitionStudy, optimize_transition_depth};

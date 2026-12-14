@@ -10,7 +10,7 @@ use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::better;
 use minescheduling_core::toposort::{clean_fractions, threshold_round};
 use minescheduling_core::{
-    DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError,
+    DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, UNMINED,
 };
 use serde::{Deserialize, Serialize};
 
@@ -419,6 +419,7 @@ pub(crate) fn prepare(
     domain_destinations: &BTreeMap<i32, Vec<String>>,
     settings: &StochasticSettings,
     time_expanded: bool,
+    terms: &UnitTerms,
 ) -> Result<Prepared> {
     check_settings(settings)?;
     let (n, s) = (source.num_units(), source.num_scenarios());
@@ -466,6 +467,35 @@ pub(crate) fn prepare(
                 m.row_names[r]
             )));
         }
+    }
+    if let Some(cost) = terms.cost {
+        if cost.len() != n {
+            return Err(invalid(format!(
+                "unit costs have {} values; there are {n} units",
+                cost.len()
+            )));
+        }
+        if let Some(i) = cost.iter().position(|c| !(c.is_finite() && *c >= 0.0)) {
+            return Err(invalid(format!(
+                "unit cost {i} must be finite and >= 0; got {}",
+                cost[i]
+            )));
+        }
+        m.unit_cost = cost.to_vec();
+    }
+    if let Some(e) = terms.earliest
+        && e.len() != n
+    {
+        return Err(invalid(format!(
+            "earliest periods have {} values; there are {n} units",
+            e.len()
+        )));
+    }
+    m.mine_all = terms.mine_all;
+    if !m.piles.is_empty() && (terms.cost.is_some() || terms.earliest.is_some() || terms.mine_all) {
+        return Err(invalid(
+            "unit costs, earliest periods, and forced extraction are not supported with stockpiles",
+        ));
     }
     let chunk = settings.chunk_units;
     ensure_budget(
@@ -559,11 +589,18 @@ pub(crate) fn prepare(
         vec![0.0; n],
         m.df.clone(),
         Vec::new(),
-        vec![0; n],
+        terms.earliest.map_or_else(|| vec![0; n], <[usize]>::to_vec),
         vec![0; n],
     )?;
     if let Some(lags) = arc_lags {
         p = p.with_lags(arcs, lags)?;
+    }
+    if m.mine_all
+        && let Some(i) = p.earliest.iter().position(|&e| e >= tt)
+    {
+        return Err(invalid(format!(
+            "unit {i} cannot be mined before the horizon ends, and every unit must be mined"
+        )));
     }
     Ok(Prepared {
         m,
@@ -696,6 +733,55 @@ pub fn schedule_stochastic(
     scenario_warnings: &[(usize, String, String)],
     settings: &StochasticSettings,
 ) -> Result<StochasticSchedule> {
+    schedule_with(
+        source,
+        scenario_probabilities,
+        arcs,
+        arc_lags,
+        horizon,
+        dests,
+        rows,
+        stockpiles,
+        period_cvar,
+        stage,
+        domain_destinations,
+        scenarios,
+        scenario_warnings,
+        settings,
+        &UnitTerms::default(),
+    )
+}
+
+/// Per-unit terms that the transition study sets and `schedule_stochastic` does not expose.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnitTerms<'a> {
+    /// Undiscounted cost of each unit, charged in the period it is mined whatever its
+    /// destination.
+    pub cost: Option<&'a [f64]>,
+    /// First period each unit may be mined in.
+    pub earliest: Option<&'a [usize]>,
+    /// Every unit must be mined within the horizon.
+    pub mine_all: bool,
+}
+
+/// `schedule_stochastic` with per-unit costs, earliest periods, and forced extraction.
+pub(crate) fn schedule_with(
+    source: &dyn ChunkedRealizationSource,
+    scenario_probabilities: Option<&[f64]>,
+    arcs: &[(u32, u32)],
+    arc_lags: Option<&[u32]>,
+    horizon: &Horizon,
+    dests: &[DestinationRule],
+    rows: &[TargetRow],
+    stockpiles: &[StockpileSpec],
+    period_cvar: Option<PeriodCvar>,
+    stage: DestinationStage,
+    domain_destinations: &BTreeMap<i32, Vec<String>>,
+    scenarios: Option<&[usize]>,
+    scenario_warnings: &[(usize, String, String)],
+    settings: &StochasticSettings,
+    terms: &UnitTerms,
+) -> Result<StochasticSchedule> {
     let num_scenarios = source.num_scenarios();
     let sel = Selection::new(source, scenario_probabilities, scenarios, scenario_warnings)?;
     let source: &dyn ChunkedRealizationSource = match &sel.subset {
@@ -722,6 +808,7 @@ pub fn schedule_stochastic(
         domain_destinations,
         settings,
         true,
+        terms,
     )?;
     let provenance = echo(
         &m,
@@ -753,6 +840,12 @@ pub fn schedule_stochastic(
     )?;
     drop(te);
     let mut y = bz.y_lp.clone();
+    if m.mine_all {
+        // The master holds these at 1; remove the simplex round-off before rounding.
+        for i in 0..n {
+            y[i * tt + tt - 1] = 1.0;
+        }
+    }
     clean_fractions(&p, &mut y);
 
     // TopoSort rounding against the exact objective: per-unit thresholds, and the units in
@@ -852,6 +945,11 @@ pub fn schedule_stochastic(
     if !p.precedence_feasible(&state.period) {
         return Err(SchedulingError::SolverError(
             "the integer schedule breaks precedence".into(),
+        ));
+    }
+    if m.mine_all && state.period.contains(&UNMINED) {
+        return Err(SchedulingError::SolverError(
+            "the integer schedule leaves a unit unmined that must be mined".into(),
         ));
     }
 
@@ -971,6 +1069,7 @@ pub fn evaluate_fixed_schedule(
         domain_destinations,
         &settings,
         false,
+        &UnitTerms::default(),
     )?;
     let provenance = echo(
         &m,
@@ -1495,6 +1594,7 @@ mod tests {
                 &BTreeMap::new(),
                 &settings,
                 true,
+                &UnitTerms::default(),
             )
             .unwrap();
             let te = TimeExpandedGraph::build(&prep.p).unwrap();
@@ -1611,6 +1711,7 @@ mod tests {
                 &BTreeMap::new(),
                 &settings,
                 true,
+                &UnitTerms::default(),
             )
             .unwrap();
             let te = TimeExpandedGraph::build(&prep.p).unwrap();
@@ -1940,6 +2041,7 @@ mod tests {
             &BTreeMap::new(),
             &settings,
             true,
+            &UnitTerms::default(),
         )
         .unwrap();
         // A lower unit waits one period after its lag-0 parent and two after a lag-1 parent.

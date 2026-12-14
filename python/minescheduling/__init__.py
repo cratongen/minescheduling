@@ -27,6 +27,7 @@ from minescheduling._minescheduling import (
     _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
+    _TransitionStudy,
     _UndergroundSchedule,
     _UndergroundStrategicSchedule,
 )
@@ -47,6 +48,7 @@ from minescheduling._stockpile import (
     stockpile_bin_edges,
 )
 from minescheduling._strategic import UndergroundStrategicScheduleResult, schedule_underground_strategic
+from minescheduling._transition import TransitionStudyResult, optimize_transition_depth
 from minescheduling._underground import (
     UndergroundActivityScheduleResult,
     colour_primary_secondary_stopes,
@@ -82,6 +84,7 @@ for _cls in (
     _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
+    _TransitionStudy,
     _UndergroundSchedule,
     _UndergroundStrategicSchedule,
 ):
@@ -116,6 +119,7 @@ __all__ = [
     "StockpileSpec",
     "Table",
     "TargetDeviationRow",
+    "TransitionStudyResult",
     "UndergroundActivityScheduleResult",
     "UndergroundCapacity",
     "UndergroundStrategicScheduleResult",
@@ -126,6 +130,7 @@ __all__ = [
     "evaluate_fixed_schedule",
     "generate_schedule_phases",
     "optimize_lane_cutoffs",
+    "optimize_transition_depth",
     "schedule_openpit_dbs",
     "schedule_openpit_stockpiles_blending",
     "schedule_phase_benches",

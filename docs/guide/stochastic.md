@@ -225,6 +225,35 @@ The [07-risk-profiles example](../examples/07-risk-profiles/README.md) compares 
 and a mean-model schedule this way, and computes the value of the stochastic solution and the
 wait-and-see value with its cross-evaluation matrix (Froyland et al., AASMP ch. 10).
 
+## Transition depth
+
+`optimize_transition_depth` compares candidate open-pit to underground transition depths, one per
+nested shell (MacNeil and Dimitrakopoulos, AASMP ch. 37). For shell `z` with transition period
+`u_z` and capital `C_z` it:
+
+1. schedules every block of the shell over the periods before `u_z`, all of them mined;
+2. drops from the candidate's stope layout each stope with a block in the pit or in the crown
+   pillar of `z`, then each stope that needs a dropped stope;
+3. schedules the remaining stopes over the whole horizon, none before `u_z`;
+4. values the candidate at `E[NPV_OP] + E[NPV_UG] - C_z`, each expectation being the objective
+   of its schedule.
+
+A stope is a group of blocks, so its tonnes and grades come from its blocks in each realization.
+`block_cost` and `stope_cost` charge a per-unit cost in the mining period whatever the
+destination: haulage that grows with depth, or the discounted development, drilling, extraction,
+and fill cost of a stope. `TransitionStudyResult.npv_by_scenario` gives the distribution of each
+candidate's value over the realizations, `stope_status` says why each stope was dropped, and
+`balance` holds the tonnes and metal of the pit, crown pillar, stope, and other block sets, which
+`verify` checks add up to every block and match what the schedules mine. The source has no case
+study; the tests reproduce the exact toy of the mining-kb check
+`scheduling-extensions/py/test_op_ug_transition.py`. Example
+[08-transition-depth](../examples/08-transition-depth/README.md) runs the study on a seeded vein
+section.
+
+The open pit must end before the underground starts, as in the source. The KB check forbids
+adjacent stopes in one period and caps backfill exposure; here you declare a stope sequence with
+`stope_precedence_arcs` and lags that implies those rules, as the blueprint prescribes.
+
 ## Limits
 
 - The periods ignore the stockpiles, which only adapt the second stage. Lagged underground

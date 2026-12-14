@@ -10,6 +10,7 @@ mod shortterm;
 mod stochastic;
 mod stockpile;
 mod strategic;
+mod transition;
 mod underground;
 
 /// `minescheduling.errors.<kind>` raised with `message`.
@@ -95,6 +96,7 @@ fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     underground::register(m)?;
     strategic::register(m)?;
     stochastic::register(m)?;
+    transition::register(m)?;
     shortterm::register(m)?;
     report::register(m)?;
     Ok(())

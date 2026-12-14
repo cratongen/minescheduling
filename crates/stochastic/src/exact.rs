@@ -17,8 +17,9 @@ pub(crate) struct ExactOut {
 }
 
 /// The extensive form with continuous `y`: precedence and monotonicity rows, the side rows,
-/// then the second-stage columns. `y_{i,t}` is fixed at 0 before the unit's earliest period,
-/// and an arc with offset `d` reads `y_{i,t} <= y_{j,t-d}`.
+/// then the second-stage columns. `y_{i,t}` is fixed at 0 before the unit's earliest period
+/// (and `y_{i,T-1}` at 1 when every unit must be mined), and an arc with offset `d` reads
+/// `y_{i,t} <= y_{j,t-d}`.
 pub(crate) fn build(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
@@ -32,7 +33,9 @@ pub(crate) fn build(
     let mut lp = LpModel::new(Sense::Maximize);
     for i in 0..n {
         for t in 0..tt {
-            lp.add_col(0.0, 0.0, if t < p.earliest[i] { 0.0 } else { 1.0 })?;
+            let ub = if t < p.earliest[i] { 0.0 } else { 1.0 };
+            let lb = if m.mine_all && t + 1 == tt { ub } else { 0.0 };
+            lp.add_col(0.0, lb, ub)?;
         }
     }
     for i in 0..n {

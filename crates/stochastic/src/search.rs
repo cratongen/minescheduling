@@ -55,7 +55,7 @@ impl State {
 
 /// Feasible periods of unit `i` given the others: `[lo, hi]` and whether it may be unmined.
 fn window(m: &Model, p: &Problem, period: &[i32], i: usize) -> (i32, i32, bool) {
-    let mut lo = 0i32;
+    let mut lo = p.earliest[i] as i32;
     for (j, off) in p.lagged_predecessors(i) {
         let pj = period[j];
         if pj < 0 {
@@ -64,7 +64,7 @@ fn window(m: &Model, p: &Problem, period: &[i32], i: usize) -> (i32, i32, bool) 
         lo = lo.max(pj + off as i32);
     }
     let mut hi = m.tt as i32 - 1;
-    let mut may_unmine = true;
+    let mut may_unmine = !m.mine_all;
     for &j in p.graph.successors(i as u32) {
         let pj = period[j as usize];
         if pj >= 0 {
@@ -235,6 +235,9 @@ pub(crate) fn improve(
                     stack.push(j);
                 }
             }
+        }
+        if m.mine_all && period.contains(&UNMINED) {
+            continue;
         }
         let agg = aggregate(m, src, chunk_units, &[&period])?.remove(0);
         let cand = descend(State::new(m, period, agg))?;
