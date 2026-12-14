@@ -137,6 +137,43 @@ gap = sp.v_true_of_binned_plan - sp.v_bin
 assert np.all(gap >= -1e-6) and np.all(gap <= sp.delta_v_bound + 1e-6)
 assert sp.verify() <= 1e-9
 assert sp.scenario_warnings == flagged and sp.provenance["scenarios"] == list(range(10))
+# The LP relaxation holds the stockpile flows of every realization, so it bounds this objective.
+print(f"objective {sp.objective:.0f}, LP bound with the stockpile {sp.lp_upper_bound:.0f}")
+assert sp.objective <= sp.lp_upper_bound + 1e-6 * abs(sp.lp_upper_bound)
+
+# The period report: expected stockpile flows and their spread over the 10 realizations.
+report = ms.summarize_period_schedule(sp, destinations=destinations)
+print(
+    report.table()
+    .to_pandas()[
+        [
+            "low_grade_inflow_tonnes",
+            "low_grade_closing_tonnes",
+            "low_grade_closing_tonnes_p10",
+            "low_grade_closing_tonnes_p90",
+        ]
+    ]
+    .round(0)
+    .to_string()
+)
+assert report.balance_error <= 1e-9
+mined = sp.mined_tonnes @ mean
+assert np.allclose(
+    report["ore_mined_tonnes"] + report["waste_mined_tonnes"] + report["low_grade_inflow_tonnes"], mined
+)
+# Replaying the periods with the stockpile gives back the same second stage.
+replay = ms.evaluate_fixed_schedule(
+    sp.period,
+    10,
+    horizon,
+    destinations,
+    targets,
+    tonnes=tonnes,
+    realizations={"cu": cu[:, :10]},
+    stockpiles=[pile],
+    period_cvar=cvar,
+)
+assert np.array_equal(replay.period_cash_flow_by_scenario, sp.period_cash_flow_by_scenario)
 
 # Truck hours: hauling from deeper benches takes longer, so each tonne carries more hours.
 # A smooth row on the fleet hours charges each fall from one year to the next, so the

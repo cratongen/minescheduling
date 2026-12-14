@@ -390,7 +390,20 @@ fn estimate_bytes(m: &Model, arcs: usize, chunk: usize, time_expanded: bool) -> 
     let (nd, nq) = (m.dests.len() as u64, m.nq as u64);
     let nkj = m.piles.len() as u64 * m.piles.iter().map(Pile::max_bins).max().unwrap_or(0) as u64;
     let piles = nkj * tt * s * (2 * (2 + 2 * m.nr as u64 + 2 * nd + nq) + 6 + nd + 2 * nq) * 8;
-    graph + chunk.min(m.n) as u64 * (k * 8 + s * 4) + n * s * 4 + n * 32 + report + pooled + piles
+    // The relaxation data of every bin and the stockpile rows and columns of the master.
+    let relax = if time_expanded {
+        nkj * s * (4 + 2 * nq + 2 * m.nr as u64 * tt) * 8 + nkj * tt * s * (3 + nd) * 160
+    } else {
+        0
+    };
+    graph
+        + relax
+        + chunk.min(m.n) as u64 * (k * 8 + s * 4)
+        + n * s * 4
+        + n * 32
+        + report
+        + pooled
+        + piles
 }
 
 pub(crate) struct Prepared {
@@ -710,7 +723,7 @@ fn echo(
 /// Schedules the units against the realizations; see the crate documentation for the model.
 ///
 /// `stockpiles` add grade-binned stockpiles as second-stage recourse on the scheduled first
-/// stage (see `crate::stockpile`); with any, the result has no LP bound. `scenarios` runs on
+/// stage (see `crate::stockpile`), and their relaxation enters the LP bound. `scenarios` runs on
 /// a subset of the source's scenarios, in the given order, with `scenario_probabilities`
 /// (over all scenarios) renormalized on it. `scenario_warnings` are the
 /// `(scenario, code, message)` validation warnings of the input; the result keeps those of the
@@ -791,7 +804,7 @@ pub(crate) fn schedule_with(
     let Prepared {
         m,
         ev,
-        eta,
+        mut eta,
         p,
         resolved_penalties,
     } = prepare(
@@ -827,6 +840,13 @@ pub(crate) fn schedule_with(
     );
     let (n, s, tt) = (m.n, m.s, m.tt);
     let chunk = settings.chunk_units;
+    let rel = if m.piles.is_empty() {
+        None
+    } else {
+        let rel = stockpile::relaxation(&m, source, chunk)?;
+        stockpile::widen_eta(&m, &rel, &mut eta.lo, &mut eta.hi);
+        Some(rel)
+    };
     let te = TimeExpandedGraph::build(&p)?;
     let bz = bz::solve(
         &m,
@@ -837,7 +857,9 @@ pub(crate) fn schedule_with(
         &eta,
         &settings.bz,
         settings.max_memory_bytes,
+        rel.as_ref(),
     )?;
+    drop(rel);
     drop(te);
     let mut y = bz.y_lp.clone();
     if m.mine_all {
@@ -982,20 +1004,11 @@ pub(crate) fn schedule_with(
             ),
         ));
     }
-    // The relaxation prices no stockpile column, so with stockpiles it bounds nothing.
-    let piles = !m.piles.is_empty();
-    if piles {
-        warnings.push((
-            -1,
-            "stockpile_recourse".to_string(),
-            "the first stage was scheduled without the stockpiles and their reclaim was solved per scenario on it, so the result has no LP bound".to_string(),
-        ));
-    }
     Ok(StochasticSchedule {
         y_lp: y,
-        lp_upper_bound: (!piles).then_some(bz.upper_bound),
+        lp_upper_bound: Some(bz.upper_bound),
         // Without a floor-feasible master the schedule, which meets the floors, is the bound.
-        master_lower_bound: (!piles).then_some(if bz.master_lower_bound.is_finite() {
+        master_lower_bound: Some(if bz.master_lower_bound.is_finite() {
             bz.master_lower_bound
         } else {
             out.objective
@@ -1019,12 +1032,14 @@ pub(crate) fn schedule_with(
 /// schedule of a `StochasticSchedule` reproduces its cash flows. Precedence is not checked.
 /// The LP fields are NaN or 0, `y_lp` holds the 0/1 cumulative extraction of `period`,
 /// `method` is `"fixed"`, and a period CVaR below its floor is a `cvar_floor` warning.
+/// `stockpiles` solve the per-realization stockpile recourse of `schedule_stochastic` on `period`.
 pub fn evaluate_fixed_schedule(
     source: &dyn ChunkedRealizationSource,
     scenario_probabilities: Option<&[f64]>,
     horizon: &Horizon,
     dests: &[DestinationRule],
     rows: &[TargetRow],
+    stockpiles: &[StockpileSpec],
     period_cvar: Option<PeriodCvar>,
     stage: DestinationStage,
     domain_destinations: &BTreeMap<i32, Vec<String>>,
@@ -1063,7 +1078,7 @@ pub fn evaluate_fixed_schedule(
         horizon,
         dests,
         rows,
-        &[],
+        stockpiles,
         period_cvar,
         stage,
         domain_destinations,
@@ -1080,7 +1095,7 @@ pub fn evaluate_fixed_schedule(
         false,
         horizon,
         rows,
-        &[],
+        stockpiles,
         domain_destinations,
         chunk_units,
         max_memory_bytes,
@@ -1607,9 +1622,10 @@ mod tests {
                 &prep.eta,
                 &settings.bz,
                 None,
+                None,
             )
             .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta).unwrap();
+            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
             let sol = SimplexSolver::default().solve(&lp).unwrap();
             assert_eq!(sol.status, LpStatus::Optimal);
             let tol = 1e-6 * sol.objective.abs().max(1.0);
@@ -1724,9 +1740,10 @@ mod tests {
                 &prep.eta,
                 &settings.bz,
                 None,
+                None,
             )
             .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta).unwrap();
+            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
             let sol = SimplexSolver::default().solve(&lp).unwrap();
             assert_eq!(sol.status, LpStatus::Optimal);
             let tol = 1e-6 * sol.objective.abs().max(1.0);
@@ -1844,6 +1861,7 @@ mod tests {
             &horizon,
             &dests(),
             &rows(tt),
+            &[],
             cvar,
             DestinationStage::Both,
             &BTreeMap::new(),
@@ -1908,15 +1926,44 @@ mod tests {
             )
             .unwrap()
         };
-        let (plain, sp) = (run(&[]), run(&[pile()]));
-        assert_eq!(plain.period, sp.period);
-        assert_eq!(sp.lp_upper_bound, None);
+        let sp = run(&[pile()]);
+        let fixed = |piles: &[StockpileSpec]| {
+            evaluate_fixed_schedule(
+                &src,
+                None,
+                &horizon,
+                &dests(),
+                &all_rows,
+                piles,
+                Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                &sp.period,
+                5,
+                None,
+            )
+            .unwrap()
+        };
+        let plain = fixed(&[]);
         let tol = 1e-9 * plain.objective.abs().max(1.0);
         for sc in 0..c.s {
             // Sending nothing to the stockpile is one recourse plan, so the LP does no worse.
             let without: f64 = (0..tt).map(|t| plain.period_cash_flow[t * c.s + sc]).sum();
             assert!(sp.v_bin[sc] >= without - tol);
         }
+        // The relaxation carries the stockpile columns, so it bounds the schedule.
+        let ub = sp.lp_upper_bound.unwrap();
+        assert!(
+            ub.is_finite() && sp.objective <= ub + tol,
+            "{} > {ub}",
+            sp.objective
+        );
+        assert!(sp.warnings.iter().all(|w| w.1 != "stockpile_recourse"));
+        let again = fixed(&[pile()]);
+        assert_eq!(again.period_cash_flow, sp.period_cash_flow);
+        assert_eq!(again.bin_inflow_tonnes, sp.bin_inflow_tonnes);
+        assert_eq!(again.lp_upper_bound, None);
+        again.verify().unwrap();
         sp.verify().unwrap();
         let back = StochasticSchedule::from_json(&sp.to_json().unwrap()).unwrap();
         assert_eq!(back, sp);
@@ -1937,6 +1984,88 @@ mod tests {
             &StochasticSettings::default(),
         );
         assert!(first.is_err());
+    }
+
+    /// The decomposition with the stockpile columns reaches the extensive LP that holds them.
+    #[test]
+    fn stockpile_relaxation_matches_the_extensive_lp() {
+        let tt = 3;
+        let c = case(5, 8, 5);
+        let src =
+            DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
+        let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        for cvar in [None, Some(PeriodCvar::new(0.5, 0.3, None).unwrap())] {
+            let settings = StochasticSettings::default();
+            let mut prep = prepare(
+                &src,
+                None,
+                &c.arcs,
+                None,
+                &horizon,
+                &dests(),
+                &rows(tt),
+                &[pile()],
+                cvar.clone(),
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                &settings,
+                true,
+                &UnitTerms::default(),
+            )
+            .unwrap();
+            let rel = stockpile::relaxation(&prep.m, &src, 3).unwrap();
+            assert!(rel.tonnes.iter().sum::<f64>() > 0.0);
+            stockpile::widen_eta(&prep.m, &rel, &mut prep.eta.lo, &mut prep.eta.hi);
+            let te = TimeExpandedGraph::build(&prep.p).unwrap();
+            let out = bz::solve(
+                &prep.m,
+                &src,
+                3,
+                &te,
+                &prep.ev,
+                &prep.eta,
+                &settings.bz,
+                None,
+                Some(&rel),
+            )
+            .unwrap();
+            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, Some(&rel)).unwrap();
+            let sol = SimplexSolver::default().solve(&lp).unwrap();
+            assert_eq!(sol.status, LpStatus::Optimal);
+            let tol = 1e-6 * sol.objective.abs().max(1.0);
+            assert!(
+                (out.upper_bound - sol.objective).abs() <= tol,
+                "{cvar:?}: {} vs {}",
+                out.upper_bound,
+                sol.objective
+            );
+            assert!(out.master_lower_bound <= sol.objective + tol);
+            let plain = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
+            let plain = SimplexSolver::default().solve(&plain).unwrap();
+            assert!(sol.objective > plain.objective + tol);
+            // The first partition is not optimal here, so pricing splits cells.
+            assert!(out.iterations > 1);
+            let res = schedule_stochastic(
+                &src,
+                None,
+                &c.arcs,
+                None,
+                &horizon,
+                &dests(),
+                &rows(tt),
+                &[pile()],
+                cvar,
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                None,
+                &[],
+                &settings,
+            )
+            .unwrap();
+            let ub = res.lp_upper_bound.unwrap();
+            assert!(res.objective <= ub + tol, "{} > {ub}", res.objective);
+            res.verify().unwrap();
+        }
     }
 
     #[test]
@@ -2057,9 +2186,10 @@ mod tests {
             &prep.eta,
             &settings.bz,
             None,
+            None,
         )
         .unwrap();
-        let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta).unwrap();
+        let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
         let sol = SimplexSolver::default().solve(&lp).unwrap();
         assert_eq!(sol.status, LpStatus::Optimal);
         let tol = 1e-6 * sol.objective.abs().max(1.0);

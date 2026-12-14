@@ -10,8 +10,8 @@ underground or short-term schedule, and `minescheduling.plot` draws both with ma
 `table` with one row per period or bucket. It reads `OpenPitScheduleResult`,
 `StockpileScheduleResult`, `UndergroundStrategicScheduleResult`,
 `ShortTermScheduleResult`, and `StochasticScheduleResult` (pass its `destinations`; the
-report adds the P10, P50, and P90 of cumulative discounted cash flow and the period
-CVaR). Columns cover mined, ore, and waste tonnes, tonnes and head grade per
+report adds the P10, P50, and P90 of cumulative discounted cash flow, of each stockpile's
+inflow, reclaim, and closing tonnes, and the period CVaR). Columns cover mined, ore, and waste tonnes, tonnes and head grade per
 destination, mined and recovered metal, stockpile inflow, reclaim, and closing tonnes
 per pile and per grade bin, cash flow, discounted cash flow, cumulative NPV, and the LP
 upper bound. The summary checks mass, metal, and stockpile inventory balances to 1e-9

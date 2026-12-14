@@ -24,8 +24,10 @@ class PeriodReport:
     ``cash_flow``, ``discounted_cash_flow``, ``cumulative_npv``, ``lp_upper_bound`` (the same in
     every row, NaN without a bound), and for stochastic schedules the risk profile over the
     realizations: ``<q>_min``, ``<q>_mean``, ``<q>_max``, ``<q>_p10``, ``<q>_p50``, and ``<q>_p90`` for
-    ``q`` in ``ore_mined_tonnes`` (tonnes to processing destinations), ``ore_<attr>_metal``
-    (contained metal sent to processing), and ``cumulative_npv``, then ``period_cvar``.
+    ``q`` in ``ore_mined_tonnes`` (tonnes sent straight from the pit to processing destinations),
+    ``ore_<attr>_metal`` (contained metal sent straight to processing), ``cumulative_npv``, and
+    per stockpile ``<pile>_inflow_tonnes``, ``<pile>_reclaim_tonnes``, and
+    ``<pile>_closing_tonnes``, then ``period_cvar``.
 
     In every period ``mined_tonnes == ore_mined_tonnes + waste_mined_tonnes + sum of the
     stockpile inflows``, and ``discounted_cash_flow`` sums to the schedule's NPV.
@@ -307,41 +309,74 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
             "a stochastic schedule does not keep its destination rules; pass destinations=[...] "
             "as given to schedule_stochastic"
         )
-    if res.stockpile_names:
-        raise InvalidInput(
-            "summarize_period_schedule does not cover the stockpiles of a stochastic schedule; "
-            "read bin_inflow_tonnes, bin_reclaim_tonnes, and bin_closing_tonnes from the result"
-        )
     dests = list(destinations)
     if [d.name for d in dests] != list(res.destination_names):
         raise InvalidInput(
             f"destinations {[d.name for d in dests]} do not match the schedule's {res.destination_names}"
         )
     hz = res.horizon
-    nt, ns = res.num_periods, res.num_scenarios
+    nt, nd = res.num_periods, len(dests)
     p = np.asarray(res.scenario_probabilities)
     names = sorted({d.metal_attribute for d in dests if d.metal_attribute is not None and d.kind != "waste"})
-    tons = np.asarray(res.destination_tonnes) @ p
-    metal = np.asarray(res.destination_metal) @ p
+    piles = list(res.stockpile_names)
+    # Per scenario: what reaches each destination straight from the pit, and per stockpile the
+    # inflow (tonnes and metal), the reclaim to each destination, and the closing inventory.
+    direct_t = np.asarray(res.destination_tonnes).copy()
+    direct_m = np.asarray(res.destination_metal).copy()
     flows = _Flows(nt, names)
-    mined_t = np.zeros(nt)
-    mined_m = np.zeros((nt, len(names)))
+    pile_cols: list[tuple[str, np.ndarray]] = []
+    closing = []
+    if piles:
+        attrs = list(res.attribute_names)
+        reclaim = res.bin_reclaim_tonnes  # (K, J, D, T, S)
+        out = reclaim.sum(axis=2)
+        in_m, close_m = res.bin_inflow_metal, res.bin_closing_metal  # (K, J, Q, T, S)
+        prev_m = np.concatenate([np.zeros_like(close_m[..., :1, :]), close_m[..., :-1, :]], axis=-2)
+        # Perfect mixing gives every tonne reclaimed from a bin in a period the same grade.
+        reclaimed_m = prev_m + in_m - close_m
+        share = np.divide(reclaim, out[:, :, None], out=np.zeros_like(reclaim), where=out[:, :, None] > 0)
+        inflow = res.bin_inflow_tonnes
+        for k, name in enumerate(piles):
+            m_in = np.zeros((nt, len(names)))
+            for a, attr in enumerate(names):
+                m_in[:, a] = in_m[k, :, attrs.index(attr)].sum(axis=0) @ p
+            flows.add(np.arange(nt), -1, nd + k, inflow[k].sum(axis=0) @ p, m_in)
+            for d, rule in enumerate(dests):
+                r_t = reclaim[k, :, d].sum(axis=0)
+                m = np.zeros((nt, len(names)))
+                if rule.metal_attribute in names and rule.kind != "waste":
+                    q = attrs.index(rule.metal_attribute)
+                    r_m = (share[k, :, d] * reclaimed_m[k, :, q]).sum(axis=0)
+                    m[:, names.index(rule.metal_attribute)] = r_m @ p
+                    direct_m[d] -= r_m
+                flows.add(np.arange(nt), k, d, r_t @ p, m)
+                direct_t[d] -= r_t
+            closing.append(res.bin_closing_tonnes[k] @ p)
+            pile_cols += [
+                (f"{name}_inflow_tonnes", inflow[k].sum(axis=0)),
+                (f"{name}_reclaim_tonnes", reclaim[k].sum(axis=(0, 1))),
+                (f"{name}_closing_tonnes", res.bin_closing_tonnes[k].sum(axis=0)),
+            ]
     for d, rule in enumerate(dests):
         m = np.zeros((nt, len(names)))
         if rule.metal_attribute in names and rule.kind != "waste":
-            m[:, names.index(rule.metal_attribute)] = metal[d]
-        flows.add(np.arange(nt), -1, d, tons[d], m)
-        mined_t += tons[d]
-        mined_m += m
+            m[:, names.index(rule.metal_attribute)] = direct_m[d] @ p
+        flows.add(np.arange(nt), -1, d, direct_t[d] @ p, m)
+    period, source, _, _, metal = flows.arrays()
+    pit = source < 0
+    mined_t = np.asarray(res.mined_tonnes) @ p
+    # The result keeps metal per destination only, so mined metal is what the pit flows carry.
+    mined_m = np.array([metal[pit & (period == t)].sum(axis=0) for t in range(nt)]).reshape(nt, len(names))
     cf = np.asarray(res.period_cash_flow_by_scenario)
     df = np.asarray(hz.discount_factors)
     cum = np.cumsum(cf, axis=0)
     processing = [d for d, rule in enumerate(dests) if rule.kind != "waste"]
-    per_scenario = [("ore_mined_tonnes", np.asarray(res.destination_tonnes)[processing].sum(axis=0))]
+    per_scenario = [("ore_mined_tonnes", direct_t[processing].sum(axis=0))]
     for a in names:
         rows = [d for d in processing if dests[d].metal_attribute == a]
-        per_scenario.append((f"ore_{a}_metal", np.asarray(res.destination_metal)[rows].sum(axis=0)))
+        per_scenario.append((f"ore_{a}_metal", direct_m[rows].sum(axis=0)))
     per_scenario.append(("cumulative_npv", cum))
+    per_scenario += pile_cols
     extra = []
     for name, x in per_scenario:
         extra += [(f"{name}_min", x.min(axis=1)), (f"{name}_mean", x @ p), (f"{name}_max", x.max(axis=1))]
@@ -350,17 +385,16 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
             for q in (10, 50, 90)
         ]
     extra.append(("period_cvar", np.asarray(res.period_cvar)))
-    del ns
     return _summarize(
         labels=hz.labels,
         duration_years=hz.period_years,
         discount=df,
         destinations=dests,
-        stockpiles=[],
+        stockpiles=piles,
         flows=flows,
         mined_tonnes=mined_t,
         mined_metal=mined_m,
-        bin_closing=[],
+        bin_closing=closing,
         cash_flow=(cf @ p) / df,
         lp_upper_bound=res.lp_upper_bound,
         extra=extra,
@@ -382,10 +416,11 @@ def summarize_period_schedule(schedule: Any, *, destinations: Sequence[Any] | No
         :class:`UndergroundStrategicScheduleResult` (its routing, with the underground costs in
         the cash flow), :class:`ShortTermScheduleResult` (one row per bucket; the cash flow is
         net of soft blending penalties, so the discounted cash flow sums to the objective), or
-        :class:`StochasticScheduleResult` (expected tonnes and cash flow; the minimum, mean,
-        maximum, P10, P50, and P90 over the realizations of ore tonnes, ore metal, and cumulative
-        discounted cash flow; and the period CVaR), from :func:`schedule_stochastic` without
-        stockpiles or :func:`evaluate_fixed_schedule`.
+        :class:`StochasticScheduleResult` (expected tonnes, stockpile flows, and cash flow; the
+        minimum, mean, maximum, P10, P50, and P90 over the realizations of ore tonnes and ore
+        metal sent straight from the pit, cumulative discounted cash flow, and each stockpile's
+        inflow, reclaim, and closing tonnes; and the period CVaR), from
+        :func:`schedule_stochastic` or :func:`evaluate_fixed_schedule`.
     destinations
         The destination rules of a stochastic schedule, which does not keep them. Ignored for
         the other schedules.
@@ -398,8 +433,7 @@ def summarize_period_schedule(schedule: Any, *, destinations: Sequence[Any] | No
     Raises
     ------
     InvalidInput
-        An unsupported schedule (a stochastic schedule with stockpiles among them), or missing
-        or mismatched destinations for a stochastic one.
+        An unsupported schedule, or missing or mismatched destinations for a stochastic one.
     SolverError
         When the schedule's flows do not balance.
 

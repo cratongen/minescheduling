@@ -7,6 +7,7 @@ use minescheduling_core::{Problem, Result, UNMINED};
 use crate::bz::{EtaBox, first_stage_entries, second_stage_columns};
 use crate::eval::{Agg, PeriodEval};
 use crate::model::Model;
+use crate::stockpile::{Relaxation, pile_columns, pile_rows};
 use crate::store::{ChunkedRealizationSource, stream};
 
 const NONE: usize = usize::MAX;
@@ -19,13 +20,14 @@ pub(crate) struct ExactOut {
 /// The extensive form with continuous `y`: precedence and monotonicity rows, the side rows,
 /// then the second-stage columns. `y_{i,t}` is fixed at 0 before the unit's earliest period
 /// (and `y_{i,T-1}` at 1 when every unit must be mined), and an arc with offset `d` reads
-/// `y_{i,t} <= y_{j,t-d}`.
+/// `y_{i,t} <= y_{j,t-d}`. With `rel`, the stockpile rows and columns of the relaxation follow.
 pub(crate) fn build(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
     p: &Problem,
     eta: &EtaBox,
+    rel: Option<&Relaxation>,
 ) -> Result<LpModel> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
     let lay = m.layout();
@@ -95,11 +97,30 @@ pub(crate) fn build(
     let mut coef = Vec::new();
     let mut dest = Vec::new();
     let mut e = Vec::new();
+    // Entries of the y columns in the stockpile link rows, at `(kj T + t) S + s`.
+    let mut link: Vec<Vec<(usize, f64)>> = match rel {
+        Some(_) => vec![Vec::new(); m.piles.len() * m.jmax * tt * s],
+        None => Vec::new(),
+    };
     stream(src, chunk_units, &mut |view| {
         m.chunk(&view, &mut coef, &mut dest);
         for u in 0..view.num_units {
             let i = view.first_unit + u;
             let rec = &coef[u * k..(u + 1) * k];
+            if rel.is_some() {
+                for sc in 0..s {
+                    if let Some((pk, j)) = m.bin(&view, u, sc) {
+                        let kj = pk * m.jmax + j;
+                        let ton = rec[lay.ton() + sc];
+                        for t in 0..tt {
+                            link[(kj * tt + t) * s + sc].push((i * tt + t, -ton));
+                            if t + 1 < tt {
+                                link[(kj * tt + t + 1) * s + sc].push((i * tt + t, ton));
+                            }
+                        }
+                    }
+                }
+            }
             let (v, ab) = (&rec[lay.v()..lay.v() + s], &rec[lay.a(0)..]);
             for t in 0..tt {
                 e.clear();
@@ -157,6 +178,10 @@ pub(crate) fn build(
     }
     drop(rows);
     second_stage_columns(m, &mut lp, &up, &lo, &cv, &fl, eta)?;
+    if let Some(rel) = rel {
+        let rows = pile_rows(m, rel, &mut lp, Some(&link))?;
+        pile_columns(m, rel, &mut lp, &rows, &up, &lo, &cv)?;
+    }
     Ok(lp)
 }
 
@@ -175,7 +200,7 @@ pub(crate) fn solve(
     seed: u64,
 ) -> Result<ExactOut> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
-    let lp = build(m, src, chunk_units, p, eta)?;
+    let lp = build(m, src, chunk_units, p, eta, None)?;
     let mut integer = vec![true; n * tt];
     integer.resize(lp.num_cols(), false);
 

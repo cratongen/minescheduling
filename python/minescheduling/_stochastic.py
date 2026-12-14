@@ -727,12 +727,14 @@ def schedule_stochastic(
         are global: ``bin_edges``, or edges chosen by ``edge_method`` from every eligible grade of
         every realization, weighted by probability times tonnes. In each realization a mined unit
         joins the bin that holds its grade, in the first stockpile whose grade window holds it and
-        whose reclaim destinations its domain allows. The first stage is scheduled without the
-        stockpiles. Then, per realization, an LP sends a share of each bin's members mined in a
-        period to the stockpile and reclaims it to the reclaim destinations, maximizing that
-        realization's cash flow; reclaim is valued at the conservative bin edges. The result
-        then has no LP bound. Needs ``destination_stage`` ``"recourse"`` or ``"both"`` and no CVaR
-        floor.
+        whose reclaim destinations its domain allows. The LP relaxation carries, per realization,
+        the diverted, reclaimed, and closing tonnes of every bin, valued at the bin's optimistic
+        edges, so ``lp_upper_bound`` bounds the schedule with its stockpiles and the LP
+        fractions see them. Once the periods are fixed, per realization, an LP sends a share of
+        each bin's members mined in a period to the stockpile and reclaims it to the reclaim
+        destinations, maximizing that realization's cash flow; reclaim is valued at the
+        conservative bin edges. Needs ``destination_stage`` ``"recourse"`` or ``"both"`` and no
+        CVaR floor.
     scenarios
         Input indices of the realizations to run on, in the order of the result. The
         probabilities, checked over all S, are renormalized on them.
@@ -894,6 +896,7 @@ def evaluate_fixed_schedule(
     domain_destinations: Mapping[int, Sequence[str]] | None = None,
     chunk_supplier: Callable[[], Iterable[RealizationChunk]] | None = None,
     scenario_probabilities: Any = None,
+    stockpiles: Sequence[_ext.StockpileSpec] = (),
     period_cvar: _ext.PeriodCvarConfig | None = None,
     destination_stage: str = "recourse",
     chunk_blocks: int = 8192,
@@ -924,6 +927,10 @@ def evaluate_fixed_schedule(
         The realizations, as in :func:`schedule_stochastic`, with N units.
     chunk_supplier, scenario_probabilities, period_cvar, destination_stage
         As in :func:`schedule_stochastic`.
+    stockpiles
+        Grade-binned stockpiles (:class:`StockpileSpec`). Each realization's stockpile LP of
+        :func:`schedule_stochastic` runs on the given periods, so the schedule of a result with
+        stockpiles, replayed with the same stockpiles, returns its cash flows and bin flows.
     chunk_blocks
         Units per realization chunk of the in-memory arrays.
     max_memory_bytes
@@ -941,9 +948,11 @@ def evaluate_fixed_schedule(
     ------
     InvalidInput
         A period outside [-1, T) or of the wrong length, bad arrays, a non-finite realization,
-        or probabilities that do not sum to 1.
+        probabilities that do not sum to 1, or stockpiles that :func:`schedule_stochastic`
+        rejects.
     MissingColumn
-        A destination or target row reads an attribute that is not among the realizations.
+        A destination, target row, or stockpile reads an attribute that is not among the
+        realizations.
 
     Examples
     --------
@@ -985,6 +994,7 @@ def evaluate_fixed_schedule(
         domain_destinations,
         chunk_supplier,
         scenario_probabilities,
+        stockpiles,
     )
     inner = _ext._evaluate_fixed_schedule(
         n,
@@ -1002,6 +1012,7 @@ def evaluate_fixed_schedule(
         period_cvar,
         destination_stage,
         allowed,
+        list(stockpiles),
         int(chunk_blocks),
         None if max_memory_bytes is None else int(max_memory_bytes),
     )

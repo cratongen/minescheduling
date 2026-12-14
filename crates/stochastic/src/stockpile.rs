@@ -26,7 +26,7 @@ use minescheduling_openpit::stockpile::{EdgeMethod, StockpileSpec, bin_of};
 
 use crate::eval::Agg;
 use crate::model::{Measure, Model, invalid};
-use crate::store::RealizationChunkView;
+use crate::store::{ChunkedRealizationSource, RealizationChunkView, stream};
 
 /// A validated stockpile.
 #[derive(Clone, Debug)]
@@ -334,6 +334,322 @@ impl Model {
         } else {
             hi[q]
         }
+    }
+}
+
+/// The stockpile columns of the LP relaxation, per bin `kj = k J + j` and realization `s`, from
+/// every member of the bin whether mined or not. A share of the members mined in a period is
+/// diverted, so per diverted tonne its value and row terms lie between the extremes of the
+/// members per tonne; the relaxation takes the favourable extreme, and reclaim enters at the
+/// optimistic edges of the members' grades. Every plan of `plan_scenario` is then feasible in
+/// the relaxation at no lower cash flow, which makes its optimum an upper bound.
+pub(crate) struct Relaxation {
+    /// Member tonnes at `kj S + s`.
+    pub tonnes: Vec<f64>,
+    /// Lowest and highest undiscounted direct value per member tonne.
+    pub v_lo: Vec<f64>,
+    pub v_hi: Vec<f64>,
+    /// Attribute range of the members at `(kj S + s) Q + q`.
+    pub lo: Vec<f64>,
+    pub hi: Vec<f64>,
+    /// Per member tonne, the largest `a - gu b` and the smallest `a - gl b` of row `r` in
+    /// period `t`, at `((kj S + s) R + r) T + t`; 0 for rows that keep diverted tonnes.
+    pub up: Vec<f64>,
+    pub dn: Vec<f64>,
+}
+
+/// One streamed pass over the realizations for the relaxation data of every bin.
+pub(crate) fn relaxation(
+    m: &Model,
+    src: &dyn ChunkedRealizationSource,
+    chunk_units: usize,
+) -> Result<Relaxation> {
+    let (s, nq, nr, tt) = (m.s, m.nq, m.nr, m.tt);
+    let nks = m.piles.len() * m.jmax * s;
+    let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut x = Relaxation {
+        tonnes: vec![0.0; nks],
+        v_lo: vec![inf; nks],
+        v_hi: vec![ninf; nks],
+        lo: vec![inf; nks * nq],
+        hi: vec![ninf; nks * nq],
+        up: vec![ninf; nks * nr * tt],
+        dn: vec![inf; nks * nr * tt],
+    };
+    let lay = m.layout();
+    let k = lay.k();
+    let (mut coef, mut dest) = (Vec::new(), Vec::new());
+    stream(src, chunk_units, &mut |view| {
+        m.chunk(&view, &mut coef, &mut dest);
+        for u in 0..view.num_units {
+            let rec = &coef[u * k..(u + 1) * k];
+            for sc in 0..s {
+                let Some((pk, j)) = m.bin(&view, u, sc) else {
+                    continue;
+                };
+                let b = (pk * m.jmax + j) * s + sc;
+                // Eligibility needs positive tonnes.
+                let ton = rec[lay.ton() + sc];
+                x.tonnes[b] += ton;
+                let v = rec[lay.v() + sc] / ton;
+                x.v_lo[b] = x.v_lo[b].min(v);
+                x.v_hi[b] = x.v_hi[b].max(v);
+                for q in 0..nq {
+                    let g = view.attributes[q][u * s + sc];
+                    x.lo[b * nq + q] = x.lo[b * nq + q].min(g);
+                    x.hi[b * nq + q] = x.hi[b * nq + q].max(g);
+                }
+                for (r, meas) in m.measure.iter().enumerate() {
+                    let (a, bb) = if matches!(meas, Measure::Tonnes | Measure::Attr(_, None)) {
+                        (0.0, 0.0)
+                    } else {
+                        (rec[lay.a(r) + sc] / ton, rec[lay.b(r) + sc] / ton)
+                    };
+                    for t in 0..tt {
+                        let (o, q) = ((b * nr + r) * tt + t, r * tt + t);
+                        x.up[o] = x.up[o].max(a - m.gu[q] * bb);
+                        x.dn[o] = x.dn[o].min(a - m.gl[q] * bb);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(x)
+}
+
+/// Rows of the stockpile part of the relaxation, indexed `(kj T + t) S + s` (`NONE` where the bin
+/// has no member in `s`): the link `f - E(x) <= 0` of the diverted tonnes `f` to the bin tonnes
+/// `E` mined in `t`, and the inventory balance `c_t - c_{t-1} - f_t + sum_d r_t = 0`. Capacity
+/// rows `sum_j c[k,j,t] <= cap_k` are at `(k T + t) S + s`.
+pub(crate) struct PileRows {
+    pub link: Vec<usize>,
+    pub stock: Vec<usize>,
+    pub cap: Vec<usize>,
+}
+
+/// A stockpile column of the relaxation: objective, upper bound, and entries.
+pub(crate) struct PileCol {
+    pub obj: f64,
+    pub ub: f64,
+    pub entries: Vec<(usize, f64)>,
+}
+
+pub(crate) const NONE: usize = usize::MAX;
+
+/// Adds the stockpile rows. `link` holds the entries of the first-stage columns in each link
+/// row when those columns already exist; otherwise they come later.
+pub(crate) fn pile_rows(
+    m: &Model,
+    rel: &Relaxation,
+    lp: &mut LpModel,
+    link: Option<&[Vec<(usize, f64)>]>,
+) -> Result<PileRows> {
+    let (tt, s, jj) = (m.tt, m.s, m.jmax);
+    let nkj = m.piles.len() * jj;
+    let mut out = PileRows {
+        link: vec![NONE; nkj * tt * s],
+        stock: vec![NONE; nkj * tt * s],
+        cap: vec![NONE; m.piles.len() * tt * s],
+    };
+    for kj in 0..nkj {
+        for sc in 0..s {
+            if rel.tonnes[kj * s + sc] == 0.0 {
+                continue;
+            }
+            for t in 0..tt {
+                let i = (kj * tt + t) * s + sc;
+                out.link[i] = lp.add_row(f64::NEG_INFINITY, 0.0, link.map_or(&[], |l| &l[i]))?;
+                out.stock[i] = lp.add_row(0.0, 0.0, &[])?;
+            }
+        }
+    }
+    for (k, p) in m.piles.iter().enumerate() {
+        if !p.capacity.is_finite() {
+            continue;
+        }
+        for sc in 0..s {
+            if (0..p.bins()).all(|j| rel.tonnes[(k * jj + j) * s + sc] == 0.0) {
+                continue;
+            }
+            for t in 0..tt {
+                out.cap[(k * tt + t) * s + sc] = lp.add_row(f64::NEG_INFINITY, p.capacity, &[])?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Entries of a first-stage column of period `tk` whose members of bin `kj` weigh `e[kj S + s]`
+/// tonnes: the column enters `x` of `tk` with +1 and of `tk + 1` with -1.
+pub(crate) fn link_entries(
+    m: &Model,
+    rows: &PileRows,
+    tk: usize,
+    e: &[f64],
+    out: &mut Vec<(usize, f64)>,
+) {
+    let (tt, s) = (m.tt, m.s);
+    for (b, &w) in e.iter().enumerate() {
+        if w == 0.0 {
+            continue;
+        }
+        let (kj, sc) = (b / s, b % s);
+        out.push((rows.link[(kj * tt + tk) * s + sc], -w));
+        if tk + 1 < tt {
+            out.push((rows.link[(kj * tt + tk + 1) * s + sc], w));
+        }
+    }
+}
+
+/// Adds the diverted tonnes `f`, reclaim `r`, and closing inventory `c` of every bin, period,
+/// and realization, each boxed by the bin's member tonnes, with their entries in the target
+/// (`up`, `lo`) and CVaR (`cv`) rows of their period and in the stockpile rows.
+pub(crate) fn pile_columns(
+    m: &Model,
+    rel: &Relaxation,
+    lp: &mut LpModel,
+    rows: &PileRows,
+    up: &[usize],
+    lo: &[usize],
+    cv: &[usize],
+) -> Result<Vec<PileCol>> {
+    let (tt, s, nr, nq, jj) = (m.tt, m.s, m.nr, m.nq, m.jmax);
+    let mut cols = Vec::new();
+    for (k, p) in m.piles.iter().enumerate() {
+        for j in 0..p.bins() {
+            let kj = k * jj + j;
+            for sc in 0..s {
+                let b = kj * s + sc;
+                let ub = rel.tonnes[b];
+                if ub == 0.0 {
+                    continue;
+                }
+                let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
+                for t in 0..tt {
+                    let i = (kj * tt + t) * s + sc;
+                    let mut add = |cash: f64, mut entries: Vec<(usize, f64)>| -> Result<()> {
+                        if m.cvar_rows {
+                            entries.push((cv[t * s + sc], -cash));
+                        }
+                        let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
+                        lp.add_col_with(obj, 0.0, ub, &entries)?;
+                        cols.push(PileCol { obj, ub, entries });
+                        Ok(())
+                    };
+                    // Diverted tonnes: the least value and the row terms that help most.
+                    let mut e = vec![(rows.link[i], 1.0), (rows.stock[i], -1.0)];
+                    for r in 0..nr {
+                        let (q, o) = (r * tt + t, (b * nr + r) * tt + t);
+                        if m.has_up[q] {
+                            e.push((up[q * s + sc], -rel.up[o]));
+                        }
+                        if m.has_lo[q] {
+                            e.push((lo[q * s + sc], rel.dn[o]));
+                        }
+                    }
+                    add(m.df[t] * (-p.mine_cost - rel.v_lo[b]), e)?;
+                    for &d in &p.reclaim {
+                        let q =
+                            m.dest_attr[d].expect("processing destinations have a metal attribute");
+                        let g = if payable(&m.dests[d]) >= 0.0 {
+                            ghi[q]
+                        } else {
+                            glo[q]
+                        };
+                        let mut e = vec![(rows.stock[i], 1.0)];
+                        for r in 0..nr {
+                            let qr = r * tt + t;
+                            if m.has_up[qr] {
+                                let (ca, cb) = m.reclaim_terms(r, d, glo);
+                                e.push((up[qr * s + sc], ca - m.gu[qr] * cb));
+                            }
+                            if m.has_lo[qr] {
+                                let (ca, cb) = m.reclaim_terms(r, d, ghi);
+                                e.push((lo[qr * s + sc], -(ca - m.gl[qr] * cb)));
+                            }
+                        }
+                        add(m.df[t] * m.reclaim_value(k, d, g), e)?;
+                    }
+                    let mut e = vec![(rows.stock[i], 1.0)];
+                    if t + 1 < tt {
+                        e.push((rows.stock[i + s], -1.0));
+                    }
+                    let cap = rows.cap[(k * tt + t) * s + sc];
+                    if cap != NONE {
+                        e.push((cap, 1.0));
+                    }
+                    add(-m.df[t] * p.holding, e)?;
+                }
+            }
+        }
+    }
+    Ok(cols)
+}
+
+/// Lagrangian value of the stockpile columns at the row multipliers `y` (non-negative on the
+/// link and capacity rows): each column sits at its upper bound when its reduced cost is
+/// positive, plus the capacity terms. Valid for any such multipliers.
+pub(crate) fn pile_lagrangian(m: &Model, rows: &PileRows, cols: &[PileCol], y: &[f64]) -> f64 {
+    let mut out = 0.0;
+    for c in cols {
+        let rc = c.obj - c.entries.iter().map(|&(r, a)| y[r] * a).sum::<f64>();
+        out += rc.max(0.0) * c.ub;
+    }
+    for (kt, &row) in rows.cap.iter().enumerate() {
+        if row != NONE {
+            out += y[row] * m.piles[kt / (m.tt * m.s)].capacity;
+        }
+    }
+    out
+}
+
+/// Widens the box of `eta_t` by the most the stockpile columns can move one realization's cash
+/// flow in period `t`: per member tonne, the diverted value and mining cost, the reclaim value,
+/// the holding cost, and the penalties of the row terms of diverted and reclaimed tonnes.
+pub(crate) fn widen_eta(m: &Model, rel: &Relaxation, lo: &mut [f64], hi: &mut [f64]) {
+    let (tt, s, nr, nq, jj) = (m.tt, m.s, m.nr, m.nq, m.jmax);
+    for t in 0..tt {
+        let mut most = 0.0f64;
+        for sc in 0..s {
+            let mut sum = 0.0;
+            for (k, p) in m.piles.iter().enumerate() {
+                for j in 0..p.bins() {
+                    let b = (k * jj + j) * s + sc;
+                    if rel.tonnes[b] == 0.0 {
+                        continue;
+                    }
+                    let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
+                    let mut value =
+                        p.mine_cost + rel.v_lo[b].abs().max(rel.v_hi[b].abs()) + p.holding;
+                    let mut rows = 0.0;
+                    for &d in &p.reclaim {
+                        let q =
+                            m.dest_attr[d].expect("processing destinations have a metal attribute");
+                        value += m
+                            .reclaim_value(k, d, glo[q])
+                            .abs()
+                            .max(m.reclaim_value(k, d, ghi[q]).abs());
+                    }
+                    for r in 0..nr {
+                        let q = r * tt + t;
+                        let o = (b * nr + r) * tt + t;
+                        let mut move_ = rel.up[o].abs().max(rel.dn[o].abs());
+                        for &d in &p.reclaim {
+                            for g in [glo, ghi] {
+                                let (ca, cb) = m.reclaim_terms(r, d, g);
+                                move_ += (ca - m.gu[q] * cb).abs().max((ca - m.gl[q] * cb).abs());
+                            }
+                        }
+                        rows += (m.c_plus[r] + m.c_minus[r]) * move_;
+                    }
+                    sum += rel.tonnes[b] * (m.df[t] * value + m.rf[t] * rows);
+                }
+            }
+            most = most.max(sum);
+        }
+        lo[t] -= most;
+        hi[t] += most;
     }
 }
 

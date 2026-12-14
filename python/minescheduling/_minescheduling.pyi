@@ -1381,6 +1381,7 @@ def _evaluate_fixed_schedule(
     period_cvar: PeriodCvarConfig | None,
     destination_stage: str,
     domain_destinations: Mapping[int, Sequence[str]],
+    stockpiles: Sequence[StockpileSpec],
     chunk_blocks: int,
     max_memory_bytes: int | None,
 ) -> _StochasticSchedule: ...

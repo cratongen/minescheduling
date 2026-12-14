@@ -803,7 +803,8 @@ def _pile(**kw: object) -> ms.StockpileSpec:
 def test_stockpile_recourse_matches_the_hand_optimum() -> None:
     """Units B (low grade), A (needs B), C (needs A, 200 t); a 200 t/period mining cap leaves
     A and B in period 0 and C in period 1, where the mill has room. Diverting B and reclaiming
-    it in period 1 saves the period-0 surplus penalty of 10 per tonne in both realizations."""
+    it in period 1 saves the period-0 surplus penalty of 10 per tonne in both realizations.
+    The LP relaxation with the stockpile columns bounds this optimum (L15)."""
     cu = np.array([[0.8, 0.6], [2.0, 2.0], [1.5, 1.5]])
     tonnes = np.array([100.0, 100.0, 200.0])
     arcs = np.array([[1, 0], [2, 1]])
@@ -835,9 +836,13 @@ def test_stockpile_recourse_matches_the_hand_optimum() -> None:
     np.testing.assert_allclose(res.destination_tonnes[0], [[100.0, 100.0], [300.0, 300.0]])
     assert np.all(res.surplus("feed") <= 1e-9)
     np.testing.assert_array_equal(res.bin_edges[0], [0.6, 0.8])
-    # The stockpile-free relaxation does not bound the stockpile recourse, so it is left out.
-    assert res.objective > plain.lp_upper_bound and np.isnan(res.lp_upper_bound)
-    assert [w[1] for w in res.warnings] == ["stockpile_recourse"]
+    # The stockpile-free relaxation does not bound the stockpile recourse; the relaxation with the
+    # stockpile columns does.
+    assert res.objective > plain.lp_upper_bound
+    # One member per bin, so the optimistic and conservative edges agree; the bound meets the optimum.
+    assert want.mean() <= res.lp_upper_bound + 1e-9 * abs(want.mean())
+    assert _close(res.lp_upper_bound, float(want.mean()), 1e-9)
+    assert res.warnings == []
     assert res.verify() <= 1e-9
     table = res.table()
     assert np.allclose(table["lg_inflow_tonnes"], [100.0, 100.0, 0.0, 0.0])
@@ -871,11 +876,11 @@ def test_stockpile_balances_and_brackets_per_realization() -> None:
         "exact_threshold_unit_periods": 0,
         "period_cvar": ms.PeriodCvarConfig(0.4, weight=0.2),
     }
-    plain = case.run(**kw)
     res = case.run(stockpiles=[pile], **kw)
-    assert np.array_equal(res.period, plain.period)
+    plain = _fixed(case, res.period, period_cvar=kw["period_cvar"])
     assert res.bin_inflow_tonnes.sum() > 0.0 and res.bin_reclaim_tonnes.sum() > 0.0
     assert res.verify() <= 1e-9
+    assert res.objective <= res.lp_upper_bound + 1e-9 * abs(res.lp_upper_bound)
     # No stockpile use is one recourse plan, so each realization's LP does no worse.
     without = plain.period_cash_flow_by_scenario.sum(axis=0)
     assert np.all(res.v_bin >= without - 1e-9 * np.abs(without).max())
@@ -883,7 +888,8 @@ def test_stockpile_balances_and_brackets_per_realization() -> None:
     gap = res.v_true_of_binned_plan - res.v_bin
     tol = 1e-9 * np.abs(res.v_bin).max()
     assert np.all(gap >= -tol) and np.all(gap <= res.delta_v_bound + tol)
-    assert np.all(res.delta_v_bound > 0.0) and gap.max() > 0.0
+    # The bracket is not trivial: some realizations reclaim from bins with a grade spread.
+    assert np.any(res.delta_v_bound > 0.0) and gap.max() > 0.0
     assert _close(res.mean_delta_v_bound, float(res.delta_v_bound @ res.scenario_probabilities), 1e-12)
 
     route = res.destination_by_scenario
@@ -933,8 +939,44 @@ def test_stockpile_balances_and_brackets_per_realization() -> None:
     np.testing.assert_allclose(total_mined_cu, total_out_cu + close_cu[:, -1].sum(axis=0), rtol=1e-12)
     assert ms.StochasticScheduleResult.from_json(res.to_json()) == res
     assert pickle.loads(pickle.dumps(res)) == res
-    with pytest.raises(ms.InvalidInput, match="stockpiles"):
-        ms.summarize_period_schedule(res, destinations=_dests())
+
+    # The same periods replayed with the stockpile give the same second stage (L15).
+    again = _fixed(case, res.period, period_cvar=kw["period_cvar"], stockpiles=[pile])
+    np.testing.assert_array_equal(again.period_cash_flow_by_scenario, res.period_cash_flow_by_scenario)
+    np.testing.assert_array_equal(again.bin_inflow_tonnes, res.bin_inflow_tonnes)
+    np.testing.assert_array_equal(again.bin_reclaim_tonnes, res.bin_reclaim_tonnes)
+    assert again.method == "fixed" and np.isnan(again.lp_upper_bound) and again.verify() <= 1e-9
+
+    # Period report: expected flows close on the expected mined tonnes, and each stockpile
+    # quantity has its risk profile over the realizations.
+    p = res.scenario_probabilities
+    report = ms.summarize_period_schedule(res, destinations=_dests())
+    assert report.balance_error <= 1e-9
+    inflow_s = res.bin_inflow_tonnes[0].sum(axis=0)
+    reclaim_s = res.bin_reclaim_tonnes[0].sum(axis=(0, 1))
+    closing_s = res.bin_closing_tonnes[0].sum(axis=0)
+    for name, x in (("inflow", inflow_s), ("reclaim", reclaim_s), ("closing", closing_s)):
+        col = f"lg_{name}_tonnes"
+        np.testing.assert_allclose(report[col], x @ p, rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(report[f"{col}_mean"], x @ p, rtol=1e-12, atol=1e-9)
+        np.testing.assert_array_equal(report[f"{col}_min"], x.min(axis=1))
+        np.testing.assert_array_equal(report[f"{col}_max"], x.max(axis=1))
+        assert np.all(report[f"{col}_p10"] <= report[f"{col}_p90"])
+    np.testing.assert_allclose(
+        report["ore_mined_tonnes"] + report["waste_mined_tonnes"] + report["lg_inflow_tonnes"],
+        res.mined_tonnes @ p,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(report["ore_mined_tonnes"], report["ore_mined_tonnes_mean"], rtol=1e-12)
+    np.testing.assert_allclose(report["mill_tonnes"], res.destination_tonnes[0] @ p, rtol=1e-12)
+    np.testing.assert_allclose(report["recovered_cu_metal"], REC * (res.destination_metal[0] @ p), rtol=1e-12)
+    np.testing.assert_allclose(
+        report["lg_closing_tonnes"],
+        np.cumsum(report["lg_inflow_tonnes"] - report["lg_reclaim_tonnes"]),
+        rtol=1e-9,
+        atol=1e-9,
+    )
+    assert np.all(report["lp_upper_bound"] == res.lp_upper_bound)
 
 
 def test_stockpile_input_errors() -> None:

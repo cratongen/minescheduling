@@ -35,6 +35,9 @@ use minescheduling_core::{Result, SchedulingError};
 use rayon::prelude::*;
 
 use crate::model::Model;
+use crate::stockpile::{
+    PileCol, PileRows, Relaxation, link_entries, pile_columns, pile_lagrangian, pile_rows,
+};
 use crate::store::{ChunkedRealizationSource, stream};
 
 const NONE: usize = usize::MAX;
@@ -63,6 +66,8 @@ struct RowIndex {
 
 struct Master {
     alpha: Vec<f64>,
+    /// Stockpile rows and columns, with stockpiles.
+    piles: Option<(PileRows, Vec<PileCol>)>,
     objective: f64,
     duals: Vec<f64>,
     /// False when the elastic CVaR floor slack is in use, so the objective bounds nothing.
@@ -228,6 +233,7 @@ fn solve_master(
     ca: &[f64],
     cb: &[f64],
     eta: &EtaBox,
+    piles: Option<(&Relaxation, &[f64])>,
 ) -> Result<(Master, RowIndex)> {
     let (s, rs) = (m.s, m.nr * m.s);
     let ncells = cell_t.len();
@@ -236,6 +242,11 @@ fn solve_master(
         lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
     }
     let idx = side_rows(m, &mut lp)?;
+    let prows = match piles {
+        Some((rel, _)) => Some(pile_rows(m, rel, &mut lp, None)?),
+        None => None,
+    };
+    let nks = m.piles.len() * m.jmax * s;
     let mut entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ncells];
     for (row, &(a, b)) in pairs.iter().enumerate() {
         entries[a as usize].push((row, 1.0));
@@ -254,6 +265,9 @@ fn solve_master(
             &cb[k * rs..(k + 1) * rs],
             &mut e,
         );
+        if let (Some(rows), Some((_, ce))) = (&prows, piles) {
+            link_entries(m, rows, cell_t[k], &ce[k * nks..(k + 1) * nks], &mut e);
+        }
         // With every unit forced, the cells of the last period hold y = 1.
         let lb = if m.mine_all && cell_t[k] + 1 == m.tt {
             1.0
@@ -263,6 +277,13 @@ fn solve_master(
         lp.add_col_with(obj, lb, 1.0, &e)?;
     }
     second_stage_columns(m, &mut lp, &idx.up, &idx.lo, &idx.cv, &idx.fl, eta)?;
+    let piles = match (prows, piles) {
+        (Some(rows), Some((rel, _))) => {
+            let cols = pile_columns(m, rel, &mut lp, &rows, &idx.up, &idx.lo, &idx.cv)?;
+            Some((rows, cols))
+        }
+        _ => None,
+    };
     let mut slack = Vec::new();
     for &row in &idx.fl {
         if row != NONE {
@@ -282,6 +303,7 @@ fn solve_master(
             objective: sol.objective,
             feasible: slack.iter().all(|&j| sol.x[j] <= 1e-9),
             duals: sol.row_duals,
+            piles,
         },
         idx,
     ))
@@ -348,8 +370,10 @@ fn project(m: &Model, idx: &RowIndex, duals: &[f64]) -> Multipliers {
     }
 }
 
-/// Lagrangian node weights `w_{i,t} = g_{i,t} - g_{i,t+1}` of one unit record.
-fn price(m: &Model, mult: &Multipliers, rec: &[f64], w: &mut [f64]) {
+/// Lagrangian node weights `w_{i,t} = g_{i,t} - g_{i,t+1}` of one unit record. `bins` holds the
+/// unit's bin per realization (`u32::MAX` for none) and `pi` the link multipliers at
+/// `(kj T + t) S + s`; both are empty without stockpiles.
+fn price(m: &Model, mult: &Multipliers, rec: &[f64], w: &mut [f64], bins: &[u32], pi: &[f64]) {
     let (tt, s) = (m.tt, m.s);
     let lay = m.layout();
     let mut g_next = 0.0;
@@ -359,6 +383,12 @@ fn price(m: &Model, mult: &Multipliers, rec: &[f64], w: &mut [f64]) {
             let v = rec[lay.v() + sc];
             if v != 0.0 {
                 g += ((1.0 - m.lambda) * m.probs[sc] + mult.nu[t * s + sc]) * m.df[t] * v;
+            }
+        }
+        for (sc, &kj) in bins.iter().enumerate() {
+            if kj != u32::MAX {
+                // x_{i,t} enters the link row f - E <= 0 with minus its tonnes.
+                g += pi[(kj as usize * tt + t) * s + sc] * rec[lay.ton() + sc];
             }
         }
         for r in 0..m.nr {
@@ -391,6 +421,7 @@ pub(crate) fn solve(
     eta: &EtaBox,
     settings: &BzSettings,
     max_memory_bytes: Option<u64>,
+    rel: Option<&Relaxation>,
 ) -> Result<BzOut> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
     // Nodes are the (unit, period) pairs at or after each unit's earliest period; without
@@ -422,6 +453,26 @@ pub(crate) fn solve(
 
     let mut coef = Vec::new();
     let mut dest = Vec::new();
+    // Bin of each unit of a chunk per realization, `u32::MAX` for none.
+    let mut bins: Vec<u32> = Vec::new();
+    let fill_bins = |view: &crate::store::RealizationChunkView<'_>, bins: &mut Vec<u32>| {
+        bins.clear();
+        if rel.is_some() {
+            for u in 0..view.num_units {
+                for sc in 0..s {
+                    bins.push(
+                        m.bin(view, u, sc)
+                            .map_or(u32::MAX, |(pk, j)| (pk * m.jmax + j) as u32),
+                    );
+                }
+            }
+        }
+    };
+    let nks = if rel.is_some() {
+        m.piles.len() * m.jmax * s
+    } else {
+        0
+    };
     let mut w = vec![0.0; n * tt];
     let mut wn = vec![0.0; nv];
     let mut y_nodes = vec![0.0; nv];
@@ -433,15 +484,18 @@ pub(crate) fn solve(
         iterations += 1;
         let ncells = cell_t.len();
         ensure_budget(
-            (ncells * s * (1 + 2 * nr) * 8 + ncells * 64) as u64,
+            (ncells * (s * (1 + 2 * nr) + nks) * 8 + ncells * 64) as u64,
             max_memory_bytes,
             "the stochastic master cell aggregates",
         )?;
         let mut cv = vec![0.0; ncells * s];
         let mut ca = vec![0.0; ncells * nr * s];
         let mut cb = vec![0.0; ncells * nr * s];
+        // Member tonnes of each bin per cell, at `c * nks + kj S + s`.
+        let mut ce = vec![0.0; ncells * nks];
         stream(src, chunk_units, &mut |view| {
             m.chunk(&view, &mut coef, &mut dest);
+            fill_bins(&view, &mut bins);
             for u in 0..view.num_units {
                 let i = view.first_unit + u;
                 let rec = &coef[u * k..(u + 1) * k];
@@ -461,6 +515,13 @@ pub(crate) fn solve(
                             cb[base + sc] += rec[lay.b(r) + sc];
                         }
                     }
+                    if nks > 0 {
+                        for (sc, &kj) in bins[u * s..(u + 1) * s].iter().enumerate() {
+                            if kj != u32::MAX {
+                                ce[c * nks + kj as usize * s + sc] += rec[lay.ton() + sc];
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -476,8 +537,17 @@ pub(crate) fn solve(
         }
         pairs.sort_unstable();
         pairs.dedup();
-        let (master, idx) = solve_master(m, &pairs, &cell_t, &cv, &ca, &cb, eta)?;
-        drop((cv, ca, cb));
+        let (master, idx) = solve_master(
+            m,
+            &pairs,
+            &cell_t,
+            &cv,
+            &ca,
+            &cb,
+            eta,
+            rel.map(|r| (r, ce.as_slice())),
+        )?;
+        drop((cv, ca, cb, ce));
         lb = if master.feasible {
             master.objective
         } else {
@@ -487,20 +557,54 @@ pub(crate) fn solve(
             y_nodes[u] = master.alpha[cell[u] as usize];
         }
         let mult = project(m, &idx, &master.duals);
+        // Stockpile multipliers: the projected side-row multipliers, the link and capacity
+        // duals clamped to their sign, and the free inventory duals.
+        let mut pi = Vec::new();
+        let mut pile_bound = 0.0;
+        if let Some((rows, cols)) = &master.piles {
+            let mut y = master.duals.clone();
+            for (rows_of, vals) in [
+                (&idx.up, &mult.mu_up),
+                (&idx.lo, &mult.mu_lo),
+                (&idx.cv, &mult.nu),
+            ] {
+                for (&row, &v) in rows_of.iter().zip(vals.iter()) {
+                    if row != NONE {
+                        y[row] = v;
+                    }
+                }
+            }
+            for &row in rows.link.iter().chain(&rows.cap) {
+                if row != NONE {
+                    y[row] = y[row].max(0.0);
+                }
+            }
+            pi = rows
+                .link
+                .iter()
+                .map(|&row| if row == NONE { 0.0 } else { y[row] })
+                .collect();
+            pile_bound = pile_lagrangian(m, rows, cols, &y);
+        }
 
         stream(src, chunk_units, &mut |view| {
             m.chunk(&view, &mut coef, &mut dest);
+            fill_bins(&view, &mut bins);
             let (a, b) = (
                 view.first_unit * tt,
                 (view.first_unit + view.num_units) * tt,
             );
+            let span = if bins.is_empty() { 0 } else { s };
             w[a..b]
                 .par_chunks_mut(tt)
                 .zip(coef.par_chunks(k))
-                .for_each(|(wu, rec)| price(m, &mult, rec, wu));
+                .enumerate()
+                .for_each(|(u, (wu, rec))| {
+                    price(m, &mult, rec, wu, &bins[u * span..(u + 1) * span], &pi)
+                });
             Ok(())
         })?;
-        let mut bound = 0.0;
+        let mut bound = pile_bound;
         for r in 0..nr {
             for t in 0..tt {
                 let q = r * tt + t;

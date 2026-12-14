@@ -789,7 +789,7 @@ impl Source<'_> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (num_units, num_scenarios, period, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, chunk_blocks, max_memory_bytes))]
+#[pyo3(signature = (num_units, num_scenarios, period, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, stockpiles, chunk_blocks, max_memory_bytes))]
 fn _evaluate_fixed_schedule(
     py: Python,
     num_units: usize,
@@ -807,6 +807,7 @@ fn _evaluate_fixed_schedule(
     period_cvar: Option<PyRef<PyPeriodCvarConfig>>,
     destination_stage: &str,
     domain_destinations: BTreeMap<i32, Vec<String>>,
+    stockpiles: Vec<PyRef<PyStockpileSpec>>,
     chunk_blocks: usize,
     max_memory_bytes: Option<u64>,
 ) -> PyResult<PyStochasticSchedule> {
@@ -814,6 +815,7 @@ fn _evaluate_fixed_schedule(
     let horizon = horizon.inner.clone();
     let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
     let rows: Vec<_> = target_rows.iter().map(|r| r.inner.clone()).collect();
+    let piles: Vec<_> = stockpiles.iter().map(|p| p.inner.clone()).collect();
     let cvar = period_cvar.map(|c| c.inner.clone());
     let probs = scenario_probabilities;
     let source = Source {
@@ -832,6 +834,7 @@ fn _evaluate_fixed_schedule(
             &horizon,
             &dests,
             &rows,
+            &piles,
             cvar.clone(),
             stage,
             &domain_destinations,

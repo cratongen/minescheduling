@@ -161,8 +161,8 @@ the first listed stockpile whose `[min_grade, max_grade]` window holds it and wh
 destinations its domain allows. A unit can therefore sit in different bins in different
 realizations.
 
-The scheduler fixes the periods first, without the stockpiles. Then, for each realization, an
-LP chooses `stockpile_fraction[k, j, t, s]`, the share of the members of bin `j` mined in
+The LP relaxation carries the stockpiles (see below), so its fractions and its bound account
+for them. Once the periods are fixed, for each realization, an LP chooses `stockpile_fraction[k, j, t, s]`, the share of the members of bin `j` mined in
 period `t` that go to stockpile `k` instead of their destination, and the tonnes reclaimed
 from each bin to each reclaim destination. It maximizes that realization's cash flow net of the
 target penalties, under the closing inventory `c[t] = c[t-1] + inflow[t] - reclaim[t] >= 0`
@@ -184,10 +184,20 @@ what reaches each destination, reclaim included at the mixed grade, and `bin_inf
 the flows per bin, period, and realization. `verify()` checks the mass balance with the
 stockpiles and the bound above.
 
-The decomposition does not price the stockpiles, so a result with stockpiles has no LP bound
-(`lp_upper_bound` is NaN) and carries a `stockpile_recourse` warning. Stockpiles need
-`destination_stage` `"recourse"` or `"both"`, and no CVaR floor. With a CVaR weight, each
+The decomposition holds, per bin, period, and realization, the diverted tonnes, the reclaim to
+each reclaim destination, and the closing inventory, tied to the tonnes of the bin's members
+mined in that period. A diverted tonne gives up the lowest value per tonne among the bin's
+members, and reclaim counts at the most favourable grade of the members. Any plan the
+per-realization LP can pick fits inside this relaxation at no lower cash flow, so
+`lp_upper_bound` bounds the objective with the stockpiles and `verify()` checks it. Stockpiles
+need `destination_stage` `"recourse"` or `"both"`, and no CVaR floor. With a CVaR weight, each
 realization's LP still maximizes its own cash flow; the CVaR is then measured on the result.
+
+`evaluate_fixed_schedule(..., stockpiles=[...])` runs the same per-realization stockpile LP on
+the periods you give, so replaying a stockpile result with its stockpiles returns its cash flows
+and bin flows. `summarize_period_schedule` reports the expected inflow, reclaim, and closing
+tonnes of each stockpile, and their minimum, mean, maximum, P10, P50, and P90 over the
+realizations.
 
 ## Scenario subsets, warnings, and provenance
 
@@ -256,9 +266,9 @@ adjacent stopes in one period and caps backfill exposure; here you declare a sto
 
 ## Limits
 
-- The periods ignore the stockpiles, which only adapt the second stage. Lagged underground
-  precedence is not part of this scheduler; units follow plain precedence arcs.
-- `evaluate_fixed_schedule` and `summarize_period_schedule` do not take stockpiles.
+- The LP fractions see the stockpiles, but rounding, branch and bound, and the move search
+  score schedules without them, so the periods can miss a better use of the stockpiles. Lagged
+  underground precedence is not part of this scheduler; units follow plain precedence arcs.
 - Above the exact threshold, the move search can stop well below the optimum. On the
   example instance with the exact path forced, branch and bound found an objective
   about 30% higher than the move search. Check `gap_rel`.
