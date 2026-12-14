@@ -19,6 +19,12 @@ run = "uv sync -q --inexact"
 depends = ["py:sync"]
 run = "uv run --no-sync maturin develop -q --uv --release"
 
+[tasks."py:mineplanning"]
+description = "Build the sibling mineplanning checkout into the dev venv so the open-pit chain test runs"
+depends = ["py:sync"]
+env = { CARGO_TARGET_DIR = "{{config_root}}/target/mineplanning" }
+run = "uv pip install -q --no-deps --reinstall-package mineplanning {{config_root}}/../mineplanning"
+
 [tasks.test]
 depends = ["py:build"]
 run = ["cargo test --workspace --exclude minescheduling-py", "uv run --no-sync pytest -q"]

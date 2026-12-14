@@ -41,6 +41,7 @@ agy plugin install https://github.com/cratongen/minescheduling/tree/main/packagi
 mise install          # toolchains from mise.toml and rust-toolchain.toml
 mise run build        # cargo build --workspace
 mise run test         # cargo tests, maturin develop, pytest
+mise run py:mineplanning  # build ../mineplanning into .venv so the open-pit chain test runs
 mise run lint         # rustfmt --check, clippy -D warnings, ruff check and format --check
 mise run verify       # lint, then test
 mise run examples     # rerun examples/NN-*/*.py

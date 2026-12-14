@@ -215,7 +215,7 @@ assert schedule.npv <= schedule.lp_upper_bound + 1e-6
 
 ### mineplanning
 
-`mineplanning` builds slope precedence graphs, ultimate pits, pushbacks, stope selections, and development layouts. Pass `graph.arcs()` and the same `block_model` (or stope/development `Table` objects) straight into `minescheduling`:
+`mineplanning` builds slope precedence graphs, ultimate pits, pushbacks, stope selections, and development layouts. Pass `graph.arcs` and the same `block_model` (or stope/development `Table` objects) straight into `minescheduling`:
 
 ```python
 import mineplanning as mp
@@ -251,7 +251,7 @@ destinations = [
     ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
 ]
 capacities = [ms.CapacityLimit("mining", "total_tonnes", upper=[1.0e5] * 3)]
-sched = ms.schedule_openpit_dbs(graph.arcs(), horizon, destinations, capacities, block_model=model, seed=7)
+sched = ms.schedule_openpit_dbs(graph.arcs, horizon, destinations, capacities, block_model=model, seed=7)
 assert sched.verify_balance() <= 1e-9
 assert sched.npv <= sched.lp_upper_bound + 1e-6
 print(int(pit.mask.sum()), int((sched.period >= 0).sum()))
