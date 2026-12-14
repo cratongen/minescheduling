@@ -1042,28 +1042,39 @@ class TargetDeviationRow:
         Row name, unique among the rows.
     kind
         ``"total_tonnes"``, ``"ore_tonnes:<destination>"``, ``"metal:<attribute>"`` (contained
-        metal sent to processing destinations), or ``"grade:<destination>:<attribute>"``
-        (tonnage-weighted head grade).
+        metal sent to processing destinations), ``"grade:<destination>:<attribute>"``
+        (tonnage-weighted head grade), or ``"attribute:<attribute>"`` (tonnes times the
+        attribute summed over the mined units, for example truck hours from hours per tonne)
+        and ``"attribute:<attribute>:<destination>"`` (the same over the units sent to the
+        destination).
     lower, upper
-        Per-period bounds (length T, None entries are open). At least one side must be given.
+        Per-period bounds (length T, None entries are open). At least one side must be given,
+        except on a smooth row, which takes neither.
     shortfall_penalty, surplus_penalty
         Cost per unit of deviation below ``lower`` and above ``upper``; for grade rows per
-        tonne times grade unit, and required. None on a tonnes or metal row derives the cost
-        from the problem scale.
+        tonne times grade unit, and required. None on a tonnes, metal, or attribute row derives
+        the cost from the problem scale. A smooth row needs at least one, and the other is 0.
     auto_penalty_weight
         Multiplier of a derived penalty. None is 1.
+    smooth
+        Penalize the change of the quantity between consecutive periods instead of the
+        distance to a band: from the second period on, the rise over the period before costs
+        ``surplus_penalty`` per unit and the fall costs ``shortfall_penalty``. Not for grade
+        rows, and not with stockpiles.
 
     Raises
     ------
     InvalidInput
-        An unknown kind, no bound, a negative or non-finite bound or penalty, or lower above
-        upper.
+        An unknown kind, no bound, a negative or non-finite bound or penalty, lower above
+        upper, or a smooth row that is a grade row, has bounds, or has no penalty.
 
     Examples
     --------
     >>> import minescheduling as ms
     >>> ms.TargetDeviationRow("mill", "ore_tonnes:mill", upper=[100.0, 100.0], surplus_penalty=5.0).kind
     'ore_tonnes:mill'
+    >>> ms.TargetDeviationRow("fleet", "attribute:truck_hours", smooth=True, shortfall_penalty=50.0).smooth
+    True
     """
 
     def __init__(
@@ -1076,6 +1087,7 @@ class TargetDeviationRow:
         shortfall_penalty: float | None = None,
         surplus_penalty: float | None = None,
         auto_penalty_weight: float | None = None,
+        smooth: bool = False,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1091,6 +1103,8 @@ class TargetDeviationRow:
     def surplus_penalty(self) -> float | None: ...
     @property
     def auto_penalty_weight(self) -> float | None: ...
+    @property
+    def smooth(self) -> bool: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(data: str) -> TargetDeviationRow: ...

@@ -29,6 +29,11 @@ pub enum TargetKind {
         destination: String,
         attribute: String,
     },
+    /// `tonnes * attribute` of the units mined, or only of those routed to `destination`.
+    Attribute {
+        attribute: String,
+        destination: Option<String>,
+    },
 }
 
 impl TargetKind {
@@ -57,14 +62,28 @@ impl TargetKind {
                 attribute: a.to_string(),
             });
         }
+        if let Some(rest) = kind.strip_prefix("attribute:") {
+            let (a, d) = match rest.split_once(':') {
+                Some((a, d)) => (a, Some(d)),
+                None => (rest, None),
+            };
+            if !a.is_empty() && d.is_none_or(|d| !d.is_empty()) {
+                return Ok(Self::Attribute {
+                    attribute: a.to_string(),
+                    destination: d.map(str::to_string),
+                });
+            }
+        }
         Err(invalid(format!(
-            "target kind {kind:?} is not \"total_tonnes\", \"ore_tonnes:<destination>\", \"metal:<attribute>\", or \"grade:<destination>:<attribute>\""
+            "target kind {kind:?} is not \"total_tonnes\", \"ore_tonnes:<destination>\", \"metal:<attribute>\", \"grade:<destination>:<attribute>\", or \"attribute:<attribute>[:<destination>]\""
         )))
     }
 }
 
 /// A soft periodic target: surplus above `upper` and shortfall below `lower` cost a penalty
-/// per unit, discounted by the geological-risk factor of the period.
+/// per unit, discounted by the geological-risk factor of the period. A `smooth` row has no
+/// bounds: from the second period on, the rise of its quantity over the period before is the
+/// surplus and the fall is the shortfall.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TargetRow {
     pub name: String,
@@ -74,6 +93,8 @@ pub struct TargetRow {
     pub shortfall_penalty: Option<f64>,
     pub surplus_penalty: Option<f64>,
     pub auto_penalty_weight: Option<f64>,
+    #[serde(default)]
+    pub smooth: bool,
 }
 
 impl TargetRow {
@@ -85,12 +106,29 @@ impl TargetRow {
         shortfall_penalty: Option<f64>,
         surplus_penalty: Option<f64>,
         auto_penalty_weight: Option<f64>,
+        smooth: bool,
     ) -> Result<Self> {
         if name.is_empty() {
             return Err(invalid("a target row needs a non-empty name"));
         }
-        TargetKind::parse(&kind)?;
-        if lower.is_none() && upper.is_none() {
+        let parsed = TargetKind::parse(&kind)?;
+        if smooth {
+            if matches!(parsed, TargetKind::Grade { .. }) {
+                return Err(invalid(format!(
+                    "target row {name:?} is a grade row, which cannot be smooth"
+                )));
+            }
+            if lower.is_some() || upper.is_some() {
+                return Err(invalid(format!(
+                    "smooth target row {name:?} takes no lower or upper bounds"
+                )));
+            }
+            if shortfall_penalty.is_none() && surplus_penalty.is_none() {
+                return Err(invalid(format!(
+                    "smooth target row {name:?} needs shortfall_penalty or surplus_penalty"
+                )));
+            }
+        } else if lower.is_none() && upper.is_none() {
             return Err(invalid(format!(
                 "target row {name:?} needs lower or upper bounds"
             )));
@@ -153,6 +191,7 @@ impl TargetRow {
             shortfall_penalty,
             surplus_penalty,
             auto_penalty_weight,
+            smooth,
         })
     }
 
@@ -187,6 +226,7 @@ impl TargetRow {
             r.shortfall_penalty,
             r.surplus_penalty,
             r.auto_penalty_weight,
+            r.smooth,
         )
     }
 }
@@ -279,6 +319,8 @@ pub(crate) enum Measure {
     Dest(usize),
     Metal(usize),
     Grade(usize, usize),
+    /// Attribute, and the destination the units must reach (any when None).
+    Attr(usize, Option<usize>),
 }
 
 /// The compiled problem: destinations, rows, probabilities, discounting, and the layout of the
@@ -299,6 +341,8 @@ pub(crate) struct Model {
     pub stage: DestinationStage,
     pub row_names: Vec<String>,
     pub measure: Vec<Measure>,
+    /// A smooth row measures `q_t - q_{t-1}`, with zero bounds from the second period on.
+    pub smooth: Vec<bool>,
     /// Indexed `r * T + t`. The upper side is `A - gu B <= uc`, the lower `A - gl B >= lc`.
     pub has_up: Vec<bool>,
     pub gu: Vec<f64>,
@@ -426,7 +470,7 @@ impl Model {
                     row.name
                 )));
             }
-            if row.periods() != tt {
+            if !row.smooth && row.periods() != tt {
                 return Err(invalid(format!(
                     "target row {:?} has {} periods; the horizon has {tt}",
                     row.name,
@@ -442,6 +486,16 @@ impl Model {
                     destination,
                     attribute,
                 } => Measure::Grade(dest(&destination, &what)?, attr(&attribute, &what)?),
+                TargetKind::Attribute {
+                    attribute,
+                    destination,
+                } => Measure::Attr(
+                    attr(&attribute, &what)?,
+                    match destination {
+                        Some(d) => Some(dest(&d, &what)?),
+                        None => None,
+                    },
+                ),
             };
             let grade = matches!(m, Measure::Grade(..));
             for t in 0..tt {
@@ -463,6 +517,12 @@ impl Model {
                     } else {
                         lc[k] = l;
                     }
+                }
+            }
+            if row.smooth {
+                for t in 1..tt {
+                    has_up[r * tt + t] = true;
+                    has_lo[r * tt + t] = true;
                 }
             }
             row_names.push(row.name.clone());
@@ -500,6 +560,7 @@ impl Model {
             stage,
             row_names,
             measure,
+            smooth: rows.iter().map(|r| r.smooth).collect(),
             has_up,
             gu,
             uc,
@@ -673,6 +734,14 @@ impl Model {
                             (0.0, 0.0)
                         }
                     }
+                    Measure::Attr(at, d0) => (
+                        if d0.is_none_or(|d0| d == d0) {
+                            t * view.attributes[at][idx]
+                        } else {
+                            0.0
+                        },
+                        0.0,
+                    ),
                 };
                 out[lay.a(r) + sc] = a;
                 out[lay.b(r) + sc] = b;

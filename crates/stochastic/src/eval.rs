@@ -6,7 +6,8 @@ use crate::cvar::lower_tail;
 use crate::model::{Layout, Model};
 
 /// Sums over the units mined in each period, per scenario: undiscounted value `v[t * S + s]`
-/// and the row quantities `a`, `b` at `(t * R + r) * S + s`.
+/// and the row quantities `a`, `b` at `(t * R + r) * S + s`. For a smooth row `a` holds
+/// the change `q_t - q_{t-1}`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Agg {
     pub v: Vec<f64>,
@@ -35,7 +36,8 @@ impl Agg {
         }
     }
 
-    /// Adds (`sign = 1`) or removes (`sign = -1`) one unit record mined in period `t`.
+    /// Adds (`sign = 1`) or removes (`sign = -1`) one unit record mined in period `t`; a
+    /// smooth row also changes period `t + 1`.
     pub fn add(&mut self, m: &Model, lay: &Layout, rec: &[f64], t: usize, sign: f64) {
         let s = m.s;
         for sc in 0..s {
@@ -46,6 +48,12 @@ impl Agg {
             for sc in 0..s {
                 self.a[base + sc] += sign * rec[lay.a(r) + sc];
                 self.b[base + sc] += sign * rec[lay.b(r) + sc];
+            }
+            if m.smooth[r] && t + 1 < m.tt {
+                let next = ((t + 1) * m.nr + r) * s;
+                for sc in 0..s {
+                    self.a[next + sc] -= sign * rec[lay.a(r) + sc];
+                }
             }
         }
     }

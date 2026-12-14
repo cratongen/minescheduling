@@ -86,21 +86,37 @@ fn moved(
     cf: &mut [f64],
 ) -> Vec<(usize, PeriodEval)> {
     let lay = m.layout();
-    let mut out = Vec::with_capacity(2);
-    for (t, sign) in [(from, -1.0), (to, 1.0)] {
-        if t < 0 {
-            continue;
+    let (s, rs) = (m.s, m.nr * m.s);
+    // A smooth row measures the change from the period before, so the next period moves too.
+    let next = m.smooth.contains(&true);
+    let mut touched = Vec::with_capacity(4);
+    for t in [from, to] {
+        if t >= 0 {
+            touched.push(t as usize);
+            if next && (t as usize) + 1 < m.tt {
+                touched.push(t as usize + 1);
+            }
         }
-        let t = t as usize;
-        let (s, rs) = (m.s, m.nr * m.s);
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    for &t in &touched {
         scratch.v[t * s..(t + 1) * s].copy_from_slice(&st.agg.v[t * s..(t + 1) * s]);
         scratch.a[t * rs..(t + 1) * rs].copy_from_slice(&st.agg.a[t * rs..(t + 1) * rs]);
         scratch.b[t * rs..(t + 1) * rs].copy_from_slice(&st.agg.b[t * rs..(t + 1) * rs]);
-        scratch.add(m, &lay, rec, t, sign);
-        let (v, a, b) = scratch.period(m, t);
-        out.push((t, m.period_eval(t, v, a, b, cf)));
     }
-    out
+    for (t, sign) in [(from, -1.0), (to, 1.0)] {
+        if t >= 0 {
+            scratch.add(m, &lay, rec, t as usize, sign);
+        }
+    }
+    touched
+        .into_iter()
+        .map(|t| {
+            let (v, a, b) = scratch.period(m, t);
+            (t, m.period_eval(t, v, a, b, cf))
+        })
+        .collect()
 }
 
 /// One streamed sweep of single-unit moves in unit order. Returns whether anything moved.

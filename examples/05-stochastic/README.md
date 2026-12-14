@@ -4,9 +4,10 @@ This example schedules a section of 5 benches by 10 blocks over four years again
 realizations. It holds one period per block across all realizations, routes each realization
 on its own, penalizes misses of the mining, milling and head-grade targets, and adds 0.3 times
 the lower-tail CVaR of period cash flow. A second run adds a low-grade stockpile on the first 10
-realizations and carries a validation warning on realization 3. The asserts check precedence,
-the mass balance in every period and realization with and without the stockpile, the bound on
-the binned stockpile value, and the report.
+realizations and carries a validation warning on realization 3. A third run adds truck hours per
+tonne, which grow with depth, and a smooth row that charges each yearly fall in fleet hours. The
+asserts check precedence, the mass balance in every period and realization with and without the
+stockpile, the bound on the binned stockpile value, the truck hours of each year, and the report.
 
 Run it from a built clone ([Install](../../install.md)):
 
@@ -37,6 +38,9 @@ period 2: into stockpile     100 t, reclaimed     586 t
 period 3: into stockpile       0 t, reclaimed    2000 t
 binned value 607528, true mixed value 611661, mean bound 37521
 scenario warnings: [(3, 'variogram_misfit', 'realization 3 misses the model variogram at short lags')]
+truck hours per year without the fleet row: [156. 228. 290. 226.]
+truck hours per year with the fleet row:    [112. 208. 266. 314.]
+mean yearly fall in truck hours, without and with: 16.0 0.0
 ```
 
 The schedule mines all 50 blocks. Mill tonnes vary between realizations in the first three
@@ -44,7 +48,9 @@ years because routing adapts to each realization's grades. The first year mines 
 poorest, and has a negative expected cash flow. With the stockpile, the first year sends low-grade
 ore to the pile, which lifts its head grade toward the 0.45 target, and the last year reclaims
 2000 t on average. Valued at the perfectly mixed grades, the stockpile plan earns more than its
-binned value, by less than the bound. The guide page is
+binned value, by less than the bound. The first schedule needs 290 truck hours in year 3 and
+226 in year 4, so a fleet sized for year 3 sits idle in year 4. With the fleet row, the hours
+climb every year from 112 to 314, and you can add trucks as the pit deepens. The guide page is
 [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
 ## The script

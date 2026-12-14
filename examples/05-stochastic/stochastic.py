@@ -137,3 +137,52 @@ gap = sp.v_true_of_binned_plan - sp.v_bin
 assert np.all(gap >= -1e-6) and np.all(gap <= sp.delta_v_bound + 1e-6)
 assert sp.verify() <= 1e-9
 assert sp.scenario_warnings == flagged and sp.provenance["scenarios"] == list(range(10))
+
+# Truck hours: hauling from deeper benches takes longer, so each tonne carries more hours.
+# A smooth row on the fleet hours charges each fall from one year to the next, so the
+# schedule does not leave trucks parked after an early peak. Rises cost nothing here.
+hours = np.repeat((0.010 + 0.004 * depth)[:, None], S, axis=1)
+fleet = ms.TargetDeviationRow("fleet", "attribute:truck_hours", smooth=True, shortfall_penalty=2000.0)
+sm = ms.schedule_stochastic(
+    n,
+    S,
+    arcs,
+    horizon,
+    destinations,
+    [*targets, fleet],
+    tonnes=tonnes,
+    realizations={"cu": cu, "truck_hours": hours},
+    period_cvar=cvar,
+    exact_threshold_unit_periods=0,
+    seed=42,
+)
+# The same truck hours of the first schedule, measured but not charged.
+before = ms.evaluate_fixed_schedule(
+    res.period,
+    S,
+    horizon,
+    destinations,
+    [*targets, ms.TargetDeviationRow("fleet", "attribute:truck_hours", smooth=True, shortfall_penalty=0.0)],
+    tonnes=tonnes,
+    realizations={"cu": cu, "truck_hours": hours},
+    period_cvar=cvar,
+)
+print("truck hours per year without the fleet row:", before.row_quantity("fleet")[:, 0].round(1))
+print("truck hours per year with the fleet row:   ", sm.row_quantity("fleet")[:, 0].round(1))
+print(
+    "mean yearly fall in truck hours, without and with:",
+    before.shortfall("fleet").mean(),
+    sm.shortfall("fleet").mean(),
+)
+
+# The fleet row sums tonnes times hours per tonne over the blocks mined in each year. Its
+# surplus is the rise over the year before and its shortfall the fall.
+for r in (before, sm):
+    q = r.row_quantity("fleet")
+    for t in range(T):
+        assert np.allclose(q[t], (tonnes[:, None] * hours)[r.period == t].sum(axis=0))
+    change = np.diff(q, axis=0, prepend=q[:1])
+    assert np.allclose(r.surplus("fleet"), np.maximum(0.0, change))
+    assert np.allclose(r.shortfall("fleet"), np.maximum(0.0, -change))
+assert sm.verify() <= 1e-9
+assert sm.objective <= sm.lp_upper_bound + 1e-6 * abs(sm.lp_upper_bound)

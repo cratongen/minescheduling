@@ -456,6 +456,12 @@ pub(crate) fn prepare(
                 "CVaR floors are not supported with stockpiles; use the CVaR weight",
             ));
         }
+        if let Some(r) = m.smooth.iter().position(|&x| x) {
+            return Err(invalid(format!(
+                "smooth target row {:?} is not supported with stockpiles",
+                m.row_names[r]
+            )));
+        }
     }
     let chunk = settings.chunk_units;
     ensure_budget(
@@ -505,8 +511,14 @@ pub(crate) fn prepare(
                         let (mut up, mut lo) = (0.0f64, 0.0f64);
                         for sc in 0..s {
                             let (a, b) = (rec[lay.a(r) + sc], rec[lay.b(r) + sc]);
-                            up = up.max(a - m.gu[q] * b);
-                            lo = lo.max(-(a - m.gl[q] * b));
+                            if m.smooth[r] {
+                                // a >= 0, so a unit moves the change between periods by at most a.
+                                up = up.max(a);
+                                lo = lo.max(a);
+                            } else {
+                                up = up.max(a - m.gu[q] * b);
+                                lo = lo.max(-(a - m.gl[q] * b));
+                            }
                         }
                         dmax_up[q] += up;
                         dmax_lo[q] += lo;
@@ -1077,6 +1089,10 @@ fn report(
                 let (up, lo) = m.deviation(r, t, agg.a[g], agg.b[g]);
                 surplus[j] = up;
                 shortfall[j] = lo;
+                // The aggregate of a smooth row is the change; report the period quantity.
+                if m.smooth[r] && t > 0 {
+                    row_a[j] += row_a[j - s];
+                }
             }
         }
     }
@@ -1410,6 +1426,7 @@ mod tests {
                 None,
                 Some(9.0),
                 None,
+                false,
             )
             .unwrap(),
             TargetRow::new(
@@ -1420,6 +1437,7 @@ mod tests {
                 Some(4.0),
                 None,
                 None,
+                false,
             )
             .unwrap(),
             TargetRow::new(
@@ -1430,6 +1448,7 @@ mod tests {
                 Some(2.0),
                 Some(3.0),
                 None,
+                false,
             )
             .unwrap(),
         ]
@@ -1510,6 +1529,128 @@ mod tests {
             .unwrap();
             assert!(res.objective <= res.lp_upper_bound.unwrap() + tol);
             res.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn attribute_and_smooth_rows_match_the_extensive_form() {
+        let tt = 3;
+        let c = case(13, 4, 5);
+        let hours: Vec<f64> = c.cu.iter().map(|g| 0.04 + 0.02 * g).collect();
+        let src = DenseRealizations::new(
+            c.n,
+            c.s,
+            &c.tonnes,
+            vec![("cu".into(), &c.cu), ("hours".into(), &hours)],
+            None,
+        )
+        .unwrap();
+        let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        let row = |name: &str, kind: &str, upper, short, sur, smooth| {
+            TargetRow::new(
+                name.into(),
+                kind.into(),
+                None,
+                upper,
+                short,
+                sur,
+                None,
+                smooth,
+            )
+            .unwrap()
+        };
+        let mut rows = rows(tt);
+        rows.extend([
+            row(
+                "fleet",
+                "attribute:hours",
+                None,
+                Some(40.0),
+                Some(10.0),
+                true,
+            ),
+            row(
+                "haul_waste",
+                "attribute:hours:waste",
+                Some(vec![Some(10.0); tt]),
+                None,
+                Some(6.0),
+                false,
+            ),
+            row("ramp", "total_tonnes", None, Some(0.5), None, true),
+        ]);
+        for cvar in [None, Some(PeriodCvar::new(0.4, 0.3, None).unwrap())] {
+            let settings = StochasticSettings::default();
+            let prep = prepare(
+                &src,
+                None,
+                &c.arcs,
+                &horizon,
+                &dests(),
+                &rows,
+                &[],
+                cvar.clone(),
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                &settings,
+                true,
+            )
+            .unwrap();
+            let te = TimeExpandedGraph::build(&prep.p).unwrap();
+            let out = bz::solve(
+                &prep.m,
+                &src,
+                3,
+                &te,
+                &prep.ev,
+                &prep.eta,
+                &settings.bz,
+                None,
+            )
+            .unwrap();
+            let lp = exact::build(&prep.m, &src, 3, &prep.graph, &prep.eta).unwrap();
+            let sol = SimplexSolver::default().solve(&lp).unwrap();
+            assert_eq!(sol.status, LpStatus::Optimal);
+            let tol = 1e-6 * sol.objective.abs().max(1.0);
+            assert!(
+                (out.upper_bound - sol.objective).abs() <= tol,
+                "{cvar:?}: {} vs {}",
+                out.upper_bound,
+                sol.objective
+            );
+            for threshold in [settings.exact_threshold, 0] {
+                let res = schedule_stochastic(
+                    &src,
+                    None,
+                    &c.arcs,
+                    &horizon,
+                    &dests(),
+                    &rows,
+                    &[],
+                    cvar.clone(),
+                    DestinationStage::Recourse,
+                    &BTreeMap::new(),
+                    None,
+                    &[],
+                    &StochasticSettings {
+                        exact_threshold: threshold,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(res.objective <= res.lp_upper_bound.unwrap() + tol);
+                res.verify().unwrap();
+                // The smooth row reports the period quantity and prices its change.
+                let (r, s) = (rows.len() - 3, c.s);
+                for t in 1..tt {
+                    for sc in 0..s {
+                        let j = (r * tt + t) * s + sc;
+                        let d = res.row_a[j] - res.row_a[j - s];
+                        assert!((res.surplus[j] - d.max(0.0)).abs() <= 1e-9);
+                        assert!((res.shortfall[j] - (-d).max(0.0)).abs() <= 1e-9);
+                    }
+                }
+            }
         }
     }
 

@@ -25,7 +25,7 @@ class TargetDeviationRow:
     def __init__(
         self,
         name: str,
-        kind: str,  # "total_tonnes" | "ore_tonnes:<dest>" | "metal:<attr>" | "grade:<dest>:<attr>"
+        kind: str,  # "total_tonnes" | "ore_tonnes:<dest>" | "metal:<attr>" | "grade:<dest>:<attr>" | "attribute:<attr>[:<dest>]"
         *,
         lower: Sequence[float | None] | None = None,
         upper: Sequence[float | None] | None = None,
@@ -33,6 +33,7 @@ class TargetDeviationRow:
         surplus_penalty: float | None = None,
         auto_penalty_weight: float | None = None,
         hard: bool = False,
+        smooth: bool = False,  # penalize q_t - q_{t-1} instead of the band; no bounds
     ) -> None: ...
 
 class PeriodCvarConfig:
@@ -215,6 +216,9 @@ subject to:
    where substituting $d^-_{r,t,s} = L_{r,t} - z_{r,t,s}$ into $\text{CF}_{t,s}$ contributes $+\gamma_t c^-_r (z_{r,t,s} - L_{r,t})$, so maximizing cash flow rewards increasing $z_{r,t,s}$ toward $L_{r,t}$ while keeping $(y \equiv 0, z \equiv 0)$ trivially LP-feasible.
 4. **Period cash-flow CVaR rows and optional floor $\varepsilon^{\text{cvar}}_t$**:
    $$\eta_t - \text{CF}_{t,s}(x, d^\pm) - u_{t,s} \le 0 \quad \forall t, s, \qquad \eta_t - \frac{1}{\alpha} \sum_{s=0}^{S-1} p_s u_{t,s} \ge \varepsilon^{\text{cvar}}_t$$
+5. **Smooth rows** (`smooth=True`, issue L11): with $Q_{r,t,s} = \sum_i q_{r,i,s} x_{i,t}$, the rows of periods $t \ge 1$ bound the change from the period before with $U = L = 0$:
+   $$Q_{r,t,s} - Q_{r,t-1,s} - d^+_{r,t,s} \le 0, \qquad -(Q_{r,t,s} - Q_{r,t-1,s}) - d^-_{r,t,s} \le 0$$
+   In the cumulative variables a column $y_{i,t}$ enters the smooth rows of periods $t$, $t+1$, $t+2$ with $q$, $-2q$, $q$. The per-period aggregate of a smooth row holds the change, so a move of one unit re-prices its old and new periods and the period after each. Smooth rows of grade kind are rejected (a change of a ratio is not linear in $x$), and so are smooth rows with stockpiles (the per-scenario stockpile LP prices each period on its own). An `attribute:<attr>[:<dest>]` row has $q_{r,i,s} = \text{tonnes}_{i,s}\, a_{i,s}$, over every mined unit or only those routed to `<dest>`; with stockpiles a row over every mined unit keeps diverted tonnes, and a row at a destination takes reclaim at the bin edge of the attribute, as metal rows do.
 
 ### 3.3 Step-by-Step Algorithm
 

@@ -110,7 +110,8 @@ fn side_rows(m: &Model, lp: &mut LpModel) -> Result<RowIndex> {
 
 /// Entries of a first-stage column (a cell, or one `y_{i,t}`) of period `tk` whose summed
 /// coefficients are `v[s]`, `a[r * S + s]`, `b[r * S + s]`. The column enters `x` of period
-/// `tk` with +1 and of period `tk + 1` with -1.
+/// `tk` with +1 and of period `tk + 1` with -1. A smooth row of period `t` measures
+/// `x_t - x_{t-1}`, so the column enters it with +1, -2, +1 in periods `tk` to `tk + 2`.
 pub(crate) fn first_stage_entries(
     m: &Model,
     idx_up: &[usize],
@@ -124,11 +125,20 @@ pub(crate) fn first_stage_entries(
 ) -> f64 {
     let (tt, s) = (m.tt, m.s);
     let mut obj = 0.0;
-    for (t2, sign) in [(tk, 1.0), (tk + 1, -1.0)] {
+    for (o, sign) in [(0, 1.0), (1, -1.0), (2, 0.0)] {
+        let t2 = tk + o;
         if t2 >= tt {
             continue;
         }
         for r in 0..m.nr {
+            let w = if m.smooth[r] {
+                [1.0, -2.0, 1.0][o]
+            } else {
+                sign
+            };
+            if w == 0.0 {
+                continue;
+            }
             let q = r * tt + t2;
             for sc in 0..s {
                 let (av, bv) = (a[r * s + sc], b[r * s + sc]);
@@ -136,12 +146,15 @@ pub(crate) fn first_stage_entries(
                     continue;
                 }
                 if m.has_up[q] {
-                    out.push((idx_up[q * s + sc], sign * (av - m.gu[q] * bv)));
+                    out.push((idx_up[q * s + sc], w * (av - m.gu[q] * bv)));
                 }
                 if m.has_lo[q] {
-                    out.push((idx_lo[q * s + sc], -sign * (av - m.gl[q] * bv)));
+                    out.push((idx_lo[q * s + sc], -w * (av - m.gl[q] * bv)));
                 }
             }
+        }
+        if sign == 0.0 {
+            continue;
         }
         for sc in 0..s {
             if v[sc] == 0.0 {
@@ -351,6 +364,11 @@ fn price(m: &Model, mult: &Multipliers, rec: &[f64], w: &mut [f64]) {
                 }
                 let j = q * s + sc;
                 g -= mult.mu_up[j] * (a - m.gu[q] * b) - mult.mu_lo[j] * (a - m.gl[q] * b);
+                // x_t also enters the smooth row of t + 1 with -1.
+                if m.smooth[r] && t + 1 < tt {
+                    let j1 = j + s;
+                    g += mult.mu_up[j1] * a - mult.mu_lo[j1] * a;
+                }
             }
         }
         w[t] = g - g_next;

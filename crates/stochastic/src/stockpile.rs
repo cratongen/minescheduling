@@ -246,8 +246,8 @@ impl BinSums {
         x[Rec::E] += ton;
         x[Rec::V] += unit[lay.v() + sc];
         for (r, meas) in m.measure.iter().enumerate() {
-            // Diverted tonnes are still mined, so they stay in a total-tonnes row.
-            if !matches!(meas, Measure::Tonnes) {
+            // Diverted tonnes are still mined, so they stay in a row over every mined unit.
+            if !matches!(meas, Measure::Tonnes | Measure::Attr(_, None)) {
                 x[rec.a(r)] += unit[lay.a(r) + sc];
                 x[rec.b(r)] += unit[lay.b(r) + sc];
             }
@@ -306,8 +306,9 @@ impl Model {
     /// the attribute grades `g`.
     fn reclaim_terms(&self, r: usize, d: usize, g: &[f64]) -> (f64, f64) {
         match self.measure[r] {
-            Measure::Tonnes => (0.0, 0.0),
+            Measure::Tonnes | Measure::Attr(_, None) => (0.0, 0.0),
             Measure::Dest(d0) => (if d == d0 { 1.0 } else { 0.0 }, 0.0),
+            Measure::Attr(q, Some(d0)) => (if d == d0 { g[q] } else { 0.0 }, 0.0),
             Measure::Metal(q) => (g[q], 0.0),
             Measure::Grade(d0, q) => {
                 if d == d0 {

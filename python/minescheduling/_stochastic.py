@@ -96,6 +96,8 @@ def _needed(
             names.append(r.kind.split(":", 1)[1])
         elif r.kind.startswith("grade:"):
             names.append(r.kind.split(":", 2)[2])
+        elif r.kind.startswith("attribute:"):
+            names.append(r.kind.split(":", 2)[1])
     return list(dict.fromkeys(names))
 
 
@@ -293,8 +295,9 @@ class StochasticScheduleResult:
         return flat.reshape(len(self.row_names), t, s)[r]
 
     def row_quantity(self, name: str) -> np.ndarray:
-        """Measured quantity of a target row per period and scenario, shape (T, S): tonnes or
-        metal, or the head grade of a grade row (NaN where nothing reached the destination)."""
+        """Measured quantity of a target row per period and scenario, shape (T, S): tonnes,
+        metal, or tonnes times an attribute, or the head grade of a grade row (NaN where nothing
+        reached the destination). A smooth row also reports the quantity of each period."""
         r = self._row(name)
         a = self._rts(self._inner.row_a, r)
         if not self._inner.row_is_grade[r]:
@@ -304,11 +307,13 @@ class StochasticScheduleResult:
             return np.where(b > 0, a / np.where(b > 0, b, 1.0), np.nan)
 
     def surplus(self, name: str) -> np.ndarray:
-        """Surplus above the upper bound, shape (T, S); for grade rows in tonnes times grade units."""
+        """Surplus above the upper bound, shape (T, S); for grade rows in tonnes times grade units.
+        For a smooth row, the rise over the period before (0 in the first period)."""
         return self._rts(self._inner.surplus, self._row(name))
 
     def shortfall(self, name: str) -> np.ndarray:
-        """Shortfall below the lower bound, shape (T, S); for grade rows in tonnes times grade units."""
+        """Shortfall below the lower bound, shape (T, S); for grade rows in tonnes times grade units.
+        For a smooth row, the fall from the period before (0 in the first period)."""
         return self._rts(self._inner.shortfall, self._row(name))
 
     @property

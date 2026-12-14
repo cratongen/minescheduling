@@ -49,6 +49,8 @@ A `TargetDeviationRow` measures one quantity per period and realization:
 | `ore_tonnes:<dest>` | tonnes sent to `<dest>` |
 | `metal:<attr>` | tonnes times `<attr>` sent to processing destinations |
 | `grade:<dest>:<attr>` | head grade of `<attr>` at `<dest>` |
+| `attribute:<attr>` | tonnes times `<attr>` over the mined units |
+| `attribute:<attr>:<dest>` | tonnes times `<attr>` sent to `<dest>` |
 
 The scheduler keeps grade rows linear: the surplus of a grade row is
 `max(0, A - g_max B)` with `A` the metal and `B` the tonnes at the destination, so its
@@ -57,6 +59,18 @@ or metal penalty as None, the scheduler sets it to
 `auto_penalty_weight * rho / mean(bounds)` with `rho = (0.1 / T) sum_i max(0, E[v_i])`.
 `resolved_penalties` reports the values it used. Make a target hard by giving it a
 large penalty.
+
+An `attribute` row adds up any quantity you can state per tonne, such as truck hours per
+tonne for a block's haul. Pass the attribute among the realizations, with the same values in
+every column when it does not vary.
+
+With `smooth=True`, a row takes no bounds and charges the change of its quantity from one
+period to the next: from the second period on, the rise costs `surplus_penalty` per unit and
+the fall costs `shortfall_penalty`. Pass one of the two; the other is 0. A smooth row on
+truck hours with only `shortfall_penalty` keeps the fleet demand from falling after a peak,
+the fleet-smoothing row of Spleit (AASMP ch. 36). `row_quantity` reports the quantity of each
+period, and `surplus` and `shortfall` its rise and fall. Grade rows cannot be smooth, and
+smooth rows do not run with stockpiles.
 
 ### Destinations
 

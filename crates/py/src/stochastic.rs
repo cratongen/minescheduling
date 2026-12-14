@@ -24,7 +24,7 @@ pub struct PyTargetDeviationRow {
 #[pymethods]
 impl PyTargetDeviationRow {
     #[new]
-    #[pyo3(signature = (name, kind, *, lower = None, upper = None, shortfall_penalty = None, surplus_penalty = None, auto_penalty_weight = None))]
+    #[pyo3(signature = (name, kind, *, lower = None, upper = None, shortfall_penalty = None, surplus_penalty = None, auto_penalty_weight = None, smooth = false))]
     fn new(
         name: String,
         kind: String,
@@ -33,6 +33,7 @@ impl PyTargetDeviationRow {
         shortfall_penalty: Option<f64>,
         surplus_penalty: Option<f64>,
         auto_penalty_weight: Option<f64>,
+        smooth: bool,
     ) -> PyResult<Self> {
         TargetRow::new(
             name,
@@ -42,6 +43,7 @@ impl PyTargetDeviationRow {
             shortfall_penalty,
             surplus_penalty,
             auto_penalty_weight,
+            smooth,
         )
         .map(|inner| Self { inner })
         .map_err(to_py)
@@ -80,6 +82,11 @@ impl PyTargetDeviationRow {
     #[getter]
     fn auto_penalty_weight(&self) -> Option<f64> {
         self.inner.auto_penalty_weight
+    }
+
+    #[getter]
+    fn smooth(&self) -> bool {
+        self.inner.smooth
     }
 
     fn to_json(&self) -> PyResult<String> {

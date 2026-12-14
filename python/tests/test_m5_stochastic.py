@@ -132,6 +132,7 @@ def _evaluate(
     value = np.where(dest == 0, v[0], v[1])
     p = np.full(case.S, 1.0 / case.S)
     cf = np.zeros((case.T, case.S))
+    before: dict[str, np.ndarray] = {}
     for t in range(case.T):
         at = (period == t)[:, None]
         mill = at & (dest == 0)
@@ -140,6 +141,10 @@ def _evaluate(
             kind = row.kind
             if kind == "total_tonnes":
                 a, b = (case.tonnes * at).sum(axis=0), None
+            elif kind.startswith("attribute:"):
+                _, name, *where = kind.split(":")
+                sent = at if not where else at & (dest == ["mill", "waste"].index(where[0]))
+                a, b = (case.tonnes * getattr(case, name) * sent).sum(axis=0), None
             elif kind == "ore_tonnes:mill":
                 a, b = (case.tonnes * mill).sum(axis=0), None
             elif kind == "metal:cu":
@@ -148,7 +153,11 @@ def _evaluate(
                 a, b = (case.tonnes * case.cu * mill).sum(axis=0), (case.tonnes * mill).sum(axis=0)
             up = row.upper[t] if row.upper else None
             lo = row.lower[t] if row.lower else None
-            if b is None:
+            if row.smooth:
+                change = a - before.get(row.name, a)
+                before[row.name] = a
+                sur, sho = np.maximum(0.0, change), np.maximum(0.0, -change)
+            elif b is None:
                 sur = np.maximum(0.0, a - up) if up is not None else 0.0
                 sho = np.maximum(0.0, lo - a) if lo is not None and lo > 0 else 0.0
             else:
@@ -435,6 +444,121 @@ def test_input_errors() -> None:
         ms.TargetDeviationRow("x", "total_tonnes")
     with pytest.raises(ms.InvalidInput):
         ms.PeriodCvarConfig(0.0)
+
+
+def _fleet_case(seed: int, n: int, t: int, s: int) -> _Case:
+    """A case whose rows are truck hours (tonnes times hours per tonne) and smoothed tonnes."""
+    case = _Case(seed, n=n, t=t, s=s)
+    case.hours = np.random.default_rng(seed + 100).uniform(0.02, 0.06, size=(n, s))
+    cap = case.tonnes.sum(axis=0).mean() / t
+    case.rows = [
+        ms.TargetDeviationRow(
+            "fleet", "attribute:hours", smooth=True, shortfall_penalty=40.0, surplus_penalty=10.0
+        ),
+        ms.TargetDeviationRow(
+            "waste_haul", "attribute:hours:waste", upper=[0.01 * cap] * t, surplus_penalty=30.0
+        ),
+        ms.TargetDeviationRow("ramp", "total_tonnes", smooth=True, shortfall_penalty=0.5),
+        ms.TargetDeviationRow(
+            "mill_haul", "attribute:hours:mill", lower=[0.01 * cap] * t, shortfall_penalty=20.0
+        ),
+    ]
+    return case
+
+
+@pytest.mark.parametrize("seed", [8, 9])
+def test_attribute_and_smooth_rows_match_brute_force(seed: int) -> None:
+    case = _fleet_case(seed, n=5, t=3, s=4)
+    reals = {"cu": case.cu, "hours": case.hours}
+    best, _ = _brute(case)
+    res = case.run(realizations=reals)
+    assert res.method == "exact"
+    assert _close(res.objective, best, 1e-6)
+    assert res.lp_upper_bound >= best - 1e-6 * max(1.0, abs(best))
+    assert res.verify() <= 1e-9
+    want = _evaluate(case, np.asarray(res.period))
+    np.testing.assert_allclose(res.period_cash_flow_by_scenario, want["cash_flow"], rtol=1e-9, atol=1e-7)
+    heur = case.run(realizations=reals, exact_threshold_unit_periods=0)
+    assert heur.method == "heuristic"
+    assert _close(_evaluate(case, np.asarray(heur.period))["objective"], heur.objective)
+    assert heur.objective <= best + 1e-6 * max(1.0, abs(best))
+    assert heur.lp_upper_bound >= best - 1e-6 * max(1.0, abs(best))
+
+
+def test_smooth_row_is_zero_on_a_flat_profile() -> None:
+    n, t, s = 6, 3, 2
+    tonnes = np.full((n, s), 100.0)
+    reals = {"cu": np.full((n, s), 0.8), "hours": np.full((n, s), 0.05)}
+    rows = [
+        ms.TargetDeviationRow(
+            "fleet", "attribute:hours", smooth=True, shortfall_penalty=4.0, surplus_penalty=1.0
+        ),
+        ms.TargetDeviationRow("ramp", "total_tonnes", smooth=True, surplus_penalty=2.0),
+    ]
+
+    def run(period: list[int]) -> ms.StochasticScheduleResult:
+        return ms.evaluate_fixed_schedule(
+            np.array(period), s, _horizon(t), _dests(), rows, tonnes=tonnes, realizations=reals
+        )
+
+    flat = run([0, 0, 1, 1, 2, 2])
+    np.testing.assert_allclose(flat.row_quantity("ramp"), 200.0)
+    np.testing.assert_allclose(flat.row_quantity("fleet"), 10.0)
+    for name in ("fleet", "ramp"):
+        assert np.all(flat.surplus(name) == 0.0) and np.all(flat.shortfall(name) == 0.0)
+    assert flat.expected_deviation_penalty == 0.0
+    rise = run([0, 1, 1, 2, 2, 2])
+    np.testing.assert_allclose(rise.row_quantity("ramp")[:, 0], [100.0, 200.0, 300.0])
+    np.testing.assert_allclose(rise.surplus("ramp")[:, 0], [0.0, 100.0, 100.0])
+    np.testing.assert_allclose(rise.shortfall("fleet"), 0.0)
+    fall = run([0, 0, 0, 1, 1, 2])
+    np.testing.assert_allclose(fall.shortfall("fleet")[:, 1], [0.0, 5.0, 5.0])
+    np.testing.assert_allclose(fall.surplus("ramp"), 0.0)
+    rf = np.asarray(_horizon(t).risk_discount_factors)
+    assert _close(fall.expected_deviation_penalty, 4.0 * 5.0 * (rf[1] + rf[2]), 1e-12)
+
+
+def test_attribute_and_smooth_row_inputs() -> None:
+    row = ms.TargetDeviationRow("fleet", "attribute:hours:mill", smooth=True, shortfall_penalty=1.0)
+    assert row.smooth and ms.TargetDeviationRow.from_json(row.to_json()) == row
+    old = json.loads(ms.TargetDeviationRow("cap", "total_tonnes", upper=[1.0]).to_json())
+    del old["smooth"]
+    assert not ms.TargetDeviationRow.from_json(json.dumps(old)).smooth
+    for kind in ("attribute:", "attribute::mill", "attribute:hours:"):
+        with pytest.raises(ms.InvalidInput, match="attribute"):
+            ms.TargetDeviationRow("x", kind, upper=[1.0])
+    with pytest.raises(ms.InvalidInput, match="grade row"):
+        ms.TargetDeviationRow("x", "grade:mill:cu", smooth=True, shortfall_penalty=1.0)
+    with pytest.raises(ms.InvalidInput, match="no lower or upper"):
+        ms.TargetDeviationRow("x", "total_tonnes", smooth=True, upper=[1.0], surplus_penalty=1.0)
+    with pytest.raises(ms.InvalidInput, match="needs shortfall_penalty or surplus_penalty"):
+        ms.TargetDeviationRow("x", "total_tonnes", smooth=True)
+    case = _fleet_case(19, n=5, t=2, s=3)
+    with pytest.raises(ms.MissingColumn):
+        case.run()
+    with pytest.raises(ms.InvalidInput, match="dump"):
+        case.run(
+            realizations={"cu": case.cu, "hours": case.hours},
+            target_rows=[ms.TargetDeviationRow("x", "attribute:hours:dump", upper=[1.0, 1.0])],
+        )
+    with pytest.raises(ms.InvalidInput, match="not supported with stockpiles"):
+        case.run(realizations={"cu": case.cu, "hours": case.hours}, stockpiles=[ms.StockpileSpec("lg", "cu")])
+
+
+def test_attribute_rows_balance_with_a_stockpile() -> None:
+    case = _Case(20, n=8, t=3, s=4, rows=False)
+    case.hours = np.random.default_rng(20).uniform(0.02, 0.06, size=(case.n, case.S))
+    case.rows = [
+        ms.TargetDeviationRow("haul", "attribute:hours", upper=[30.0] * 3, surplus_penalty=5.0),
+        ms.TargetDeviationRow("mill_haul", "attribute:hours:mill", lower=[15.0] * 3, shortfall_penalty=5.0),
+    ]
+    pile = ms.StockpileSpec("lg", "cu", num_bins=2, min_grade=0.3, max_grade=1.5, reclaim_cost_per_t=0.5)
+    res = case.run(realizations={"cu": case.cu, "hours": case.hours}, stockpiles=[pile])
+    assert res.verify() <= 1e-9
+    # Every mined unit counts in the row without a destination, wherever its tonnes go.
+    for t in range(case.T):
+        at = (np.asarray(res.period) == t)[:, None]
+        np.testing.assert_allclose(res.row_quantity("haul")[t], (case.tonnes * case.hours * at).sum(axis=0))
 
 
 def test_probabilities_weight_the_scenarios() -> None:
