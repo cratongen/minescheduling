@@ -78,7 +78,7 @@ every period close on the mined blocks.
 
 | Area | Functions | Guide | Example |
 | --- | --- | --- | --- |
-| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md) |
+| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches`, `benchmark_designed_phases` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md) |
 | Underground activity scheduling | `schedule_underground_activities`, `colour_primary_secondary_stopes` | [guide](guide/underground-activity.md) | [02](examples/02-underground-activity/README.md) |
 | Cut-off policy | `optimize_lane_cutoffs` | [guide](guide/cutoff-policy.md) | [03](examples/03-stockpiles-blending/README.md) |
 | Stockpiles and blending | `stockpile_bin_edges`, `schedule_openpit_stockpiles_blending` | [guide](guide/stockpiles-blending.md) | [03](examples/03-stockpiles-blending/README.md) |

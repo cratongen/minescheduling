@@ -30,12 +30,22 @@ PhaseDesignResult(3 phases, width loss 43200 t) phase tonnes [94500. 16200.  540
 V_SD undesigned 602784 at K - 1, K + 1 [585684.     nan]
 component tonnes per phase [array([94500.]), array([16200.]), array([2700., 2700.])]
 OpenPitScheduleResult(43/70 blocks mined over 5 periods, npv=830643, lp_upper_bound=830643, method='exact')
+PhaseDesignResult(3 phases, width loss 43200 t) emptied [] proven optimal True
+width loss value 122626 exact 122626
+PhaseBenchmarkResult(v_sd=549327, v_ns=764110, v_lp_design=646756, design_effect=-158280)
+V_NS 764,110 under V_LP on the shells 790,814
 ```
 
 The block schedule sits 5.1% below its LP bound. The width rule drops 43 200 t out of the last
 phase, and the last phase splits into two components of 2700 t. The phase-bench schedule mines
 the 43 blocks of the designed phases under a loose mining limit and no milling limit, so its NPV
-does not compare with the block schedule's. The guide page is
+does not compare with the block schedule's.
+
+The exact width MIP keeps the same three phases here and proves every bench MIP optimal. The
+benchmark scales each block by a seeded design fraction and drops the blocks outside the
+phases, so the LP bound on the designed set sits 158 280 below the full LP bound. The designed
+phases schedule to 549 327 against their own bound of 646 756, and the period-shell stand-in
+schedules to 764 110 against its bound of 790 814. The guide page is
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md).
 
 ## The script

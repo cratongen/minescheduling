@@ -238,10 +238,20 @@ class PhaseDesignResult:
         Tonnes the width rule moved to a later phase (counted once per move).
     width_loss_tonnes
         Tonnes the width rule pushed out of the last phase.
+    width_loss_value
+        Undiscounted best-destination value of those blocks (the mean over realization
+        schedules, or the expected value of a stochastic schedule).
+    empty_phases
+        Clustered phases the width rule emptied. They get no phase id, and the later phases
+        move up one id.
+    width_mip_optimal
+        With the exact width MIP, whether every bench MIP was proven optimal; None when the
+        morphological opening ran.
     clustering_cost
         Tonnage-weighted within-phase variance of the clustering.
     v_lp, v_dbs
-        LP upper bound and NPV of the schedule the phases come from.
+        LP upper bound and NPV of the schedule the phases come from (means over realization
+        schedules; LP bound and objective of a stochastic schedule).
     v_sd_undesigned
         Phase-bench schedule NPV of the clustered phases before the width rule, under the
         schedule's own capacities; NaN when that panel problem is infeasible. At most v_lp.
@@ -263,6 +273,12 @@ class PhaseDesignResult:
     @property
     def width_loss_tonnes(self) -> float: ...
     @property
+    def width_loss_value(self) -> float: ...
+    @property
+    def empty_phases(self) -> NDArray[np.int64]: ...
+    @property
+    def width_mip_optimal(self) -> bool | None: ...
+    @property
     def clustering_cost(self) -> float: ...
     @property
     def v_lp(self) -> float: ...
@@ -279,6 +295,37 @@ class PhaseDesignResult:
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(data: str) -> PhaseDesignResult: ...
+
+class _PhaseBenchmark:
+    @property
+    def v_lp(self) -> float: ...
+    @property
+    def v_lp_design(self) -> float: ...
+    @property
+    def v_sd(self) -> float: ...
+    @property
+    def v_lp_design_ns(self) -> float: ...
+    @property
+    def v_ns(self) -> float: ...
+    @property
+    def design_effect(self) -> float: ...
+    @property
+    def bench_lag(self) -> int: ...
+    @property
+    def design_blocks(self) -> NDArray[np.int64]: ...
+    @property
+    def nested_shell_blocks(self) -> NDArray[np.int64]: ...
+    @property
+    def design_tonnes(self) -> float: ...
+    @property
+    def nested_shell_tonnes(self) -> float: ...
+    @property
+    def design_schedule(self) -> _OpenPitSchedule | None: ...
+    @property
+    def nested_shell_schedule(self) -> _OpenPitSchedule | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(data: str) -> _PhaseBenchmark: ...
 
 class RateEntry:
     """An advance or production rate for the activities a filter selects.
@@ -913,7 +960,8 @@ def _schedule_openpit_dbs(
     seed: int,
 ) -> _OpenPitSchedule: ...
 def _generate_schedule_phases(
-    schedule: _OpenPitSchedule,
+    schedules: Sequence[_OpenPitSchedule],
+    stochastic: _StochasticSchedule | None,
     arcs: NDArray[np.int64],
     tonnes: NDArray[np.float64] | None,
     count: tuple[int, int, int],
@@ -926,7 +974,17 @@ def _generate_schedule_phases(
     upper: float,
     split_components: bool,
     bench_lag: int,
+    exact_width_mip: bool,
 ) -> PhaseDesignResult: ...
+def _benchmark_designed_phases(
+    schedule: _OpenPitSchedule,
+    arcs: NDArray[np.int64],
+    design_phase: NDArray[np.int32],
+    design_fraction: NDArray[np.float64],
+    shell_phase: NDArray[np.int32],
+    shell_fraction: NDArray[np.float64],
+    bench_lag: int,
+) -> _PhaseBenchmark: ...
 def _schedule_phase_benches(
     phase_id: NDArray[np.int32],
     coords: NDArray[np.float64],

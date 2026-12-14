@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use minescheduling_core::{BzSettings, UnitSettings};
 use minescheduling_openpit::{
-    BlockInput, DbsSettings, GridShape, OpenPitSchedule, PhaseDesign, PhaseSettings,
-    generate_schedule_phases, schedule_openpit_dbs, schedule_phase_benches,
+    BlockInput, DbsSettings, GridShape, OpenPitSchedule, PhaseBenchmark, PhaseDesign,
+    PhaseSettings, PhaseSource, benchmark_designed_phases, generate_schedule_phases,
+    schedule_openpit_dbs, schedule_phase_benches,
 };
 use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
@@ -14,6 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::inputs::{PyCapacityLimit, PyDestinationRule, PyHorizon};
+use crate::stochastic::PyStochasticSchedule;
 use crate::{frozen, invalid, to_py};
 
 fn frozen2<'py>(
@@ -311,6 +313,24 @@ impl PyPhaseDesign {
     }
 
     #[getter]
+    fn width_loss_value(&self) -> f64 {
+        self.inner.width_loss_value
+    }
+
+    #[getter]
+    fn empty_phases<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        frozen(
+            py,
+            self.inner.empty_phases.iter().map(|&p| p as i64).collect(),
+        )
+    }
+
+    #[getter]
+    fn width_mip_optimal(&self) -> Option<bool> {
+        self.inner.width_mip_optimal
+    }
+
+    #[getter]
     fn clustering_cost(&self) -> f64 {
         self.inner.clustering_cost
     }
@@ -373,6 +393,127 @@ impl PyPhaseDesign {
             self.inner.num_phases, self.inner.width_loss_tonnes
         )
     }
+}
+
+/// Rust-side phase benchmark. `minescheduling.PhaseBenchmarkResult` wraps it.
+#[pyclass(module = "minescheduling", name = "_PhaseBenchmark", frozen)]
+pub struct PyPhaseBenchmark {
+    inner: PhaseBenchmark,
+}
+
+fn nan(v: Option<f64>) -> f64 {
+    v.unwrap_or(f64::NAN)
+}
+
+#[pymethods]
+impl PyPhaseBenchmark {
+    #[getter]
+    fn v_lp(&self) -> f64 {
+        self.inner.v_lp
+    }
+
+    #[getter]
+    fn v_lp_design(&self) -> f64 {
+        nan(self.inner.schedule_driven.v_lp_design)
+    }
+
+    #[getter]
+    fn v_sd(&self) -> f64 {
+        nan(self.inner.schedule_driven.npv())
+    }
+
+    #[getter]
+    fn v_lp_design_ns(&self) -> f64 {
+        nan(self.inner.nested_shell.v_lp_design)
+    }
+
+    #[getter]
+    fn v_ns(&self) -> f64 {
+        nan(self.inner.nested_shell.npv())
+    }
+
+    #[getter]
+    fn design_effect(&self) -> f64 {
+        nan(self.inner.design_effect())
+    }
+
+    #[getter]
+    fn bench_lag(&self) -> usize {
+        self.inner.bench_lag
+    }
+
+    #[getter]
+    fn design_blocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let b = &self.inner.schedule_driven.blocks;
+        frozen(py, b.iter().map(|&i| i as i64).collect())
+    }
+
+    #[getter]
+    fn nested_shell_blocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let b = &self.inner.nested_shell.blocks;
+        frozen(py, b.iter().map(|&i| i as i64).collect())
+    }
+
+    #[getter]
+    fn design_tonnes(&self) -> f64 {
+        self.inner.schedule_driven.tonnes
+    }
+
+    #[getter]
+    fn nested_shell_tonnes(&self) -> f64 {
+        self.inner.nested_shell.tonnes
+    }
+
+    #[getter]
+    fn design_schedule(&self) -> Option<PySchedule> {
+        let s = self.inner.schedule_driven.schedule.clone();
+        s.map(|inner| PySchedule { inner })
+    }
+
+    #[getter]
+    fn nested_shell_schedule(&self) -> Option<PySchedule> {
+        let s = self.inner.nested_shell.schedule.clone();
+        s.map(|inner| PySchedule { inner })
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(data: &str) -> PyResult<Self> {
+        PhaseBenchmark::from_json(data)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
+        other
+            .cast::<Self>()
+            .is_ok_and(|o| o.get().inner == self.inner)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (schedule, arcs, design_phase, design_fraction, shell_phase, shell_fraction, bench_lag))]
+fn _benchmark_designed_phases(
+    py: Python,
+    schedule: PyRef<PySchedule>,
+    arcs: PyReadonlyArray2<i64>,
+    design_phase: PyReadonlyArray1<i32>,
+    design_fraction: PyReadonlyArray1<f64>,
+    shell_phase: PyReadonlyArray1<i32>,
+    shell_fraction: PyReadonlyArray1<f64>,
+    bench_lag: usize,
+) -> PyResult<PyPhaseBenchmark> {
+    let sched = &schedule.inner;
+    let arcs = read_arcs(&arcs, sched.num_blocks())?;
+    let (dp, df) = (design_phase.as_slice()?, design_fraction.as_slice()?);
+    let (sp, sf) = (shell_phase.as_slice()?, shell_fraction.as_slice()?);
+    let inner = py
+        .detach(|| benchmark_designed_phases(sched, &arcs, (dp, df), (sp, sf), bench_lag))
+        .map_err(to_py)?;
+    Ok(PyPhaseBenchmark { inner })
 }
 
 fn engine(
@@ -445,10 +586,11 @@ fn _schedule_openpit_dbs(
 }
 
 #[pyfunction]
-#[pyo3(signature = (schedule, arcs, tonnes, count, size, index, min_mining_width_m, min_pushback_width_m, num_phases, lower, upper, split_components, bench_lag))]
+#[pyo3(signature = (schedules, stochastic, arcs, tonnes, count, size, index, min_mining_width_m, min_pushback_width_m, num_phases, lower, upper, split_components, bench_lag, exact_width_mip))]
 fn _generate_schedule_phases(
     py: Python,
-    schedule: PyRef<PySchedule>,
+    schedules: Vec<PyRef<PySchedule>>,
+    stochastic: Option<PyRef<PyStochasticSchedule>>,
     arcs: PyReadonlyArray2<i64>,
     tonnes: Option<PyReadonlyArray1<f64>>,
     count: [u32; 3],
@@ -461,9 +603,34 @@ fn _generate_schedule_phases(
     upper: f64,
     split_components: bool,
     bench_lag: usize,
+    exact_width_mip: bool,
 ) -> PyResult<PyPhaseDesign> {
-    let sched = &schedule.inner;
-    let arcs = read_arcs(&arcs, sched.num_blocks())?;
+    let runs: Vec<&OpenPitSchedule> = schedules.iter().map(|s| &s.inner).collect();
+    let source = match (&stochastic, runs.is_empty()) {
+        (None, false) => PhaseSource::Schedules(&runs),
+        (Some(s), true) => {
+            let s = &s.inner;
+            PhaseSource::Stochastic {
+                y_lp: &s.y_lp,
+                num_periods: s.num_periods(),
+                lp_upper_bound: s.lp_upper_bound.ok_or_else(|| {
+                    invalid(
+                        "an evaluated stochastic schedule has no LP fractions; phases need one \
+                         from schedule_stochastic",
+                    )
+                })?,
+                objective: s.objective,
+                value: &s.expected_value,
+                seed: s.seed,
+            }
+        }
+        _ => return Err(invalid("pass schedules or one stochastic schedule")),
+    };
+    let n = match &source {
+        PhaseSource::Schedules(r) => r[0].num_blocks(),
+        PhaseSource::Stochastic { value, .. } => value.len(),
+    };
+    let arcs = read_arcs(&arcs, n)?;
     let tonnes = match tonnes {
         Some(t) => Some(t.as_slice()?.to_vec()),
         None => None,
@@ -480,9 +647,10 @@ fn _generate_schedule_phases(
         phase_tonnes_bounds: (lower, upper),
         split_components,
         bench_lag,
+        exact_width_mip,
     };
     let inner = py
-        .detach(|| generate_schedule_phases(sched, arcs, tonnes, &grid, &settings))
+        .detach(|| generate_schedule_phases(&source, arcs, tonnes, &grid, &settings))
         .map_err(to_py)?;
     Ok(PyPhaseDesign { inner })
 }
@@ -547,6 +715,8 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cluster_1d, m)?)?;
     m.add_class::<PySchedule>()?;
     m.add_class::<PyPhaseDesign>()?;
+    m.add_class::<PyPhaseBenchmark>()?;
+    m.add_function(wrap_pyfunction!(_benchmark_designed_phases, m)?)?;
     m.add_function(wrap_pyfunction!(_schedule_openpit_dbs, m)?)?;
     m.add_function(wrap_pyfunction!(_generate_schedule_phases, m)?)?;
     m.add_function(wrap_pyfunction!(_schedule_phase_benches, m)?)?;

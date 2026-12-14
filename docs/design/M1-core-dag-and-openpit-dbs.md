@@ -430,5 +430,45 @@ Status: done. What shipped, and where it departs from the sections above:
 - The 30 balance models of section 6.4 are seeded pytest cases, not
   `proptest` cases. An independent NumPy balance check is the oracle. This
   departs from the written design and waits for the owner to accept it.
+- Issue L07 (later phase):
+  - `generate_schedule_phases` also takes a sequence of DBS schedules (one
+    per equally probable realization, same blocks and horizon) and clusters
+    the mean `t_bar`; `v_lp`, `v_dbs`, the block values, the default
+    tonnes, and the undesigned phase-bench NPVs are means over the runs. A
+    `StochasticScheduleResult` gives `t_bar = 1 + sum_t (1 - y_t)` from its
+    first-stage LP fractions; it needs `tonnes` and a grid, its phase-bench
+    NPVs are NaN, `v_lp` is its LP bound and `v_dbs` its objective. An
+    evaluated stochastic schedule has no LP and raises `InvalidInput`.
+  - `width_loss_value` sums the undiscounted best-destination block value of
+    the blocks pushed out of the last phase.
+  - A clustered phase the width rule empties is dropped and listed in
+    `empty_phases`; later phases move up one id and `parent_phase` maps back
+    in both modes. Widths that empty every phase raise `InvalidInput`.
+  - `exact_width_mip` (default off) replaces the openings by one
+    branch-and-bound MIP per bench and phase pass: binary keep variables on the
+    candidate ring, binary placements of the pushback disc inside the kept ring
+    and of the mining disc inside the kept ring plus the previous pit, and a
+    cover row per kept block. Keeping block `b` in phase `k` costs
+    `m_b |t_b - mu_k|`, deferring it `m_b |t_b - mu_(k+1)|`, `mu_(K+1) = T + 1`,
+    and a tie bias of `1e-6` times the mean ring tonnes keeps tied blocks.
+    Only deferral is allowed, so nesting, closure, and `S'_k` within
+    `S_k` plus `S'_(k-1)` hold as in the opening mode. The owner has not
+    decided between this assignment cost and a pure deferral cost; with
+    only positive deferral costs the MIP returns the opening, because width-
+    feasible rings are closed under union. The MIP ignores the tonnage bounds
+    and can empty a phase. Each bench MIP has a node limit of 1 000 000 and
+    starts from keeping nothing; `width_mip_optimal` reports whether every
+    one closed its gap.
+  - `benchmark_designed_phases` returns `PhaseBenchmarkResult`. Each path
+    (designed schedule-driven, designed nested shells) keeps the blocks with a
+    phase id and a positive fraction, scales their tonnes by the fraction, and
+    keeps the arcs with both ends kept. `v_lp_design` is the LP bound of
+    `schedule_openpit_dbs` on that set (its exact MIP is skipped), and
+    `v_sd` or `v_ns` the NPV of `schedule_phase_benches` on it, both under
+    the source schedule's horizon, destinations, capacities, sinking rate,
+    memory budget, and seed. The result also carries the nested-shell bound
+    `v_lp_design_ns`, `design_effect = v_lp_design - v_lp`, the designed
+    block ids and tonnes, and both panel schedules. NaN marks an infeasible
+    schedule.
 - There is no `criterion` harness and no `mise run bench` task yet.
 - Benchmarks of section 7 are not measured.

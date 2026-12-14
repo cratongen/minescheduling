@@ -453,14 +453,15 @@ def test_width_enforcement_fixed_point_nesting_and_closure() -> None:
         num_phases=2,
         phase_tonnes_bounds=(0.1, 5.0),
     )
-    phase = np.asarray(design.phase_id)
+    # Emptied phases are dropped; map each block back to its clustered phase.
+    phase = np.where(design.phase_id >= 0, np.asarray(design.parent_phase)[design.phase_id], -1)
     tbar = np.asarray(res.expected_extraction_time)
     keep = tbar <= 2.5
     q = np.floor(tbar * 100.0 + 0.5) / 100.0
     raw_phase = np.where(keep, np.searchsorted(np.asarray(design.thresholds), q, side="left"), -1)
 
     prev = np.zeros(nx * nz, dtype=bool)
-    for k in range(design.num_phases):
+    for k in range(len(design.thresholds)):
         s_prime = (phase >= 0) & (phase <= k)
         s_raw = (raw_phase >= 0) & (raw_phase <= k)
         _check_closed_set(s_prime, arcs)
@@ -501,13 +502,13 @@ def test_width_enforcement_fixed_point_nesting_and_closure() -> None:
                 min_pushback_width_m=10.0 * w_pb_blocks,
                 phase_tonnes_bounds=(0.2, 4.0),
             )
-            ph = np.asarray(d2.phase_id)
+            ph = np.where(d2.phase_id >= 0, np.asarray(d2.parent_phase)[d2.phase_id], -1)
             tb = np.asarray(r2.expected_extraction_time)
             kp = tb <= 4.5
             qv = np.floor(tb * 100.0 + 0.5) / 100.0
             rp = np.where(kp, np.searchsorted(np.asarray(d2.thresholds), qv, side="left"), -1)
             pr = np.zeros(70, dtype=bool)
-            for k in range(d2.num_phases):
+            for k in range(len(d2.thresholds)):
                 sp = (ph >= 0) & (ph <= k)
                 sr = (rp >= 0) & (rp <= k)
                 _check_closed_set(sp, a2)

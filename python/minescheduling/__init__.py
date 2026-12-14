@@ -24,6 +24,7 @@ from minescheduling._minescheduling import (
     _LaneCutoffSchedule,
     _OpenPitSchedule,
     _PeriodReport,
+    _PhaseBenchmark,
     _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
@@ -31,7 +32,13 @@ from minescheduling._minescheduling import (
     _UndergroundSchedule,
     _UndergroundStrategicSchedule,
 )
-from minescheduling._openpit import generate_schedule_phases, schedule_openpit_dbs, schedule_phase_benches
+from minescheduling._openpit import (
+    PhaseBenchmarkResult,
+    benchmark_designed_phases,
+    generate_schedule_phases,
+    schedule_openpit_dbs,
+    schedule_phase_benches,
+)
 from minescheduling._report import PeriodReport, activity_gantt_table, summarize_period_schedule
 from minescheduling._shortterm import ShortTermScheduleResult, schedule_shortterm
 from minescheduling._stochastic import (
@@ -81,6 +88,7 @@ for _cls in (
     _LaneCutoffSchedule,
     _OpenPitSchedule,
     _PeriodReport,
+    _PhaseBenchmark,
     _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
@@ -109,6 +117,7 @@ __all__ = [
     "ParentPeriodTarget",
     "PeriodCvarConfig",
     "PeriodReport",
+    "PhaseBenchmarkResult",
     "PhaseDesignResult",
     "RateEntry",
     "RealizationChunk",
@@ -125,6 +134,7 @@ __all__ = [
     "UndergroundStrategicScheduleResult",
     "__version__",
     "activity_gantt_table",
+    "benchmark_designed_phases",
     "colour_primary_secondary_stopes",
     "datasets",
     "evaluate_fixed_schedule",

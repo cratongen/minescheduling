@@ -18,6 +18,7 @@ from minescheduling._protocol import (
     read_blocks,
     read_model,
 )
+from minescheduling._stochastic import StochasticScheduleResult
 from minescheduling.errors import InvalidInput
 
 
@@ -172,8 +173,14 @@ def schedule_openpit_dbs(
     return OpenPitScheduleResult(inner)
 
 
+def _flag(value: Any, what: str) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise InvalidInput(f"{what} must be a bool; got {value!r}")
+    return bool(value)
+
+
 def generate_schedule_phases(
-    dbs_result: OpenPitScheduleResult,
+    dbs_result: OpenPitScheduleResult | StochasticScheduleResult | Sequence[OpenPitScheduleResult],
     precedence_arcs: Any,
     *,
     block_model: Any = None,
@@ -186,15 +193,32 @@ def generate_schedule_phases(
     phase_tonnes_bounds: tuple[float, float] = (0.5, 2.0),
     split_components: bool = False,
     bench_lag: int = 2,
+    exact_width_mip: bool = False,
 ) -> _ext.PhaseDesignResult:
     """Cluster a schedule's expected extraction times into nested pushback phases.
+
+    The expected extraction time comes from one schedule, from the mean over one schedule per
+    equally probable realization, or from the first-stage LP fractions of a two-stage
+    stochastic schedule. A mean of times that never decrease down a precedence arc never
+    decreases either, so the phases stay precedence-closed in every mode.
 
     Expected extraction times are quantized to 0.01 periods, blocks above ``T + 0.5`` are
     left out, and an exact dynamic program splits the sorted values into ``num_phases``
     contiguous groups of least tonnage-weighted variance within the tonnage bounds. Each
     phase is then opened bench by bench with a disc of the pushback width (its new ring) and
     of the mining width (the whole pit so far), shrunk to its largest precedence-closed
-    subset, and the removed blocks move to the next phase.
+    subset, and the removed blocks move to the next phase. Blocks pushed out of the last phase
+    leave the pit; their tonnes and value are the width loss. A phase the width rule empties is
+    dropped, listed in ``empty_phases``, and the later phases move up one id.
+
+    With ``exact_width_mip`` a branch-and-bound MIP on each bench replaces the two openings.
+    It keeps the subset of the candidate ring that is a union of pushback-width discs inside
+    the kept ring and is covered by mining-width discs inside the pit, at least cost. Keeping
+    block ``b`` in phase ``k`` costs ``m_b |t_b - mu_k|`` and deferring it costs
+    ``m_b |t_b - mu_(k+1)|``, where ``mu_k`` is the tonnage-weighted mean quantized time
+    of clustered phase ``k`` and ``mu_(K+1) = T + 1``. Ties keep the block. Closure and
+    the fixed point work as in the default mode, so nesting, closure, deferral without
+    expansion, and both widths hold for either mode.
 
     The connected components of each phase increment in the undirected precedence graph
     are always reported; with ``split_components`` each becomes its own sub-phase, ordered
@@ -205,12 +229,19 @@ def generate_schedule_phases(
     phases before the width rule, with the schedule's own horizon, destinations,
     capacities, sinking rate, memory budget, and seed. ``v_sd_undesigned_k_pm1`` repeats it
     with one phase fewer and one more. Each such schedule is a feasible block schedule, so
-    it never exceeds ``v_lp``.
+    it never exceeds ``v_lp``. Over several realization schedules ``v_lp``, ``v_dbs``, the
+    block values behind ``width_loss_value``, and these NPVs are means over the runs, so
+    the bound still holds. A stochastic schedule carries no blocks: its phase-bench NPVs are
+    NaN, ``v_lp`` is its LP bound, ``v_dbs`` its objective, and the block value its
+    expected value.
 
     Parameters
     ----------
     dbs_result
-        A result of :func:`schedule_openpit_dbs`.
+        A result of :func:`schedule_openpit_dbs`, a non-empty sequence of them (one per
+        realization, same blocks and horizon), or a :class:`StochasticScheduleResult` from
+        :func:`schedule_stochastic`. A stochastic schedule needs ``tonnes`` and either
+        ``block_model`` or ``grid_dims`` with ``block_size``.
     precedence_arcs
         The arcs the schedule was built with, shape (E, 2).
     block_model
@@ -218,7 +249,8 @@ def generate_schedule_phases(
         comes from ``grid_dims`` and ``block_size`` (blocks in x-fastest grid order),
         or else from the centroids, which must lie on a regular lattice.
     tonnes
-        Clustering weights. None uses the schedule's tonnes.
+        Clustering weights. None uses the schedule's tonnes (the mean over realization
+        schedules).
     grid_dims, block_size
         Parent grid ``(nx, ny, nz)`` and block size in metres.
     min_mining_width_m, min_pushback_width_m
@@ -233,43 +265,69 @@ def generate_schedule_phases(
         ``parent_phase`` then maps each sub-phase to its clustered phase.
     bench_lag
         Bench lag of the phase-bench schedules behind ``v_sd_undesigned``.
+    exact_width_mip
+        Enforce the widths with the per-bench MIP instead of the morphological opening.
+        ``width_mip_optimal`` reports whether every bench MIP closed its gap within the
+        node limit.
 
     Returns
     -------
     PhaseDesignResult
-        Phase of every block (-1 outside), thresholds, tonnages, width losses, increment
-        components, and the undesigned phase-bench NPVs (NaN where that panel problem is
-        infeasible or the phase count admits no split).
+        Phase of every block (-1 outside), thresholds, tonnages, width losses, emptied
+        phases, increment components, and the undesigned phase-bench NPVs (NaN where that
+        panel problem is infeasible, the phase count admits no split, or the source is a
+        stochastic schedule).
 
     Raises
     ------
     InvalidInput
-        Bad widths, bounds, or grid, or no clustering that meets the tonnage bounds.
+        Bad widths, bounds, or grid, no clustering that meets the tonnage bounds, realization
+        schedules of different blocks, an evaluated stochastic schedule (it has no LP
+        fractions), or widths that empty every phase.
     """
-    if not isinstance(dbs_result, OpenPitScheduleResult):
-        raise InvalidInput("dbs_result must be an OpenPitScheduleResult")
-    n = dbs_result.num_blocks
+    if isinstance(dbs_result, OpenPitScheduleResult):
+        runs, stochastic = [dbs_result], None
+    elif isinstance(dbs_result, StochasticScheduleResult):
+        runs, stochastic = [], dbs_result
+    elif (
+        isinstance(dbs_result, Sequence)
+        and len(dbs_result) > 0
+        and all(isinstance(r, OpenPitScheduleResult) for r in dbs_result)
+    ):
+        runs, stochastic = list(dbs_result), None
+    else:
+        raise InvalidInput(
+            "dbs_result must be an OpenPitScheduleResult, a non-empty sequence of them, "
+            "or a StochasticScheduleResult"
+        )
+    n = stochastic.num_units if stochastic is not None else runs[0].num_blocks
+    coords = None if stochastic is not None else runs[0].coords
     arcs = arcs_array(precedence_arcs, n)
     if block_model is not None:
         m = read_model(block_model)
         if m.n != n:
             raise InvalidInput(f"block_model has {m.n} blocks; the schedule has {n}")
-        if not np.allclose(centroids(m), dbs_result.coords, rtol=0.0, atol=1e-6):
+        if coords is not None and not np.allclose(centroids(m), coords, rtol=0.0, atol=1e-6):
             raise InvalidInput("block_model centroids differ from the schedule's blocks")
         count, size, index = m.count, tuple(m.size.tolist()), m.index
     elif grid_dims is not None or block_size is not None:
         if grid_dims is None or block_size is None:
             raise InvalidInput("pass grid_dims and block_size together")
         count, size, index = tuple(int(c) for c in grid_dims), tuple(float(s) for s in block_size), None
+    elif coords is None:
+        raise InvalidInput(
+            "a stochastic schedule has no block centroids; pass block_model or grid_dims and block_size"
+        )
     else:
-        count, size, index = lattice(dbs_result.coords)
+        count, size, index = lattice(coords)
     w = None if tonnes is None else floats(tonnes, "tonnes")
     lo, hi = (float(b) for b in phase_tonnes_bounds)
-    if not isinstance(split_components, (bool, np.bool_)):
-        raise InvalidInput(f"split_components must be a bool; got {split_components!r}")
+    split = _flag(split_components, "split_components")
+    exact = _flag(exact_width_mip, "exact_width_mip")
     lag = _optional_count(bench_lag, "bench_lag")
     return _ext._generate_schedule_phases(
-        dbs_result._inner,
+        [r._inner for r in runs],
+        None if stochastic is None else stochastic._inner,
         arcs,
         w,
         count,
@@ -280,8 +338,9 @@ def generate_schedule_phases(
         _optional_count(num_phases, "num_phases"),
         lo,
         hi,
-        bool(split_components),
+        split,
         0 if lag is None else lag,
+        exact,
     )
 
 
@@ -373,3 +432,192 @@ def schedule_phase_benches(
         int(seed),
     )
     return OpenPitScheduleResult(inner)
+
+
+class PhaseBenchmarkResult:
+    """Designed schedule-driven phases against designed nested-shell phases.
+
+    :func:`benchmark_designed_phases` returns it. Each path has a designed block set
+    ``B_D``: the blocks in a phase with a positive design fraction, their tonnes scaled by
+    that fraction. Every NPV and bound uses the horizon, destinations, capacities, sinking
+    rate, memory budget, and seed of the source schedule. NaN marks a schedule that no
+    feasible solution exists for.
+    """
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _ext._PhaseBenchmark) -> None:
+        if not isinstance(inner, _ext._PhaseBenchmark):
+            raise InvalidInput("PhaseBenchmarkResult wraps a benchmark from benchmark_designed_phases")
+        self._inner = inner
+
+    @property
+    def v_lp(self) -> float:
+        """LP bound of the block schedule on the original block set."""
+        return self._inner.v_lp
+
+    @property
+    def v_lp_design(self) -> float:
+        """LP bound of the block schedule on the designed schedule-driven set."""
+        return self._inner.v_lp_design
+
+    @property
+    def v_sd(self) -> float:
+        """Phase-bench NPV of the designed schedule-driven phases, at most ``v_lp_design``."""
+        return self._inner.v_sd
+
+    @property
+    def v_lp_design_ns(self) -> float:
+        """LP bound of the block schedule on the designed nested-shell set."""
+        return self._inner.v_lp_design_ns
+
+    @property
+    def v_ns(self) -> float:
+        """Phase-bench NPV of the designed nested-shell phases, at most ``v_lp_design_ns``."""
+        return self._inner.v_ns
+
+    @property
+    def design_effect(self) -> float:
+        """``v_lp_design - v_lp``. Either sign: a design can drop a predecessor."""
+        return self._inner.design_effect
+
+    @property
+    def bench_lag(self) -> int:
+        return self._inner.bench_lag
+
+    @property
+    def design_blocks(self) -> np.ndarray:
+        """Original block ids of the designed schedule-driven set, ascending."""
+        return self._inner.design_blocks
+
+    @property
+    def nested_shell_blocks(self) -> np.ndarray:
+        """Original block ids of the designed nested-shell set, ascending."""
+        return self._inner.nested_shell_blocks
+
+    @property
+    def design_tonnes(self) -> float:
+        """Sum of fraction times tonnes over the designed schedule-driven set."""
+        return self._inner.design_tonnes
+
+    @property
+    def nested_shell_tonnes(self) -> float:
+        """Sum of fraction times tonnes over the designed nested-shell set."""
+        return self._inner.nested_shell_tonnes
+
+    @property
+    def design_schedule(self) -> OpenPitScheduleResult | None:
+        """Phase-bench schedule of the designed schedule-driven set, one row per entry of
+        :attr:`design_blocks`; None when infeasible."""
+        s = self._inner.design_schedule
+        return None if s is None else OpenPitScheduleResult(s)
+
+    @property
+    def nested_shell_schedule(self) -> OpenPitScheduleResult | None:
+        """Phase-bench schedule of the designed nested-shell set, one row per entry of
+        :attr:`nested_shell_blocks`; None when infeasible."""
+        s = self._inner.nested_shell_schedule
+        return None if s is None else OpenPitScheduleResult(s)
+
+    def to_json(self) -> str:
+        return self._inner.to_json()
+
+    @staticmethod
+    def from_json(data: str) -> PhaseBenchmarkResult:
+        return PhaseBenchmarkResult(_ext._PhaseBenchmark.from_json(data))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (PhaseBenchmarkResult.from_json, (self.to_json(),))
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, PhaseBenchmarkResult) and self._inner == other._inner
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return (
+            f"PhaseBenchmarkResult(v_sd={self.v_sd:.6g}, v_ns={self.v_ns:.6g}, "
+            f"v_lp_design={self.v_lp_design:.6g}, design_effect={self.design_effect:.6g})"
+        )
+
+
+def _design(phase_id: Any, fraction: Any, n: int, what: str) -> tuple[np.ndarray, np.ndarray]:
+    phase = np.asarray(phase_id)
+    if phase.shape != (n,) or phase.dtype.kind not in "iu":
+        raise InvalidInput(
+            f"{what}_phase_id must be an integer array of shape ({n},); got {phase.shape} {phase.dtype}"
+        )
+    f = np.ones(n) if fraction is None else floats(fraction, f"{what}_fraction")
+    if f.shape != (n,):
+        raise InvalidInput(f"{what}_fraction must have shape ({n},); got {f.shape}")
+    return np.ascontiguousarray(phase, dtype=np.int32), np.ascontiguousarray(f, dtype=np.float64)
+
+
+def benchmark_designed_phases(
+    dbs_result: OpenPitScheduleResult,
+    precedence_arcs: Any,
+    design_phase_id: Any,
+    nested_shell_phase_id: Any,
+    *,
+    design_fraction: Any = None,
+    nested_shell_fraction: Any = None,
+    bench_lag: int = 2,
+) -> PhaseBenchmarkResult:
+    """Schedule designed schedule-driven and designed nested-shell phases and bound each.
+
+    Each path keeps the blocks in a phase with a positive design fraction. Their tonnes are
+    scaled by the fraction, so contained metal and block value scale with them, and only the
+    slope arcs with both blocks kept remain. On that designed set ``B_D`` the function runs
+    the direct block schedule for its LP bound (``v_lp_design``) and schedules the designed
+    phases with :func:`schedule_phase_benches` (``v_sd``, or ``v_ns`` for the nested
+    shells). The panel schedule meets every row of that LP, so ``v_sd <= v_lp_design`` and
+    ``v_ns <= v_lp_design_ns``. The design effect ``v_lp_design - v_lp`` can take either
+    sign.
+
+    Parameters
+    ----------
+    dbs_result
+        The block schedule of :func:`schedule_openpit_dbs`. Its blocks, attributes, horizon,
+        destinations, capacities, sinking rate, memory budget, and seed apply to both paths.
+    precedence_arcs
+        The arcs the schedule was built with, shape (E, 2).
+    design_phase_id
+        Designed phase of every block of the schedule-driven path, -1 outside, for example
+        after reconciling :attr:`PhaseDesignResult.phase_id` with a pit design in
+        ``mineplanning``.
+    nested_shell_phase_id
+        Phase of every block of the nested-shell path, -1 outside, for example the
+        ``phase_of_block`` of ``mineplanning`` pushbacks.
+    design_fraction, nested_shell_fraction
+        Design fraction of every block in [0, 1], for example the block fractions of a
+        ``mineplanning`` pit design. None counts each phase block whole.
+    bench_lag
+        Benches by which an earlier phase leads the next in both panel schedules.
+
+    Returns
+    -------
+    PhaseBenchmarkResult
+        ``v_lp``, ``v_lp_design``, ``v_sd``, ``v_lp_design_ns``, ``v_ns``, the design
+        effect, and both designed sets with their panel schedules.
+
+    Raises
+    ------
+    InvalidInput
+        Bad shapes, phase ids below -1, fractions outside [0, 1], or a path with no block.
+    """
+    if not isinstance(dbs_result, OpenPitScheduleResult):
+        raise InvalidInput("dbs_result must be an OpenPitScheduleResult")
+    n = dbs_result.num_blocks
+    dp, df = _design(design_phase_id, design_fraction, n, "design")
+    sp, sf = _design(nested_shell_phase_id, nested_shell_fraction, n, "nested_shell")
+    lag = _optional_count(bench_lag, "bench_lag")
+    inner = _ext._benchmark_designed_phases(
+        dbs_result._inner,
+        arcs_array(precedence_arcs, n),
+        dp,
+        df,
+        sp,
+        sf,
+        0 if lag is None else lag,
+    )
+    return PhaseBenchmarkResult(inner)

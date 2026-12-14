@@ -12,3 +12,7 @@ Strategic direct block scheduling, phases from the schedule, and phase-bench sch
 ::: minescheduling.PhaseDesignResult
 
 ::: minescheduling.schedule_phase_benches
+
+::: minescheduling.benchmark_designed_phases
+
+::: minescheduling.PhaseBenchmarkResult

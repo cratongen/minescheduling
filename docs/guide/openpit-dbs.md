@@ -57,8 +57,31 @@ Each phase then goes through a width rule bench by bench. A disc of diameter
 `min_pushback_width_m` must fit in the new ring, and a disc of diameter
 `min_mining_width_m` must fit in the pit so far. The phase shrinks to its
 largest precedence-closed subset, and the blocks it loses move to the next
-phase. Blocks that fall out of the last phase count as `width_loss_tonnes`.
+phase. Blocks that fall out of the last phase count as `width_loss_tonnes`,
+and their undiscounted best-destination value as `width_loss_value`. A phase
+the width rule empties gets dropped: `empty_phases` lists it, the later phases
+move up one id, and `parent_phase` maps each phase back to its clustered phase.
 The phases come out nested and closed.
+
+With `exact_width_mip=True` a branch-and-bound MIP on each bench replaces the
+two openings. It chooses which blocks of the ring stay so that the kept ring is
+a union of pushback-width discs and the pit is covered by mining-width discs.
+Keeping block `b` in phase `k` costs `m_b |t_b - mu_k|` and deferring it
+costs `m_b |t_b - mu_(k+1)|`, with `mu_k` the tonnage-weighted mean
+quantized `t_bar` of clustered phase `k` and `T + 1` past the last phase.
+The MIP can defer a block the opening would keep, when the block sits nearer
+the next phase mean, and it ignores `phase_tonnes_bounds`, so it can empty a
+phase the opening keeps. Closure, nesting, deferral without expansion, and both
+widths hold in either mode. `width_mip_optimal` says whether every bench MIP
+closed its gap within the node limit.
+
+You can also pass a list of DBS schedules, one per equally probable
+realization of the same blocks. The function then clusters the mean `t_bar`,
+which keeps the arc inequality, and reports `v_lp`, `v_dbs`, the width-loss
+value, and the undesigned phase-bench NPVs as means over the runs. A
+`StochasticScheduleResult` works too: its first-stage LP fractions give
+`t_bar`. It holds no tonnes or centroids, so you pass `tonnes` and a grid,
+and its phase-bench NPVs come back NaN.
 
 The result also lists the connected components of each phase increment, taking
 arcs as undirected edges, in `component_tonnes`. With
@@ -81,6 +104,21 @@ A panel needs the panels its blocks' arcs reach, and panel `(k, b)` also
 needs bench `b + bench_lag` of phase `k - 1` (or its deepest bench above
 that). A panel goes into one period, so a capacity smaller than the largest
 panel leaves that panel unmined.
+
+## Designed phases against nested shells
+
+A pit design changes the phases: it adds and removes blocks, and a block on the
+design wall counts in part. `benchmark_designed_phases` takes the designed
+schedule-driven phases and the nested-shell phases (from `mineplanning`), each
+with optional block fractions in [0, 1]. On each path it keeps the blocks in a
+phase with a positive fraction, scales their tonnes by the fraction, and keeps
+the arcs between kept blocks. It runs the block schedule on that designed set
+for its LP bound and schedules the phases with `schedule_phase_benches`, both
+under the DBS schedule's horizon, destinations, capacities, sinking rate,
+memory budget, and seed. The panel schedule meets every row of that LP, so
+`v_sd <= v_lp_design` and `v_ns <= v_lp_design_ns`. The design effect
+`v_lp_design - v_lp` takes either sign, because a design can drop a
+predecessor outside its wall.
 
 ## Try it
 

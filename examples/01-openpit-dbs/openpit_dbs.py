@@ -96,5 +96,29 @@ assert np.all(panels.period[phase == -1] == -1)
 assert panels.verify_balance() <= 1e-9
 print(panels)
 
+# The exact width rule: one MIP per bench keeps or defers each block at least cost, where a
+# block costs its tonnes times the distance of its t_bar from the phase mean it joins.
+exact = ms.generate_schedule_phases(
+    res, arcs, block_model=model, min_mining_width_m=20.0, min_pushback_width_m=20.0, exact_width_mip=True
+)
+print(exact, "emptied", exact.empty_phases, "proven optimal", exact.width_mip_optimal)
+print("width loss value", round(design.width_loss_value), "exact", round(exact.width_loss_value))
+for k in range(exact.num_phases):
+    inside = (exact.phase_id >= 0) & (exact.phase_id <= k)
+    assert np.all(~inside[i] | inside[j]), f"exact phase {k} is not precedence-closed"
+
+# Designed phases against nested shells. A seeded fraction per block stands in for a pit
+# design from mineplanning, and the cumulative periods of the block schedule stand in for its
+# nested shells. Each panel NPV stays below the LP bound on its own designed block set.
+fraction = np.random.default_rng(1059).uniform(0.7, 1.0, size=res.num_blocks)
+bench = ms.benchmark_designed_phases(res, arcs, phase, res.period.astype(np.int32), design_fraction=fraction)
+print(bench)
+print(f"V_NS {bench.v_ns:,.0f} under V_LP on the shells {bench.v_lp_design_ns:,.0f}")
+assert bench.v_sd <= bench.v_lp_design + 1e-6 * abs(bench.v_lp_design)
+assert bench.v_ns <= bench.v_lp_design_ns + 1e-6 * abs(bench.v_lp_design_ns)
+blocks = bench.design_blocks
+np.testing.assert_allclose(bench.design_schedule.tonnes, fraction[blocks] * res.tonnes[blocks], rtol=1e-12)
+assert bench.design_schedule.verify_balance() <= 1e-9
+
 out = res.to_block_model(model)
 assert "period" not in model["columns"] and out["columns"]["period"].shape == (5, 1, 14)

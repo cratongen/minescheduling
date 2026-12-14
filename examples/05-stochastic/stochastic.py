@@ -226,3 +226,37 @@ for t in range(ug_t):
     assert np.allclose(to_mill + to_waste, contained[at].sum(axis=0))
 assert ug.verify() <= 1e-9
 assert ug.objective <= ug.lp_upper_bound + 1e-6 * abs(ug.lp_upper_bound)
+
+# Pushback phases from the first-stage LP fractions of a stochastic schedule. Extraction is the
+# same in every realization, so the LP gives one t_bar per block. A rich pod in the west makes
+# the LP mine that side first. The schedule holds no centroids, so the grid goes in by hand.
+pod_cu = cu * np.where(np.tile(np.arange(nx), nz) < 4, 2.5, 0.3)[:, None]
+pod = ms.schedule_stochastic(
+    n,
+    S,
+    arcs,
+    horizon,
+    destinations,
+    targets[:1],
+    tonnes=tonnes,
+    realizations={"cu": pod_cu},
+    exact_threshold_unit_periods=0,
+    seed=42,
+)
+phases = ms.generate_schedule_phases(
+    pod,
+    arcs,
+    tonnes=tonnes,
+    grid_dims=(nx, 1, nz),
+    block_size=(10.0, 10.0, 10.0),
+    min_mining_width_m=20.0,
+    min_pushback_width_m=20.0,
+)
+print(phases, "phase tonnes", phases.phase_tonnes, "emptied", phases.empty_phases)
+print(phases.phase_id.reshape(nz, nx))
+for k in range(phases.num_phases):
+    inside = (phases.phase_id >= 0) & (phases.phase_id <= k)
+    assert np.all(~inside[arcs[:, 0]] | inside[arcs[:, 1]]), f"phase {k} is not precedence-closed"
+tbar = 1.0 + np.sum(1.0 - pod.lp_fractions, axis=1)
+in_horizon = tonnes[tbar <= T + 0.5].sum()
+assert abs(phases.phase_tonnes.sum() + phases.width_loss_tonnes - in_horizon) <= 1e-9 * in_horizon
