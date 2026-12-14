@@ -83,7 +83,7 @@ every period close on the mined blocks.
 | Cut-off policy | `optimize_lane_cutoffs` | [guide](guide/cutoff-policy.md) | [03](examples/03-stockpiles-blending/README.md) |
 | Stockpiles and blending | `stockpile_bin_edges`, `schedule_openpit_stockpiles_blending` | [guide](guide/stockpiles-blending.md) | [03](examples/03-stockpiles-blending/README.md) |
 | Underground strategic scheduling | `schedule_underground_strategic` | [guide](guide/underground-strategic.md) | [04](examples/04-underground-strategic/README.md) |
-| Two-stage stochastic scheduling | `schedule_stochastic` | [guide](guide/stochastic.md) | [05](examples/05-stochastic/README.md) |
+| Two-stage stochastic scheduling | `schedule_stochastic`, `evaluate_fixed_schedule` | [guide](guide/stochastic.md) | [05](examples/05-stochastic/README.md), [07](examples/07-risk-profiles/README.md) |
 | Short-term scheduling | `schedule_shortterm` | [guide](guide/shortterm.md) | [06](examples/06-shortterm-reports/README.md) |
 | Period tables and plots | `summarize_period_schedule`, `activity_gantt_table`, `minescheduling.plot` | [guide](guide/period-tables-plots.md) | [06](examples/06-shortterm-reports/README.md) |
 | Invariant checks | `verify` and `verify_balance` on every result | [guide](guide/invariant-checks.md) | every example |

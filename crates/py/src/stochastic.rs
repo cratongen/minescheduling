@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use minescheduling_core::{Result as CoreResult, SchedulingError};
 use minescheduling_stochastic::{
     ChunkedRealizationSource, DenseRealizations, DestinationStage, PeriodCvar,
-    RealizationChunkView, StochasticSchedule, StochasticSettings, TargetRow, schedule_stochastic,
+    RealizationChunkView, StochasticSchedule, StochasticSettings, TargetRow,
+    evaluate_fixed_schedule, schedule_stochastic,
 };
 use numpy::{PyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
@@ -346,12 +347,12 @@ impl PyStochasticSchedule {
 
     #[getter]
     fn lp_upper_bound(&self) -> f64 {
-        self.inner.lp_upper_bound
+        self.inner.lp_upper_bound.unwrap_or(f64::NAN)
     }
 
     #[getter]
     fn master_lower_bound(&self) -> f64 {
-        self.inner.master_lower_bound
+        self.inner.master_lower_bound.unwrap_or(f64::NAN)
     }
 
     #[getter]
@@ -405,7 +406,7 @@ impl PyStochasticSchedule {
 
     #[getter]
     fn toposort_threshold(&self) -> f64 {
-        self.inner.toposort_threshold
+        self.inner.toposort_threshold.unwrap_or(f64::NAN)
     }
 
     #[getter]
@@ -609,34 +610,121 @@ fn _schedule_stochastic(
             &settings,
         )
     };
-    let inner = match chunk_supplier {
-        Some(supplier) => {
-            let source = CallbackSource {
-                num_units,
-                num_scenarios,
-                names: attribute_names,
-                supplier,
-            };
-            py.detach(|| run(&source))
-        }
-        None => {
-            let tonnes = tonnes.ok_or_else(|| invalid("pass tonnes or a chunk_supplier"))?;
-            let tonnes = tonnes.as_slice()?;
-            let mut attrs = Vec::with_capacity(realizations.len());
-            for (name, values) in &realizations {
-                attrs.push((name.clone(), values.as_slice()?));
+    let source = Source {
+        num_units,
+        num_scenarios,
+        tonnes,
+        realizations,
+        domains,
+        chunk_supplier,
+        attribute_names,
+    };
+    source.run(py, run)
+}
+
+/// The realizations as the Python wrapper passes them: dense arrays or a chunk supplier.
+struct Source<'py> {
+    num_units: usize,
+    num_scenarios: usize,
+    tonnes: Option<PyReadonlyArrayDyn<'py, f64>>,
+    realizations: BTreeMap<String, PyReadonlyArray2<'py, f64>>,
+    domains: Option<PyReadonlyArray2<'py, i32>>,
+    chunk_supplier: Option<Py<PyAny>>,
+    attribute_names: Vec<String>,
+}
+
+impl Source<'_> {
+    /// Runs `run` on the realizations with the GIL released.
+    fn run(
+        self,
+        py: Python,
+        run: impl Fn(&dyn ChunkedRealizationSource) -> CoreResult<StochasticSchedule> + Sync,
+    ) -> PyResult<PyStochasticSchedule> {
+        let (n, s) = (self.num_units, self.num_scenarios);
+        let inner = match self.chunk_supplier {
+            Some(supplier) => {
+                let source = CallbackSource {
+                    num_units: n,
+                    num_scenarios: s,
+                    names: self.attribute_names,
+                    supplier,
+                };
+                py.detach(|| run(&source))
             }
-            let domains = match &domains {
-                Some(d) => Some(d.as_slice()?),
-                None => None,
-            };
-            let source = DenseRealizations::new(num_units, num_scenarios, tonnes, attrs, domains)
-                .map_err(to_py)?;
-            py.detach(|| run(&source))
+            None => {
+                let tonnes = self
+                    .tonnes
+                    .ok_or_else(|| invalid("pass tonnes or a chunk_supplier"))?;
+                let tonnes = tonnes.as_slice()?;
+                let mut attrs = Vec::with_capacity(self.realizations.len());
+                for (name, values) in &self.realizations {
+                    attrs.push((name.clone(), values.as_slice()?));
+                }
+                let domains = match &self.domains {
+                    Some(d) => Some(d.as_slice()?),
+                    None => None,
+                };
+                let source = DenseRealizations::new(n, s, tonnes, attrs, domains).map_err(to_py)?;
+                py.detach(|| run(&source))
+            }
         }
+        .map_err(to_py)?;
+        Ok(PyStochasticSchedule { inner })
     }
-    .map_err(to_py)?;
-    Ok(PyStochasticSchedule { inner })
+}
+
+#[pyfunction]
+#[pyo3(signature = (num_units, num_scenarios, period, horizon, destinations, target_rows, tonnes, realizations, domains, chunk_supplier, attribute_names, scenario_probabilities, period_cvar, destination_stage, domain_destinations, chunk_blocks, max_memory_bytes))]
+fn _evaluate_fixed_schedule(
+    py: Python,
+    num_units: usize,
+    num_scenarios: usize,
+    period: Vec<i32>,
+    horizon: PyRef<PyHorizon>,
+    destinations: Vec<PyRef<PyDestinationRule>>,
+    target_rows: Vec<PyRef<PyTargetDeviationRow>>,
+    tonnes: Option<PyReadonlyArrayDyn<f64>>,
+    realizations: BTreeMap<String, PyReadonlyArray2<f64>>,
+    domains: Option<PyReadonlyArray2<i32>>,
+    chunk_supplier: Option<Py<PyAny>>,
+    attribute_names: Vec<String>,
+    scenario_probabilities: Option<Vec<f64>>,
+    period_cvar: Option<PyRef<PyPeriodCvarConfig>>,
+    destination_stage: &str,
+    domain_destinations: BTreeMap<i32, Vec<String>>,
+    chunk_blocks: usize,
+    max_memory_bytes: Option<u64>,
+) -> PyResult<PyStochasticSchedule> {
+    let stage = DestinationStage::parse(destination_stage).map_err(to_py)?;
+    let horizon = horizon.inner.clone();
+    let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
+    let rows: Vec<_> = target_rows.iter().map(|r| r.inner.clone()).collect();
+    let cvar = period_cvar.map(|c| c.inner.clone());
+    let probs = scenario_probabilities;
+    let source = Source {
+        num_units,
+        num_scenarios,
+        tonnes,
+        realizations,
+        domains,
+        chunk_supplier,
+        attribute_names,
+    };
+    source.run(py, |source| {
+        evaluate_fixed_schedule(
+            source,
+            probs.as_deref(),
+            &horizon,
+            &dests,
+            &rows,
+            cvar.clone(),
+            stage,
+            &domain_destinations,
+            &period,
+            chunk_blocks,
+            max_memory_bytes,
+        )
+    })
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
@@ -644,5 +732,6 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyPeriodCvarConfig>()?;
     m.add_class::<PyStochasticSchedule>()?;
     m.add_function(wrap_pyfunction!(_schedule_stochastic, m)?)?;
+    m.add_function(wrap_pyfunction!(_evaluate_fixed_schedule, m)?)?;
     Ok(())
 }

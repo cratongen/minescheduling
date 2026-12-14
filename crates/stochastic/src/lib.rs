@@ -17,5 +17,7 @@ mod search;
 pub mod store;
 
 pub use model::{DestinationStage, PeriodCvar, TargetKind, TargetRow};
-pub use schedule::{StochasticSchedule, StochasticSettings, schedule_stochastic};
+pub use schedule::{
+    StochasticSchedule, StochasticSettings, evaluate_fixed_schedule, schedule_stochastic,
+};
 pub use store::{ChunkedRealizationSource, DenseRealizations, RealizationChunkView, stream};

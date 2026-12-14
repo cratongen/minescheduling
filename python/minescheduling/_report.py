@@ -22,8 +22,10 @@ class PeriodReport:
     ``mined_<attr>_metal``, ``recovered_<attr>_metal``, ``<pile>_inflow_tonnes``,
     ``<pile>_reclaim_tonnes``, ``<pile>_closing_tonnes``, ``<pile>_bin<j>_closing_tonnes``,
     ``cash_flow``, ``discounted_cash_flow``, ``cumulative_npv``, ``lp_upper_bound`` (the same in
-    every row, NaN without a bound), and for stochastic schedules ``cumulative_npv_p10``,
-    ``cumulative_npv_p50``, ``cumulative_npv_p90``, and ``period_cvar``.
+    every row, NaN without a bound), and for stochastic schedules the risk profile over the
+    realizations: ``<q>_min``, ``<q>_mean``, ``<q>_max``, ``<q>_p10``, ``<q>_p50``, and ``<q>_p90`` for
+    ``q`` in ``ore_mined_tonnes`` (tonnes to processing destinations), ``ore_<attr>_metal``
+    (contained metal sent to processing), and ``cumulative_npv``, then ``period_cvar``.
 
     In every period ``mined_tonnes == ore_mined_tonnes + waste_mined_tonnes + sum of the
     stockpile inflows``, and ``discounted_cash_flow`` sums to the schedule's NPV.
@@ -329,10 +331,19 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
     cf = np.asarray(res.period_cash_flow_by_scenario)
     df = np.asarray(hz.discount_factors)
     cum = np.cumsum(cf, axis=0)
-    extra = [
-        (f"cumulative_npv_p{q}", np.array([_weighted_quantile(cum[t], p, q / 100) for t in range(nt)]))
-        for q in (10, 50, 90)
-    ]
+    processing = [d for d, rule in enumerate(dests) if rule.kind != "waste"]
+    per_scenario = [("ore_mined_tonnes", np.asarray(res.destination_tonnes)[processing].sum(axis=0))]
+    for a in names:
+        rows = [d for d in processing if dests[d].metal_attribute == a]
+        per_scenario.append((f"ore_{a}_metal", np.asarray(res.destination_metal)[rows].sum(axis=0)))
+    per_scenario.append(("cumulative_npv", cum))
+    extra = []
+    for name, x in per_scenario:
+        extra += [(f"{name}_min", x.min(axis=1)), (f"{name}_mean", x @ p), (f"{name}_max", x.max(axis=1))]
+        extra += [
+            (f"{name}_p{q}", np.array([_weighted_quantile(x[t], p, q / 100) for t in range(nt)]))
+            for q in (10, 50, 90)
+        ]
     extra.append(("period_cvar", np.asarray(res.period_cvar)))
     del ns
     return _summarize(
@@ -366,8 +377,10 @@ def summarize_period_schedule(schedule: Any, *, destinations: Sequence[Any] | No
         :class:`UndergroundStrategicScheduleResult` (its routing, with the underground costs in
         the cash flow), :class:`ShortTermScheduleResult` (one row per bucket; the cash flow is
         net of soft blending penalties, so the discounted cash flow sums to the objective), or
-        :class:`StochasticScheduleResult` (expected tonnes and cash flow, the P10, P50, and P90
-        of cumulative discounted cash flow over the realizations, and the period CVaR).
+        :class:`StochasticScheduleResult` (expected tonnes and cash flow; the minimum, mean,
+        maximum, P10, P50, and P90 over the realizations of ore tonnes, ore metal, and cumulative
+        discounted cash flow; and the period CVaR), from :func:`schedule_stochastic` or
+        :func:`evaluate_fixed_schedule`.
     destinations
         The destination rules of a stochastic schedule, which does not keep them. Ignored for
         the other schedules.

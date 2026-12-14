@@ -126,6 +126,23 @@ have shape `(T, S)`; `period_cvar` and `period_var` have shape `(T,)`. `warnings
 a tail of fewer than 5 scenarios (`alpha * S < 5`) and a decomposition stopped at
 `bz_max_iters`. The result supports `to_json`/`from_json` and pickling.
 
+## Evaluating a fixed schedule
+
+`evaluate_fixed_schedule` takes a period per unit and the realization inputs of
+`schedule_stochastic`, keeps the periods, and runs the same second stage: routing per
+realization, target deviations, and the period CVaR. You get a `StochasticScheduleResult`
+with `method == "fixed"` and NaN LP bounds. Replaying the schedule of a stochastic result on
+its own inputs returns its cash flows bit for bit. Replaying the schedule of
+`schedule_openpit_dbs` or of a mean-grade model scores a conventional schedule on the same
+realizations, and `summarize_period_schedule` then reports the minimum, mean, maximum, P10,
+P50, and P90 of ore tonnes, ore metal, and cumulative NPV in each period: the risk profile.
+The function does not check precedence. Give target rows explicit penalties when you compare
+schedules, since automatic penalties depend on the realizations a schedule is built on.
+
+The [07-risk-profiles example](../examples/07-risk-profiles/README.md) compares a stochastic
+and a mean-model schedule this way, and computes the value of the stochastic solution and the
+wait-and-see value with its cross-evaluation matrix (Froyland et al., AASMP ch. 10).
+
 ## Limits
 
 - Stockpiles and lagged underground precedence are not part of this scheduler. Units

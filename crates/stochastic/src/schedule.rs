@@ -90,8 +90,10 @@ pub struct StochasticSchedule {
     pub row_b: Vec<f64>,
     pub surplus: Vec<f64>,
     pub shortfall: Vec<f64>,
-    pub lp_upper_bound: f64,
-    pub master_lower_bound: f64,
+    /// None for a schedule evaluated by `evaluate_fixed_schedule`, as are the master bound
+    /// and the TopoSort threshold.
+    pub lp_upper_bound: Option<f64>,
+    pub master_lower_bound: Option<f64>,
     pub bz_iterations: usize,
     pub bz_cells: usize,
     pub value_of_recourse_information: Option<f64>,
@@ -99,10 +101,10 @@ pub struct StochasticSchedule {
     pub resolved_penalties: Vec<(String, f64, f64)>,
     /// `(period or -1, code, message)`.
     pub warnings: Vec<(i64, String, String)>,
-    /// `"exact"`, `"exact_node_limit"`, or `"heuristic"`.
+    /// `"exact"`, `"exact_node_limit"`, `"heuristic"`, or `"fixed"` (evaluated, not scheduled).
     pub method: String,
     pub mip_status: Option<String>,
-    pub toposort_threshold: f64,
+    pub toposort_threshold: Option<f64>,
     pub seed: u64,
 }
 
@@ -111,12 +113,15 @@ impl StochasticSchedule {
         self.horizon.num_periods()
     }
 
+    /// NaN without an LP bound.
     pub fn gap_abs(&self) -> f64 {
-        self.lp_upper_bound - self.objective
+        self.lp_upper_bound
+            .map_or(f64::NAN, |ub| ub - self.objective)
     }
 
     pub fn gap_rel(&self) -> f64 {
-        self.gap_abs() / self.lp_upper_bound.abs().max(1.0)
+        self.lp_upper_bound
+            .map_or(f64::NAN, |ub| self.gap_abs() / ub.abs().max(1.0))
     }
 
     pub fn to_json(&self) -> Result<String> {
@@ -129,7 +134,7 @@ impl StochasticSchedule {
 
     /// Rechecks the report: routed tonnes close on mined tonnes in every period and
     /// scenario, the period terms add up to the objective, and the objective does not
-    /// exceed the LP bound. Returns the largest relative residual.
+    /// exceed the LP bound when there is one. Returns the largest relative residual.
     pub fn verify(&self) -> Result<f64> {
         let (tt, s) = (self.num_periods(), self.num_scenarios);
         let nd = self.destination_names.len();
@@ -150,10 +155,12 @@ impl StochasticSchedule {
                 "the stochastic report does not balance: relative residual {worst}"
             )));
         }
-        if self.objective > self.lp_upper_bound + 1e-7 * self.lp_upper_bound.abs().max(1.0) {
+        if let Some(ub) = self.lp_upper_bound
+            && self.objective > ub + 1e-7 * ub.abs().max(1.0)
+        {
             return Err(SchedulingError::SolverError(format!(
-                "the schedule objective {} exceeds the LP upper bound {}",
-                self.objective, self.lp_upper_bound
+                "the schedule objective {} exceeds the LP upper bound {ub}",
+                self.objective
             )));
         }
         Ok(worst)
@@ -264,21 +271,20 @@ fn resolve_penalties(
     Ok(out)
 }
 
-/// Peak working set in bytes: the time-expanded graph, per-node arrays, one chunk of
-/// coefficient records, and the per-unit outputs.
-fn estimate_bytes(m: &Model, arcs: usize, chunk: usize) -> u64 {
+/// Peak working set in bytes: the time-expanded graph and per-node arrays when
+/// `time_expanded`, one chunk of coefficient records, and the per-unit outputs.
+fn estimate_bytes(m: &Model, arcs: usize, chunk: usize, time_expanded: bool) -> u64 {
     let (n, tt, s) = (m.n as u64, m.tt as u64, m.s as u64);
     let nodes = n * tt;
     let te_arcs = tt * arcs as u64 + n * tt.saturating_sub(1);
     let k = m.layout().k() as u64;
     let report = (m.dests.len() as u64 + 2 * m.nr as u64 + 2) * tt * s * 8;
-    nodes * 160
-        + te_arcs * 48
-        + nodes * 40
-        + chunk.min(m.n) as u64 * (k * 8 + s * 4)
-        + n * s * 4
-        + n * 32
-        + report
+    let graph = if time_expanded {
+        nodes * 160 + te_arcs * 48 + nodes * 40
+    } else {
+        0
+    };
+    graph + chunk.min(m.n) as u64 * (k * 8 + s * 4) + n * s * 4 + n * 32 + report
 }
 
 pub(crate) struct Prepared {
@@ -291,7 +297,8 @@ pub(crate) struct Prepared {
 }
 
 /// Validates the inputs, streams the realizations once (checks, expected values, and the
-/// cash-flow box of eta), and resolves automatic penalties.
+/// cash-flow box of eta), and resolves automatic penalties. `time_expanded` is false when no
+/// time-expanded graph will be built (a fixed schedule is only evaluated).
 pub(crate) fn prepare(
     source: &dyn ChunkedRealizationSource,
     scenario_probabilities: Option<&[f64]>,
@@ -303,6 +310,7 @@ pub(crate) fn prepare(
     stage: DestinationStage,
     domain_destinations: &BTreeMap<i32, Vec<String>>,
     settings: &StochasticSettings,
+    time_expanded: bool,
 ) -> Result<Prepared> {
     check_settings(settings)?;
     let (n, s) = (source.num_units(), source.num_scenarios());
@@ -313,7 +321,7 @@ pub(crate) fn prepare(
         return Err(invalid("num_scenarios must be at least 1"));
     }
     let tt = horizon.num_periods();
-    if n.checked_mul(tt).is_none_or(|x| x > u32::MAX as usize - 1) {
+    if time_expanded && n.checked_mul(tt).is_none_or(|x| x > u32::MAX as usize - 1) {
         return Err(invalid(format!(
             "{n} units x {tt} periods exceed the u32 node ids of the time-expanded graph"
         )));
@@ -334,7 +342,7 @@ pub(crate) fn prepare(
     )?;
     let chunk = settings.chunk_units;
     ensure_budget(
-        estimate_bytes(&m, arcs.len(), chunk),
+        estimate_bytes(&m, arcs.len(), chunk, time_expanded),
         settings.max_memory_bytes,
         "the stochastic schedule",
     )?;
@@ -442,12 +450,10 @@ pub fn schedule_stochastic(
         stage,
         domain_destinations,
         settings,
+        true,
     )?;
     let (n, s, tt) = (m.n, m.s, m.tt);
     let chunk = settings.chunk_units;
-    let lay = m.layout();
-    let k = lay.k();
-    let (nr, nd) = (m.nr, m.dests.len());
     let te = TimeExpandedGraph::build(&p)?;
     let bz = bz::solve(
         &m,
@@ -563,15 +569,7 @@ pub fn schedule_stochastic(
         ));
     }
 
-    // Report from fresh aggregates.
-    let period = state.period;
-    let agg = aggregate(&m, source, chunk, &[&period])?.remove(0);
-    let mut per: Vec<PeriodEval> = Vec::with_capacity(tt);
-    let mut period_cash_flow = vec![0.0; tt * s];
-    for t in 0..tt {
-        let (v, a, b) = agg.period(&m, t);
-        per.push(m.period_eval(t, v, a, b, &mut period_cash_flow[t * s..(t + 1) * s]));
-    }
+    let (out, per) = report(&m, source, chunk, horizon, state.period, resolved_penalties)?;
     for (t, e) in per.iter().enumerate() {
         if e.violation > 0.0 {
             return Err(SchedulingError::InfeasibleSchedule {
@@ -580,6 +578,147 @@ pub fn schedule_stochastic(
                 violation: m.floor[t].unwrap_or(0.0) - e.cvar,
             });
         }
+    }
+    let mut warnings = out.warnings;
+    if !bz.converged {
+        warnings.push((
+            -1,
+            "bz_iteration_limit".to_string(),
+            format!(
+                "the decomposition stopped at bz_max_iters = {} before the bounds met",
+                settings.bz.max_iters
+            ),
+        ));
+    }
+    Ok(StochasticSchedule {
+        y_lp: y,
+        lp_upper_bound: Some(bz.upper_bound),
+        // Without a floor-feasible master the schedule, which meets the floors, is the bound.
+        master_lower_bound: Some(if bz.master_lower_bound.is_finite() {
+            bz.master_lower_bound
+        } else {
+            out.objective
+        }),
+        bz_iterations: bz.iterations,
+        bz_cells: bz.cells,
+        warnings,
+        method,
+        mip_status,
+        toposort_threshold: Some(beta),
+        seed: settings.seed,
+        ..out
+    })
+}
+
+/// Replays a fixed first stage on the realizations: `period` holds the zero-based period of
+/// each unit, -1 when unmined. The second stage (routing, deviations, period CVaR) is the one
+/// `schedule_stochastic` evaluates, with penalties resolved from the same inputs, so the
+/// schedule of a `StochasticSchedule` reproduces its cash flows. Precedence is not checked.
+/// The LP fields are NaN or 0, `y_lp` holds the 0/1 cumulative extraction of `period`,
+/// `method` is `"fixed"`, and a period CVaR below its floor is a `cvar_floor` warning.
+pub fn evaluate_fixed_schedule(
+    source: &dyn ChunkedRealizationSource,
+    scenario_probabilities: Option<&[f64]>,
+    horizon: &Horizon,
+    dests: &[DestinationRule],
+    rows: &[TargetRow],
+    period_cvar: Option<PeriodCvar>,
+    stage: DestinationStage,
+    domain_destinations: &BTreeMap<i32, Vec<String>>,
+    period: &[i32],
+    chunk_units: usize,
+    max_memory_bytes: Option<u64>,
+) -> Result<StochasticSchedule> {
+    let n = source.num_units();
+    if period.len() != n {
+        return Err(invalid(format!(
+            "period has {} entries; there are {n} units",
+            period.len()
+        )));
+    }
+    let tt = horizon.num_periods();
+    if let Some(i) = period.iter().position(|&p| p < -1 || p >= tt as i32) {
+        return Err(invalid(format!(
+            "period[{i}] = {} is outside [-1, {tt})",
+            period[i]
+        )));
+    }
+    let settings = StochasticSettings {
+        chunk_units,
+        max_memory_bytes,
+        ..Default::default()
+    };
+    let Prepared {
+        m,
+        resolved_penalties,
+        ..
+    } = prepare(
+        source,
+        scenario_probabilities,
+        &[],
+        horizon,
+        dests,
+        rows,
+        period_cvar,
+        stage,
+        domain_destinations,
+        &settings,
+        false,
+    )?;
+    let (mut out, per) = report(
+        &m,
+        source,
+        chunk_units,
+        horizon,
+        period.to_vec(),
+        resolved_penalties,
+    )?;
+    for (t, e) in per.iter().enumerate() {
+        if e.violation > 0.0 {
+            out.warnings.push((
+                t as i64,
+                "cvar_floor".to_string(),
+                format!(
+                    "the period CVaR {} is below its floor {}",
+                    e.cvar,
+                    m.floor[t].unwrap_or(0.0)
+                ),
+            ));
+        }
+    }
+    out.y_lp = (0..n * tt)
+        .map(|q| {
+            let p = period[q / tt];
+            if p >= 0 && (q % tt) as i32 >= p {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Ok(out)
+}
+
+/// The per-period, per-scenario report of the schedule `period` from fresh aggregates, with
+/// its period terms. The LP fields are left NaN or 0 and `method` is `"fixed"`.
+fn report(
+    m: &Model,
+    source: &dyn ChunkedRealizationSource,
+    chunk: usize,
+    horizon: &Horizon,
+    period: Vec<i32>,
+    resolved_penalties: Vec<(String, f64, f64)>,
+) -> Result<(StochasticSchedule, Vec<PeriodEval>)> {
+    let (n, s, tt) = (m.n, m.s, m.tt);
+    let lay = m.layout();
+    let k = lay.k();
+    let (nr, nd) = (m.nr, m.dests.len());
+    let agg = aggregate(m, source, chunk, &[&period])?.remove(0);
+    let mut per: Vec<PeriodEval> = Vec::with_capacity(tt);
+    let mut period_cash_flow = vec![0.0; tt * s];
+    for t in 0..tt {
+        let (v, a, b) = agg.period(m, t);
+        per.push(m.period_eval(t, v, a, b, &mut period_cash_flow[t * s..(t + 1) * s]));
     }
     let mut destination = vec![-1i32; n * s];
     let mut expected_value = vec![0.0; n];
@@ -660,18 +799,8 @@ pub fn schedule_stochastic(
             ),
         ));
     }
-    if !bz.converged {
-        warnings.push((
-            -1,
-            "bz_iteration_limit".to_string(),
-            format!(
-                "the decomposition stopped at bz_max_iters = {} before the bounds met",
-                settings.bz.max_iters
-            ),
-        ));
-    }
     let has_cvar = m.cvar.is_some();
-    Ok(StochasticSchedule {
+    let out = StochasticSchedule {
         num_units: n,
         num_scenarios: s,
         horizon: horizon.clone(),
@@ -691,7 +820,7 @@ pub fn schedule_stochastic(
         expected_value,
         recourse_value,
         first_stage_value,
-        y_lp: y,
+        y_lp: Vec::new(),
         objective,
         expected_npv: sums[0].total(),
         expected_deviation_penalty: sums[1].total(),
@@ -715,23 +844,19 @@ pub fn schedule_stochastic(
         row_b,
         surplus,
         shortfall,
-        lp_upper_bound: bz.upper_bound,
-        // Without a floor-feasible master the schedule, which meets the floors, is the bound.
-        master_lower_bound: if bz.master_lower_bound.is_finite() {
-            bz.master_lower_bound
-        } else {
-            objective
-        },
-        bz_iterations: bz.iterations,
-        bz_cells: bz.cells,
+        lp_upper_bound: None,
+        master_lower_bound: None,
+        bz_iterations: 0,
+        bz_cells: 0,
         value_of_recourse_information: (m.stage == DestinationStage::Both).then(|| vri.total()),
         resolved_penalties,
         warnings,
-        method,
-        mip_status,
-        toposort_threshold: beta,
-        seed: settings.seed,
-    })
+        method: "fixed".to_string(),
+        mip_status: None,
+        toposort_threshold: None,
+        seed: 0,
+    };
+    Ok((out, per))
 }
 
 /// Longest-path depth of every unit below the units it needs; acyclic `arcs` (i needs j).
@@ -945,6 +1070,7 @@ mod tests {
                 DestinationStage::Recourse,
                 &BTreeMap::new(),
                 &settings,
+                true,
             )
             .unwrap();
             let te = TimeExpandedGraph::build(&prep.p).unwrap();
@@ -989,7 +1115,7 @@ mod tests {
                 &settings,
             )
             .unwrap();
-            assert!(res.objective <= res.lp_upper_bound + tol);
+            assert!(res.objective <= res.lp_upper_bound.unwrap() + tol);
             res.verify().unwrap();
         }
     }
@@ -1024,9 +1150,57 @@ mod tests {
         let (a, b) = (run(1), run(1000));
         assert_eq!(a.period, b.period);
         assert_eq!(a.objective.to_bits(), b.objective.to_bits());
-        assert_eq!(a.lp_upper_bound.to_bits(), b.lp_upper_bound.to_bits());
+        assert_eq!(a.lp_upper_bound, b.lp_upper_bound);
         assert!(a.value_of_recourse_information.unwrap() >= 0.0);
         let back = StochasticSchedule::from_json(&a.to_json().unwrap()).unwrap();
         assert_eq!(back, a);
+    }
+
+    #[test]
+    fn evaluating_the_schedule_reproduces_its_report() {
+        let tt = 3;
+        let c = case(9, 5, 4);
+        let src =
+            DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
+        let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        let cvar = Some(PeriodCvar::new(0.5, 0.2, None).unwrap());
+        let res = schedule_stochastic(
+            &src,
+            None,
+            &c.arcs,
+            &horizon,
+            &dests(),
+            &rows(tt),
+            cvar.clone(),
+            DestinationStage::Both,
+            &BTreeMap::new(),
+            &StochasticSettings::default(),
+        )
+        .unwrap();
+        let ev = evaluate_fixed_schedule(
+            &src,
+            None,
+            &horizon,
+            &dests(),
+            &rows(tt),
+            cvar,
+            DestinationStage::Both,
+            &BTreeMap::new(),
+            &res.period,
+            2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ev.period_cash_flow, res.period_cash_flow);
+        assert_eq!(ev.objective.to_bits(), res.objective.to_bits());
+        assert_eq!(ev.destination, res.destination);
+        assert_eq!(ev.surplus, res.surplus);
+        assert_eq!(ev.shortfall, res.shortfall);
+        assert_eq!(ev.resolved_penalties, res.resolved_penalties);
+        assert_eq!(ev.method, "fixed");
+        assert_eq!(ev.lp_upper_bound, None);
+        ev.verify().unwrap();
+        let back = StochasticSchedule::from_json(&ev.to_json().unwrap()).unwrap();
+        assert_eq!(back, ev);
     }
 }

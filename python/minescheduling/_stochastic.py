@@ -125,6 +125,9 @@ def _per_scenario(model: Any, value: Any, n: int, s: int, what: str, codes: bool
 class StochasticScheduleResult:
     """A two-stage stochastic schedule and its per-period, per-scenario report.
 
+    :func:`schedule_stochastic` and :func:`evaluate_fixed_schedule` return it. An evaluated
+    schedule has ``method == "fixed"`` and no LP bound (NaN).
+
     The object is protocol kind ``table`` with one row per period and scenario: ``period``,
     ``scenario``, ``probability``, ``cash_flow`` (discounted, net of the risk-discounted
     deviation penalties), ``mined_tonnes``, ``<destination>_tonnes``,
@@ -136,7 +139,9 @@ class StochasticScheduleResult:
 
     def __init__(self, inner: _ext._StochasticSchedule) -> None:
         if not isinstance(inner, _ext._StochasticSchedule):
-            raise InvalidInput("StochasticScheduleResult wraps a schedule from schedule_stochastic")
+            raise InvalidInput(
+                "StochasticScheduleResult wraps a schedule from schedule_stochastic or evaluate_fixed_schedule"
+            )
         self._inner = inner
 
     @property
@@ -206,7 +211,8 @@ class StochasticScheduleResult:
 
     @property
     def lp_fractions(self) -> np.ndarray:
-        """Cumulative LP fraction mined by the end of each period, shape (N, T)."""
+        """Cumulative LP fraction mined by the end of each period, shape (N, T); 0 or 1 for an
+        evaluated schedule."""
         return self._inner.y_lp.reshape(self.num_units, self.num_periods)
 
     @property
@@ -297,6 +303,7 @@ class StochasticScheduleResult:
 
     @property
     def lp_upper_bound(self) -> float:
+        """Upper bound of the BZ relaxation, NaN for an evaluated schedule."""
         return self._inner.lp_upper_bound
 
     @property
@@ -337,7 +344,7 @@ class StochasticScheduleResult:
 
     @property
     def method(self) -> str:
-        """``"exact"``, ``"exact_node_limit"``, or ``"heuristic"``."""
+        """``"exact"``, ``"exact_node_limit"``, ``"heuristic"``, or ``"fixed"`` (evaluated)."""
         return self._inner.method
 
     @property
@@ -429,6 +436,76 @@ class StochasticScheduleResult:
             f"and {self.num_scenarios} scenarios, objective={self.objective:.6g}, "
             f"lp_upper_bound={self.lp_upper_bound:.6g}, method={self.method!r})"
         )
+
+
+def _inputs(
+    n: int,
+    s: int,
+    destinations: Sequence[Any],
+    target_rows: Sequence[Any],
+    block_model: Any,
+    density_column: str,
+    realizations: Mapping[str, Any] | None,
+    tonnes: Any,
+    domains: Any,
+    domain_destinations: Mapping[int, Sequence[str]] | None,
+    chunk_supplier: Any,
+    scenario_probabilities: Any,
+) -> tuple[Any, ...]:
+    """The realization arguments of the Rust call, checked and converted."""
+    needed = _needed(destinations, target_rows)
+    probs = (
+        None if scenario_probabilities is None else _floats(scenario_probabilities, "scenario_probabilities")
+    )
+    if probs is not None and probs.shape != (s,):
+        raise InvalidInput(f"scenario_probabilities has shape {probs.shape}; expected ({s},)")
+    allowed = {int(k): [str(v) for v in vals] for k, vals in (domain_destinations or {}).items()}
+
+    t_arr = None
+    reals: dict[str, np.ndarray] = {}
+    dom = None
+    if chunk_supplier is not None:
+        if any(x is not None for x in (block_model, realizations, tonnes, domains)):
+            raise InvalidInput("pass chunk_supplier or block_model/realizations/tonnes/domains, not both")
+        if not callable(chunk_supplier):
+            raise InvalidInput("chunk_supplier must be a callable returning an iterable of RealizationChunk")
+    else:
+        model = None
+        if block_model is not None:
+            model = read_model(block_model)
+            if model.n != n:
+                raise InvalidInput(f"the block model has {model.n} cells; num_units is {n}")
+            if tonnes is None:
+                if model.units.get(density_column) not in _TONNES_PER_M3:
+                    raise InvalidInput(
+                        f"density column {density_column!r} is in {model.units[density_column]!r}; pass t/m3"
+                    )
+                rho = column(model, density_column, "density")
+                # NaN or zero density marks air: zero tonnes.
+                rho = np.where(np.isfinite(rho), rho, 0.0)
+                if np.any(rho < 0):
+                    raise InvalidInput("density must be >= 0")
+                t_arr = rho * float(np.prod(model.size))
+            elif isinstance(tonnes, str):
+                t_arr = column(model, tonnes, "tonnes")
+        if t_arr is None:
+            if tonnes is None:
+                raise InvalidInput("pass tonnes, a block_model with a density column, or a chunk_supplier")
+            t_arr = _floats(tonnes, "tonnes")
+            if t_arr.shape not in ((n,), (n, s)):
+                raise InvalidInput(f"tonnes has shape {t_arr.shape}; expected ({n},) or ({n}, {s})")
+        t_arr = np.ascontiguousarray(t_arr)
+        given = dict(realizations or {})
+        if model is not None:
+            for name in needed:
+                if name not in given and all(f"{name}_{k}" in model.columns for k in range(s)):
+                    given[name] = [f"{name}_{k}" for k in range(s)]
+        for name, values in given.items():
+            reals[str(name)] = _per_scenario(model, values, n, s, f"realizations {name!r}")
+        if domains is not None:
+            dom = _per_scenario(model, domains, n, s, "domains", codes=True)
+
+    return needed, probs, allowed, t_arr, reals, dom
 
 
 def schedule_stochastic(
@@ -579,58 +656,20 @@ def schedule_stochastic(
     if arcs.ndim != 2 or arcs.shape[1] != 2 or arcs.dtype.kind not in "iu":
         raise InvalidInput(f"precedence_arcs must be an integer array of shape (E, 2); got {arcs.shape}")
     arcs = np.ascontiguousarray(arcs, dtype=np.int64)
-    needed = _needed(destinations, target_rows)
-    probs = (
-        None if scenario_probabilities is None else _floats(scenario_probabilities, "scenario_probabilities")
+    needed, probs, allowed, t_arr, reals, dom = _inputs(
+        n,
+        s,
+        destinations,
+        target_rows,
+        block_model,
+        density_column,
+        realizations,
+        tonnes,
+        domains,
+        domain_destinations,
+        chunk_supplier,
+        scenario_probabilities,
     )
-    if probs is not None and probs.shape != (s,):
-        raise InvalidInput(f"scenario_probabilities has shape {probs.shape}; expected ({s},)")
-    allowed = {int(k): [str(v) for v in vals] for k, vals in (domain_destinations or {}).items()}
-
-    t_arr = None
-    reals: dict[str, np.ndarray] = {}
-    dom = None
-    if chunk_supplier is not None:
-        if any(x is not None for x in (block_model, realizations, tonnes, domains)):
-            raise InvalidInput("pass chunk_supplier or block_model/realizations/tonnes/domains, not both")
-        if not callable(chunk_supplier):
-            raise InvalidInput("chunk_supplier must be a callable returning an iterable of RealizationChunk")
-    else:
-        model = None
-        if block_model is not None:
-            model = read_model(block_model)
-            if model.n != n:
-                raise InvalidInput(f"the block model has {model.n} cells; num_units is {n}")
-            if tonnes is None:
-                if model.units.get(density_column) not in _TONNES_PER_M3:
-                    raise InvalidInput(
-                        f"density column {density_column!r} is in {model.units[density_column]!r}; pass t/m3"
-                    )
-                rho = column(model, density_column, "density")
-                # NaN or zero density marks air: zero tonnes.
-                rho = np.where(np.isfinite(rho), rho, 0.0)
-                if np.any(rho < 0):
-                    raise InvalidInput("density must be >= 0")
-                t_arr = rho * float(np.prod(model.size))
-            elif isinstance(tonnes, str):
-                t_arr = column(model, tonnes, "tonnes")
-        if t_arr is None:
-            if tonnes is None:
-                raise InvalidInput("pass tonnes, a block_model with a density column, or a chunk_supplier")
-            t_arr = _floats(tonnes, "tonnes")
-            if t_arr.shape not in ((n,), (n, s)):
-                raise InvalidInput(f"tonnes has shape {t_arr.shape}; expected ({n},) or ({n}, {s})")
-        t_arr = np.ascontiguousarray(t_arr)
-        given = dict(realizations or {})
-        if model is not None:
-            for name in needed:
-                if name not in given and all(f"{name}_{k}" in model.columns for k in range(s)):
-                    given[name] = [f"{name}_{k}" for k in range(s)]
-        for name, values in given.items():
-            reals[str(name)] = _per_scenario(model, values, n, s, f"realizations {name!r}")
-        if domains is not None:
-            dom = _per_scenario(model, domains, n, s, "domains", codes=True)
-
     inner = _ext._schedule_stochastic(
         n,
         s,
@@ -656,5 +695,134 @@ def schedule_stochastic(
         int(perturbations),
         None if max_memory_bytes is None else int(max_memory_bytes),
         int(seed),
+    )
+    return StochasticScheduleResult(inner)
+
+
+def evaluate_fixed_schedule(
+    period: Any,
+    num_scenarios: int,
+    horizon: _ext.Horizon,
+    destinations: Sequence[_ext.DestinationRule],
+    target_rows: Sequence[_ext.TargetDeviationRow],
+    *,
+    block_model: Any = None,
+    density_column: str = "density",
+    realizations: Mapping[str, Any] | None = None,
+    tonnes: Any = None,
+    domains: Any = None,
+    domain_destinations: Mapping[int, Sequence[str]] | None = None,
+    chunk_supplier: Callable[[], Iterable[RealizationChunk]] | None = None,
+    scenario_probabilities: Any = None,
+    period_cvar: _ext.PeriodCvarConfig | None = None,
+    destination_stage: str = "recourse",
+    chunk_blocks: int = 8192,
+    max_memory_bytes: int | None = None,
+) -> StochasticScheduleResult:
+    """Replay a fixed extraction schedule on realizations and report its second stage.
+
+    The period of every unit stays as given. In each realization the mined units go to their
+    best allowed destination, and the result holds per period and scenario the tonnes, metal,
+    target deviations, and discounted cash flow, as :func:`schedule_stochastic` reports them.
+    Pass the period of a :class:`StochasticScheduleResult` and the inputs that built it to get
+    its cash flows back. Pass the period of :func:`schedule_openpit_dbs` or of a schedule built
+    on the mean grades to compare it with the stochastic schedule on the same realizations.
+    :func:`summarize_period_schedule` turns the result into a risk profile per period.
+
+    Precedence is not checked. Automatic penalties come from these realizations, so give every
+    target row explicit penalties when you compare schedules built on other inputs.
+
+    Parameters
+    ----------
+    period
+        Zero-based extraction period of each unit, -1 when unmined, integer array of shape (N,).
+    num_scenarios
+        S realizations.
+    horizon, destinations, target_rows
+        As in :func:`schedule_stochastic`.
+    block_model, density_column, realizations, tonnes, domains, domain_destinations
+        The realizations, as in :func:`schedule_stochastic`, with N units.
+    chunk_supplier, scenario_probabilities, period_cvar, destination_stage
+        As in :func:`schedule_stochastic`.
+    chunk_blocks
+        Units per realization chunk of the in-memory arrays.
+    max_memory_bytes
+        Memory budget. None uses 70% of the available RAM.
+
+    Returns
+    -------
+    StochasticScheduleResult
+        The report of the fixed schedule. ``method`` is ``"fixed"``; ``lp_upper_bound``,
+        ``master_lower_bound``, the gaps, and ``toposort_threshold`` are NaN; ``lp_fractions``
+        holds the 0/1 cumulative extraction of ``period``. A period CVaR below its floor gives a
+        ``cvar_floor`` warning.
+
+    Raises
+    ------
+    InvalidInput
+        A period outside [-1, T) or of the wrong length, bad arrays, a non-finite realization,
+        or probabilities that do not sum to 1.
+    MissingColumn
+        A destination or target row reads an attribute that is not among the realizations.
+
+    Examples
+    --------
+    >>> import minescheduling as ms
+    >>> import numpy as np
+    >>> h = ms.Horizon([1.0, 1.0], discount_rate=0.1)
+    >>> mill = ms.DestinationRule("mill", "mill", metal_attribute="cu", recovery=0.9, net_price=20.0,
+    ...                           processing_cost_per_t=5.0)
+    >>> waste = ms.DestinationRule("waste", "waste", mining_cost_per_t=1.0)
+    >>> rows = [ms.TargetDeviationRow("mining", "total_tonnes", upper=[100.0, 100.0], surplus_penalty=5.0)]
+    >>> cu = np.array([[0.2, 0.6], [0.5, 0.9]])
+    >>> kw = {"tonnes": [100.0, 100.0], "realizations": {"cu": cu}}
+    >>> res = ms.schedule_stochastic(2, 2, np.zeros((0, 2), dtype=np.int64), h, [mill, waste], rows, **kw)
+    >>> fixed = ms.evaluate_fixed_schedule(res.period, 2, h, [mill, waste], rows, **kw)
+    >>> bool(np.array_equal(fixed.period_cash_flow_by_scenario, res.period_cash_flow_by_scenario))
+    True
+    """
+    p = np.asarray(period)
+    if p.ndim != 1 or p.size == 0 or p.dtype.kind not in "iu":
+        raise InvalidInput(
+            f"period must be a non-empty 1D integer array; got shape {p.shape}, dtype {p.dtype}"
+        )
+    t = horizon.num_periods
+    if p.min() < -1 or p.max() >= t:
+        raise InvalidInput(f"period values must lie in [-1, {t}); got {int(p.min())} to {int(p.max())}")
+    n, s = int(p.size), int(num_scenarios)
+    if s < 1:
+        raise InvalidInput("num_scenarios must be at least 1")
+    needed, probs, allowed, t_arr, reals, dom = _inputs(
+        n,
+        s,
+        destinations,
+        target_rows,
+        block_model,
+        density_column,
+        realizations,
+        tonnes,
+        domains,
+        domain_destinations,
+        chunk_supplier,
+        scenario_probabilities,
+    )
+    inner = _ext._evaluate_fixed_schedule(
+        n,
+        s,
+        [int(x) for x in p],
+        horizon,
+        list(destinations),
+        list(target_rows),
+        t_arr,
+        reals,
+        dom,
+        chunk_supplier,
+        needed,
+        None if probs is None else probs.tolist(),
+        period_cvar,
+        destination_stage,
+        allowed,
+        int(chunk_blocks),
+        None if max_memory_bytes is None else int(max_memory_bytes),
     )
     return StochasticScheduleResult(inner)

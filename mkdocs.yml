@@ -111,6 +111,7 @@ nav:
       - Underground strategic: examples/04-underground-strategic/README.md
       - Stochastic scheduling: examples/05-stochastic/README.md
       - Short-term and reports: examples/06-shortterm-reports/README.md
+      - Risk profiles of a fixed schedule: examples/07-risk-profiles/README.md
   - API reference:
       - Core: api/core.md
       - Open pit: api/openpit.md

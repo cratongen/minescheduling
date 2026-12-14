@@ -1258,6 +1258,25 @@ def _schedule_stochastic(
     max_memory_bytes: int | None,
     seed: int,
 ) -> _StochasticSchedule: ...
+def _evaluate_fixed_schedule(
+    num_units: int,
+    num_scenarios: int,
+    period: Sequence[int],
+    horizon: Horizon,
+    destinations: Sequence[DestinationRule],
+    target_rows: Sequence[TargetDeviationRow],
+    tonnes: NDArray[np.float64] | None,
+    realizations: Mapping[str, NDArray[np.float64]],
+    domains: NDArray[np.int32] | None,
+    chunk_supplier: Any,
+    attribute_names: Sequence[str],
+    scenario_probabilities: Sequence[float] | None,
+    period_cvar: PeriodCvarConfig | None,
+    destination_stage: str,
+    domain_destinations: Mapping[int, Sequence[str]],
+    chunk_blocks: int,
+    max_memory_bytes: int | None,
+) -> _StochasticSchedule: ...
 
 class AvailabilityCalendar:
     """Short-term buckets (months, weeks, shifts), their hours, parent long-term periods, and

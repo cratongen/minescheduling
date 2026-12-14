@@ -544,3 +544,123 @@ def test_result_does_not_depend_on_threads_or_chunks() -> None:
         _fingerprint("2", 0, True),
     ]
     assert all(r == runs[0] for r in runs[1:])
+
+
+# ---------------------------------------------------------------------------------------------
+# Fixed schedules evaluated on the realizations (L10)
+
+
+def _fixed(case: _Case, period: object, **kw: object) -> ms.StochasticScheduleResult:
+    args: dict[str, object] = {"tonnes": case.tonnes, "realizations": {"cu": case.cu}}
+    args.update(kw)
+    rows = args.pop("target_rows", case.rows)
+    return ms.evaluate_fixed_schedule(period, case.S, _horizon(case.T), _dests(), rows, **args)
+
+
+@pytest.mark.parametrize("threshold", [2000, 0])
+def test_fixed_schedule_reproduces_its_own_cash_flows(threshold: int) -> None:
+    case = _Case(30, n=12, t=3, s=6)
+    auto = ms.TargetDeviationRow("feed", "ore_tonnes:mill", lower=[200.0] * case.T)
+    rows = [*case.rows, auto]
+    kw: dict[str, object] = {
+        "period_cvar": ms.PeriodCvarConfig(0.3, weight=0.2),
+        "destination_stage": "both",
+        "target_rows": rows,
+    }
+    res = case.run(exact_threshold_unit_periods=threshold, **kw)
+    ev = _fixed(case, res.period, chunk_blocks=5, **kw)
+    assert ev.method == "fixed" and np.isnan(ev.lp_upper_bound) and np.isnan(ev.gap_abs)
+    np.testing.assert_array_equal(ev.period_cash_flow_by_scenario, res.period_cash_flow_by_scenario)
+    np.testing.assert_array_equal(ev.destination_by_scenario, res.destination_by_scenario)
+    np.testing.assert_array_equal(ev.destination_metal, res.destination_metal)
+    for name in ev.row_names:
+        np.testing.assert_array_equal(ev.surplus(name), res.surplus(name))
+        np.testing.assert_array_equal(ev.shortfall(name), res.shortfall(name))
+    np.testing.assert_array_equal(ev.period_cvar, res.period_cvar)
+    assert ev.objective == res.objective
+    assert ev.value_of_recourse_information == res.value_of_recourse_information
+    assert ev.resolved_penalties == res.resolved_penalties
+    cum = ev.lp_fractions
+    assert np.array_equal(cum.sum(axis=1), np.where(res.period >= 0, case.T - res.period, 0))
+    assert ev.verify() <= 1e-9
+    assert ms.StochasticScheduleResult.from_json(ev.to_json()) == ev
+    assert pickle.loads(pickle.dumps(ev)) == ev
+
+
+def test_fixed_schedule_matches_the_oracle_for_any_period() -> None:
+    case = _Case(31, n=7, t=3, s=5)
+    rng = np.random.default_rng(31)
+    cvar = ms.PeriodCvarConfig(0.4, weight=0.5)
+    for _ in range(3):
+        period = rng.integers(-1, case.T, size=case.n)
+        ev = _fixed(case, period, period_cvar=cvar)
+        want = _evaluate(case, period, cvar=cvar)
+        np.testing.assert_allclose(ev.period_cash_flow_by_scenario, want["cash_flow"], rtol=1e-9, atol=1e-7)
+        np.testing.assert_allclose(ev.period_cvar, want["cvar"], rtol=1e-9, atol=1e-7)
+        assert _close(ev.objective, want["objective"])
+
+
+def test_stochastic_schedule_beats_the_mean_model_within_its_gap() -> None:
+    case = _Case(32, n=10, t=3, s=8)
+    res = case.run()
+    mean = _Case(32, n=10, t=3, s=1)
+    mean.tonnes = case.tonnes.mean(axis=1, keepdims=True)
+    mean.cu = (case.tonnes * case.cu).mean(axis=1, keepdims=True) / mean.tonnes
+    conventional = mean.run()
+    ev = _fixed(case, conventional.period)
+    tol = 1e-7 * max(1.0, abs(res.lp_upper_bound))
+    assert ev.objective <= res.objective + res.gap_abs + tol
+    if res.method == "exact":
+        assert ev.objective <= res.objective + tol
+
+
+def test_fixed_schedule_balances_mass_and_metal_per_scenario() -> None:
+    case = _Case(33, n=9, t=3, s=5)
+    period = np.random.default_rng(33).integers(-1, case.T, size=case.n)
+    ev = _fixed(case, period)
+    route = ev.destination_by_scenario
+    assert np.all((route >= 0) == (period >= 0)[:, None])
+    metal = case.tonnes * case.cu
+    for t in range(case.T):
+        at = (period == t)[:, None]
+        mined = (case.tonnes * at).sum(axis=0)
+        np.testing.assert_allclose(ev.mined_tonnes[t], mined, rtol=1e-12)
+        np.testing.assert_allclose(ev.destination_tonnes[:, t].sum(axis=0), mined, rtol=1e-12)
+        to_mill = (metal * (at & (route == 0))).sum(axis=0)
+        to_waste = (metal * (at & (route == 1))).sum(axis=0)
+        np.testing.assert_allclose(ev.destination_metal[0, t], to_mill, rtol=1e-12)
+        assert np.all(ev.destination_metal[1, t] == 0.0)
+        np.testing.assert_allclose(to_mill + to_waste, (metal * at).sum(axis=0), rtol=1e-12)
+    rep = ms.summarize_period_schedule(ev, destinations=_dests())
+    assert rep.balance_error <= 1e-9
+    p = ev.scenario_probabilities
+    cum = np.cumsum(ev.period_cash_flow_by_scenario, axis=0)
+    for name, x in (
+        ("ore_mined_tonnes", ev.destination_tonnes[0]),
+        ("ore_cu_metal", ev.destination_metal[0]),
+        ("cumulative_npv", cum),
+    ):
+        stats = np.stack([rep[f"{name}_{k}"] for k in ("min", "p10", "p50", "p90", "max")])
+        assert np.all(np.diff(stats, axis=0) >= 0)
+        np.testing.assert_allclose(stats[0], x.min(axis=1))
+        np.testing.assert_allclose(stats[-1], x.max(axis=1))
+        np.testing.assert_allclose(rep[f"{name}_mean"], x @ p, rtol=1e-12)
+    np.testing.assert_allclose(rep["cumulative_npv_mean"], rep["cumulative_npv"], rtol=1e-9)
+
+
+def test_fixed_schedule_reports_a_missed_cvar_floor_and_checks_its_inputs() -> None:
+    case = _Case(34, n=5, t=2, s=4)
+    period = np.zeros(case.n, dtype=np.int64)
+    floor = ms.PeriodCvarConfig(0.25, floor_per_period=[1e9, None])
+    ev = _fixed(case, period, period_cvar=floor)
+    assert [(w[0], w[1]) for w in ev.warnings if w[1] == "cvar_floor"] == [(0, "cvar_floor")]
+    with pytest.raises(ms.InvalidInput, match="period values"):
+        _fixed(case, np.full(case.n, case.T))
+    with pytest.raises(ms.InvalidInput, match="integer"):
+        _fixed(case, np.zeros(case.n))
+    with pytest.raises(ms.InvalidInput, match="expected"):
+        _fixed(case, np.zeros(case.n + 1, dtype=np.int64))
+    with pytest.raises(ms.InvalidInput, match="scenario 3"):
+        bad = case.cu.copy()
+        bad[1, 3] = np.inf
+        _fixed(case, period, realizations={"cu": bad})

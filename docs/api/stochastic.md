@@ -5,6 +5,8 @@ Two-stage stochastic scheduling over equally probable realizations. The
 
 ::: minescheduling.schedule_stochastic
 
+::: minescheduling.evaluate_fixed_schedule
+
 ::: minescheduling.StochasticScheduleResult
 
 ::: minescheduling.RealizationChunk

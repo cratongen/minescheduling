@@ -33,7 +33,12 @@ from minescheduling._minescheduling import (
 from minescheduling._openpit import generate_schedule_phases, schedule_openpit_dbs, schedule_phase_benches
 from minescheduling._report import PeriodReport, activity_gantt_table, summarize_period_schedule
 from minescheduling._shortterm import ShortTermScheduleResult, schedule_shortterm
-from minescheduling._stochastic import RealizationChunk, StochasticScheduleResult, schedule_stochastic
+from minescheduling._stochastic import (
+    RealizationChunk,
+    StochasticScheduleResult,
+    evaluate_fixed_schedule,
+    schedule_stochastic,
+)
 from minescheduling._stockpile import (
     LaneCutoffSchedule,
     StockpileScheduleResult,
@@ -118,6 +123,7 @@ __all__ = [
     "activity_gantt_table",
     "colour_primary_secondary_stopes",
     "datasets",
+    "evaluate_fixed_schedule",
     "generate_schedule_phases",
     "optimize_lane_cutoffs",
     "schedule_openpit_dbs",

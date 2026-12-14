@@ -37,7 +37,7 @@ Pick the scheduling problem you hold, then call the matching top-level function.
 | Cut-off, stockpiles, blending | `optimize_lane_cutoffs`, `stockpile_bin_edges`, `schedule_openpit_stockpiles_blending`, `LaneCutoffSchedule`, `StockpileScheduleResult` | `table`, `verify_balance`, `to_json`, `from_json` | JSON, pickle, Arrow `table` |
 | Underground activity | `colour_primary_secondary_stopes`, `schedule_underground_activities`, `UndergroundActivityScheduleResult` | `period_table`, `verify`, `to_json`, `from_json` | JSON, pickle, Arrow `table` |
 | Underground strategic | `schedule_underground_strategic`, `UndergroundStrategicScheduleResult` | `level_table`, `period_table`, `routing`, `verify`, `to_json`, `from_json` | JSON, pickle, Arrow `table` |
-| Two-stage stochastic | `schedule_stochastic`, `StochasticScheduleResult` | `surplus`, `shortfall`, `verify`, `to_json`, `from_json` | JSON, pickle, Arrow `table` |
+| Two-stage stochastic | `schedule_stochastic`, `evaluate_fixed_schedule`, `StochasticScheduleResult` | `surplus`, `shortfall`, `verify`, `to_json`, `from_json` | JSON, pickle, Arrow `table` |
 | Short-term scheduling | `schedule_shortterm`, `ShortTermScheduleResult` | `verify`, `to_json`, `from_json` | JSON, pickle, Arrow `table` |
 | Reports and tables | `summarize_period_schedule`, `activity_gantt_table`, `PeriodReport`, `Table` | `to_pandas`, `to_polars`, `to_pyarrow`, `__arrow_c_stream__`, `__minetypes__` | Arrow `table`, JSON on `PeriodReport` |
 | Seeded data | `datasets` (`datasets.synthetic_section`, `datasets.cone_arcs`) | one call | `block_model` dict, ndarray |
