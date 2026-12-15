@@ -56,7 +56,7 @@ for name, res in runs.items():
 res = runs["weighted"]
 print("weighted placement, Mm3 at the end of each period:")
 for j, name in enumerate(names):
-    print(f"  {name:8s} opens {res.open_period[j]}", " ".join(f"{c:5.2f}" for c in res.content[j]))
+    print(f"  {name:8s} opens {res.open_period[j]}", " ".join(f"{c:z5.2f}" for c in res.content[j]))
 print(f"GM rehandled to the cap: {res.rehandle[6, 7].sum():.2f} Mm3")
 dumps = ~stockpile
 print("all pit volume ends in a dump block:", bool(np.isclose(res.content[dumps, -1].sum(), volume.sum())))

@@ -491,7 +491,6 @@ fn lu(a: &Args, bidiagonal: bool) -> Result<Workload> {
             ("rows", m as f64),
             ("solve_s", clock.elapsed().as_secs_f64()),
             ("factor_s", seconds(Counter::LpFactorNs)),
-            ("exact_weights_s", seconds(Counter::LpWeightsNs)),
             (
                 "factorizations",
                 probe::solver::get(Counter::LpRefactorizations) as f64,
