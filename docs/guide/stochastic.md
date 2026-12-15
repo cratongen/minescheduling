@@ -110,15 +110,18 @@ go anywhere.
    the pseudoflow solver of the `mineplanning` workspace. Each pricing step gives a
    certified upper bound, reported as `lp_upper_bound`. A CVaR floor that a coarse
    partition cannot meet gets an elastic slack in the master until the partition can.
-3. TopoSort rounding turns the LP fractions into integer schedules, two per threshold
-   of `alpha_points`: per-unit thresholds, and the units in order of LP expected
-   extraction time filled into the LP's expected tonnage per period. The exact
-   two-stage objective scores each one, and the best wins.
+3. Rounding turns the LP fractions into integer schedules at each threshold of
+   `alpha_points`: per-unit thresholds, and the units in one order filled into the LP's
+   expected tonnage per period. The orders are the LP expected extraction time and the
+   cones that pay most, in expected value, per tonne. The exact two-stage objective
+   scores each schedule, and the best wins.
 4. When `N * T <= exact_threshold_unit_periods`, branch and bound solves the
    extensive form from that schedule (`method == "exact"`, or `"exact_node_limit"`
-   when it stops at `node_limit`). Otherwise, and after a node-limit stop, streamed
-   single-unit moves and `perturbations` seeded kicks improve it
-   (`method == "heuristic"`).
+   when it stops at `node_limit` or at a work budget proportional to `N * T`; a model too
+   large for that budget skips it). Otherwise, and after a node-limit stop, streamed
+   single-unit moves improve the schedule and `perturbations` others, built from seeded cone
+   orders, and the best wins (`method == "heuristic"`). Each runs at most 20 passes over the
+   realizations.
 5. A last streamed pass builds the report. `verify()` checks that routed tonnes close
    on mined tonnes in every period and realization, that the period terms add up to
    `objective`, and that `objective <= lp_upper_bound`.
@@ -269,9 +272,9 @@ adjacent stopes in one period and caps backfill exposure; here you declare a sto
 - The LP fractions see the stockpiles, but rounding, branch and bound, and the move search
   score schedules without them, so the periods can miss a better use of the stockpiles. Lagged
   underground precedence is not part of this scheduler; units follow plain precedence arcs.
-- Above the exact threshold, the move search can stop well below the optimum. On the
-  example instance with the exact path forced, branch and bound found an objective
-  about 30% higher than the move search. Check `gap_rel`.
+- Above the exact threshold, the move search can stop below the optimum. On the first
+  schedule of example 05 with the exact path forced, branch and bound found 609506 against
+  600237 for the move search, 1.5% higher. Check `gap_rel`.
 
 ## Performance
 

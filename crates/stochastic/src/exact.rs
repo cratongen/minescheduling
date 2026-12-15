@@ -1,7 +1,7 @@
 //! The extensive-form two-stage MIP for small instances, solved by branch and bound.
 
 use mineplanning_solver::{BranchAndBoundSolver, LpModel, MipModel, MipStatus, Sense};
-use minescheduling_core::search::mip_settings;
+use minescheduling_core::search::{exact_nodes, mip_settings};
 use minescheduling_core::{Problem, Result, UNMINED};
 
 use crate::bz::{EtaBox, first_stage_entries, second_stage_columns};
@@ -186,7 +186,8 @@ pub(crate) fn build(
 }
 
 /// Solves the MIP with binary cumulative `y_{i,t}`, warm-started from `start` and its
-/// closed-form second-stage values.
+/// closed-form second-stage values. None, without a search, when `exact_nodes` finds the model
+/// too large.
 pub(crate) fn solve(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
@@ -198,7 +199,7 @@ pub(crate) fn solve(
     start_eval: &[PeriodEval],
     node_limit: u64,
     seed: u64,
-) -> Result<ExactOut> {
+) -> Result<Option<ExactOut>> {
     let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
     let lp = build(m, src, chunk_units, p, eta, None)?;
     let mut integer = vec![true; n * tt];
@@ -243,10 +244,13 @@ pub(crate) fn solve(
         }
     }
     let mip = MipModel::from_lp(lp, integer)?;
+    let Some(nodes) = exact_nodes(&mip, n * tt) else {
+        return Ok(None);
+    };
     let solver = BranchAndBoundSolver::new(mip_settings(
         seed,
         rayon::current_num_threads(),
-        Some(node_limit),
+        Some(nodes.min(node_limit)),
     ));
     let sol = solver.solve_with_start(&mip, Some(&x0))?;
     let period = sol.x.map(|x| {
@@ -258,8 +262,8 @@ pub(crate) fn solve(
             })
             .collect()
     });
-    Ok(ExactOut {
+    Ok(Some(ExactOut {
         period,
         status: sol.report.status,
-    })
+    }))
 }

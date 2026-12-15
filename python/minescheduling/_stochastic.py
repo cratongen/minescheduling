@@ -675,7 +675,7 @@ def schedule_stochastic(
     which streams the realizations in chunks of consecutive units and gives a certified upper
     bound. The LP schedule is rounded by TopoSort thresholds against the exact two-stage
     objective; when ``N * T <= exact_threshold_unit_periods`` the extensive-form MIP is then
-    solved by branch and bound, otherwise single-unit moves and seeded perturbations improve it.
+    solved by branch and bound within a work budget, otherwise single-unit moves improve it.
 
     Parameters
     ----------
@@ -757,9 +757,10 @@ def schedule_stochastic(
     exact_threshold_unit_periods
         Solve the extensive-form MIP when ``N * T`` is at most this.
     node_limit
-        Branch-and-bound node limit of the exact path.
+        Branch-and-bound node limit of the exact path, which also stops at a work budget
+        proportional to ``N * T`` and is skipped when that budget is too small for the model.
     perturbations
-        Seeded kicks of the move search above the exact threshold.
+        Seeded schedules the move search also starts from above the exact threshold.
     max_memory_bytes
         Memory budget. None uses 70% of the available RAM.
     seed

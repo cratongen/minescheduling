@@ -428,6 +428,25 @@ Status: done. What shipped, and where it departs from the sections above:
 - The branch and bound runs on node limits rather than a clock, so results
   repeat bit for bit. The window MIPs run in two phases: first the capacity
   slack, then NPV.
+- Integer phase (replaces steps 3 and 4 of section 5):
+  - The LP optimum often mines one large cell in equal shares per period. All
+    its units then tie in `t_bar`, and a tie-break by depth strips the pit
+    bench by bench. The portfolio adds list schedules: units in `t_bar` order
+    (Chicoisne et al. 2012, Algorithm 3), and in cone orders, which dig next the
+    undug predecessor cone with the best value per period of capacity. Waste
+    that nothing needs yet is then delayed. `toposort_threshold` is 0 when a
+    list schedule wins.
+  - Local search replaces the single-block moves: a unit moves with the cone it
+    needs anywhere in its feasible interval, and disjoint runs of 2, 3, 4, or 6
+    periods are sequenced again in seeded cone orders. A run changes only when
+    violation, then NPV, improves.
+  - The exact MIP and the window MIPs share one rule: a node costs the square
+    of the row count, and the budget is proportional to `N * T`, ten times larger
+    for the windows while the schedule breaks a limit. A window is
+    solved again only after one of its periods changed. A window above
+    `max_window_free_vars` is truncated only when it holds a violated limit, and
+    skipped otherwise. The exact MIP is skipped when its budget buys fewer than
+    200 nodes; the schedule is then `"heuristic"`.
 - The 30 balance models of section 6.4 are seeded pytest cases, not
   `proptest` cases. An independent NumPy balance check is the oracle. This
   departs from the written design and waits for the owner to accept it.

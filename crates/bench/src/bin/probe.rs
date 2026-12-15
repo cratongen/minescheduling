@@ -16,7 +16,7 @@
 //!
 //! Besides the workloads of the benches there are three that isolate one stage:
 //! `pricing` (one cold pseudoflow on the time-expanded graph with the objective weights),
-//! `rounding` (TopoSort rounding and single-unit moves on the fractions of a greedy
+//! `rounding` (TopoSort rounding and the local search on the fractions of a greedy
 //! bench-by-bench schedule, no LP), and `lu_identity` and `lu_bidiagonal` (one basis
 //! factorization of that shape inside a simplex solve that needs no pivot).
 
@@ -38,7 +38,7 @@ use minescheduling_bench::{
 use minescheduling_core::bz::TimeExpandedGraph;
 use minescheduling_core::probe::solver::Counter;
 use minescheduling_core::schedule::estimate_bytes;
-use minescheduling_core::search::single_moves;
+use minescheduling_core::search::local_search;
 use minescheduling_core::toposort::{expected_extraction_time, toposort_round};
 use minescheduling_core::{
     PrecedenceGraph, Result, SchedulingError, UNMINED, Xoshiro256PlusPlus, evaluate_blocks, probe,
@@ -370,7 +370,7 @@ fn pricing(a: &Args, m: &PitModel) -> Result<Workload> {
     ))
 }
 
-/// TopoSort rounding and single-unit moves on the 0-1 fractions of a greedy schedule that
+/// TopoSort rounding and the local search on the 0-1 fractions of a greedy schedule that
 /// fills each period bench by bench from the top until a limit would break. No LP runs.
 fn rounding(a: &Args, m: &PitModel) -> Result<Workload> {
     let p = pit_problem(m)?;
@@ -416,14 +416,14 @@ fn rounding(a: &Args, m: &PitModel) -> Result<Workload> {
     let mut usage = p.usage(&period);
     let round_s = clock.elapsed().as_secs_f64();
     let rounded = (p.npv(&period), p.violation(&usage));
-    probe::phase("single_moves");
+    probe::phase("local_search");
     let clock = Instant::now();
-    single_moves(&p, &mut period, &mut usage);
+    local_search(&p, &mut period, &mut usage, &y, &tbar, 42);
     probe::emit(
         "rounding",
         &[
             ("toposort_rounding_s", round_s),
-            ("single_moves_s", clock.elapsed().as_secs_f64()),
+            ("local_search_s", clock.elapsed().as_secs_f64()),
             ("npv_greedy", greedy_npv),
             ("npv_rounded", rounded.0),
             ("violation_rounded", rounded.1),
@@ -431,8 +431,11 @@ fn rounding(a: &Args, m: &PitModel) -> Result<Workload> {
             ("violation_after_moves", p.violation(&usage)),
         ],
     );
+    if p.violation(&p.usage(&period)) > 0.0 {
+        return fail("the schedule after the local search breaks a capacity".into());
+    }
     if !p.precedence_feasible(&period) {
-        return fail("the schedule after single moves breaks precedence".into());
+        return fail("the schedule after the local search breaks precedence".into());
     }
     let mined = period.iter().filter(|&&q| q >= 0).count();
     Ok(stage(

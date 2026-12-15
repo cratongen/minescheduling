@@ -376,7 +376,7 @@ worked example, and the runnable acceptance check below.
   per-period and per-scenario mass and metal balances, and bit-identical results across
   1, 2, and 8 threads, chunk sizes, and a chunk supplier. Departures recorded in design
   section 9: explicit second-stage columns in the master, elastic CVaR floors in the
-  master, move search with seeded kicks instead of window MIPs, no `hard` rows, no
+  master, move search from seeded starts instead of window MIPs, no `hard` rows, no
   stockpiles or lagged underground precedence, and the added `domain_destinations`,
   `node_limit`, `perturbations`, and `bz_max_iters`. Performance: the `stochastic` row of
   the Performance section.
@@ -504,8 +504,10 @@ lower bounds, not benchmark results:
 
 - BZ relaxation on $100 \times 100 \times 20$ blocks (200k) over 15 periods: not finished
   after 48 min.
-- DBS window repair: 600 blocks over 10 periods took 238 s; 1,800 blocks over 10 periods
-  did not finish in 7 min.
+- DBS end to end: the table row times the integer phase before list schedules, cone moves, and
+  budgeted window MIPs. Single runs on 2026-12-15, with other jobs on the machine, gave 180
+  blocks over 10 periods in 0.6 s (gap 7.2 %), 600 in 2.2 s (8.1 %), 1,800 in 2.6 s (6.7 %),
+  5,000 in 2.7 s (2.0 %), and 13,500 over 15 periods in 7.6 s (9.8 %).
 - Underground activities: 96 activities over 24 periods took 185 s; 2,500 activities and
   500 stopes over 24 periods did not finish in 15 min.
 - Underground strategic: 30 stopes over 24 periods took 78 s; 500 stopes over 24 periods

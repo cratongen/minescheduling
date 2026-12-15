@@ -3,6 +3,10 @@
 
 use mineplanning_solver::{LpModel, LpStatus, Sense};
 use minescheduling_core::bz::TimeExpandedGraph;
+use minescheduling_core::search::{cone_moves, resequence};
+use minescheduling_core::toposort::{
+    expected_extraction_time, repair_upper, reverse_topological, threshold_round, toposort_round,
+};
 use minescheduling_core::{
     BzSettings, PrecedenceGraph, Problem, SideRow, UnitSettings, Xoshiro256PlusPlus,
     schedule_units, solve_bz,
@@ -349,10 +353,79 @@ fn schedules_repeat_bit_for_bit() {
         ..UnitSettings::default()
     };
     let a = schedule_units(&p, &s).unwrap();
-    let b = schedule_units(&p, &s).unwrap();
-    assert_eq!(a.period, b.period);
-    assert_eq!(a.npv.to_bits(), b.npv.to_bits());
-    assert_eq!(a.lp_upper_bound.to_bits(), b.lp_upper_bound.to_bits());
+    let one_thread = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for b in [
+        schedule_units(&p, &s).unwrap(),
+        one_thread.install(|| schedule_units(&p, &s)).unwrap(),
+    ] {
+        assert_eq!(a.period, b.period);
+        assert_eq!(a.npv.to_bits(), b.npv.to_bits());
+        assert_eq!(a.lp_upper_bound.to_bits(), b.lp_upper_bound.to_bits());
+    }
+}
+
+/// Every stage of the integer phase keeps precedence and the limits, never lowers the NPV,
+/// and keeps the usage it maintains equal to the one of the schedule.
+#[test]
+fn integer_stages_stay_feasible_and_only_improve() {
+    for seed in 0..8 {
+        let p = section(12, 5, 40 + seed, 5);
+        let (n, tt) = (p.n(), p.t());
+        // One cell mined in equal shares: every unit has the same expected time.
+        let y: Vec<f64> = (0..n * tt)
+            .map(|k| (k % tt + 1) as f64 / tt as f64)
+            .collect();
+        let tbar = expected_extraction_time(&y, tt);
+        let thresholds = {
+            let reverse = reverse_topological(&p, &tbar);
+            let mut period = threshold_round(&p, &y, 0.5);
+            repair_upper(&p, &mut period, &reverse);
+            p.npv(&period)
+        };
+        let (mut period, _) = toposort_round(&p, &y, &tbar, &[0.5]);
+        let mut usage = p.usage(&period);
+        let mut npv = p.npv(&period);
+        assert!(
+            npv >= thresholds,
+            "seed {seed}: the portfolio lost to a threshold"
+        );
+        for stage in 0..3 {
+            if stage == 1 {
+                resequence(&p, &mut period, &mut usage, &vec![true; n], &tbar, seed);
+            } else {
+                cone_moves(&p, &mut period, &mut usage);
+            }
+            assert!(p.precedence_feasible(&period), "seed {seed} stage {stage}");
+            let fresh = p.usage(&period);
+            assert_eq!(p.violation(&fresh), 0.0, "seed {seed} stage {stage}");
+            for (a, b) in usage.iter().zip(&fresh) {
+                assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0));
+            }
+            let now = p.npv(&period);
+            assert!(now >= npv - 1e-9 * npv.abs(), "seed {seed} stage {stage}");
+            npv = now;
+        }
+    }
+}
+
+/// With every unit tied in expected time, the portfolio has to beat the bench by bench order
+/// that a tie-break by depth gives.
+#[test]
+fn cone_orders_break_ties_of_the_expected_time() {
+    let p = section(40, 8, 3, 8);
+    let tt = p.t();
+    let y: Vec<f64> = (0..p.n() * tt)
+        .map(|k| (k % tt + 1) as f64 / tt as f64)
+        .collect();
+    let tbar = expected_extraction_time(&y, tt);
+    let mut by_bench = threshold_round(&p, &y, 1e-9);
+    repair_upper(&p, &mut by_bench, &reverse_topological(&p, &tbar));
+    let (period, threshold) = toposort_round(&p, &y, &tbar, &[0.5]);
+    assert_eq!(threshold, 0.0);
+    assert!(p.npv(&period) > p.npv(&by_bench).max(0.0));
 }
 
 #[test]
