@@ -478,44 +478,51 @@ harness prints the machine and the CPU load before each round and after the last
 `minescheduling` column gives the median of the round medians and, in brackets, the lowest
 and highest round median.
 
-Test machine and run (2026-12-14): Intel Core Ultra 9 275HX (24 cores), 128 GB RAM,
+Test machine and run (2026-12-15): Intel Core Ultra 9 275HX (24 cores), 128 GB RAM,
 Windows 11 Business 10.0.26200, Rust 1.97.1 (`x86_64-pc-windows-gnullvm`), `cargo bench`
-release profile, 3 rounds, `RAYON_NUM_THREADS` unset. CPU load
-(`Win32_Processor.LoadPercentage`), sampled every 60 s from the fifth minute of the run to
-its end, had a median of 8 % and ranged from 1 to 71 %; other processes on the
-machine were not stopped. Every workload ran 1.6 to 2.3 times as long in round 1 as in
-rounds 2 and 3 (the BZ relaxation took 14.1 s, then 8.5 s and 6.8 s); the cause of that
-spread is not measured. No external baseline was run.
+release profile, 3 rounds, `RAYON_NUM_THREADS` unset, CPU load 3 to 48 % at the round
+boundaries. No external baseline was run.
 
-| Workload | Design target | Benchmarked dataset | `minescheduling` | Baseline |
-|---|---|---|---|---|
-| Strategic open-pit DBS LP relaxation (BZ), `openpit_bz_lp` | 200k blocks, 15 periods, 3 capacities | $30 \times 30 \times 15$ blocks (13,500), 108,416 cone arcs, 15 periods, 3 capacities; 6 BZ iterations | 8.35 s [6.52 s to 14.09 s] | not measured |
-| DBS end to end: BZ, TopoSort rounding, 2-period window repair, `openpit_dbs_window_repair` | 200k blocks, 15 periods | $6 \times 6 \times 5$ blocks (180), 1,024 arcs, 10 periods, 3 capacities; gap 12.7 % | 6.36 s [6.17 s to 13.18 s] | not measured |
-| Underground activity & stope schedule, `underground_activities` | 2,500 activities, 500 stopes, 24 periods | 5 levels, 50 stopes, 240 activities, 324 arcs, 12 monthly periods | 5.89 s [5.64 s to 13.04 s] | not measured |
-| Underground strategic stope schedule, `underground_strategic` | 500 stopes, 24 periods | 2 levels, 20 stopes, 24 monthly periods (exact MIP) | 3.21 s [3.13 s to 7.18 s] | not measured |
-| Grade-binned stockpile & blending LP, `stockpile_blending` | 100k blocks, 4 bins, 10 periods | $20 \times 20 \times 10$ blocks (4,000) on a fixed bench-by-bench sequence, 10 periods, 4 bins, soft mill head-grade floor | 5.59 s [5.54 s to 12.64 s] | not measured |
-| Two-stage stochastic schedule, `stochastic` | 100k blocks, 50 realizations, 10 periods | $40 \times 40 \times 10$ blocks (16,000), 125,316 arcs, 50 realizations, 10 periods | 6.94 s [6.87 s to 11.28 s] | not measured |
-| Short-term polygon schedule, `shortterm` | 2,000 polygons, 12 weekly periods | 2,000 polygons on 4 benches, 12 weekly buckets in 4 months, LP | 10.02 s [9.68 s to 17.56 s] | not measured |
+| Workload | Benchmarked dataset | `minescheduling` | Baseline |
+|---|---|---|---|
+| Strategic open-pit DBS LP relaxation (BZ), `openpit_bz_lp` | $30 \times 30 \times 15$ blocks (13,500), 108,416 cone arcs, 15 periods, 3 capacities; 6 BZ iterations | 1.01 s [0.97 s to 1.15 s] | not measured |
+| DBS end to end, `openpit_dbs_window_repair` | $6 \times 6 \times 5$ blocks (180), 1,024 arcs, 10 periods, 3 capacities; gap 7.2 % | 79.0 ms [78.7 ms to 81.5 ms] | not measured |
+| Underground activity & stope schedule, `underground_activities` | 5 levels, 50 stopes, 240 activities, 324 arcs, 12 monthly periods | 30.0 ms [27.9 ms to 36.9 ms] | not measured |
+| Underground strategic stope schedule, `underground_strategic` | 2 levels, 20 stopes, 24 monthly periods (exact MIP) | 60.3 ms [57.3 ms to 61.5 ms] | not measured |
+| Grade-binned stockpile & blending LP, `stockpile_blending` | $20 \times 20 \times 10$ blocks (4,000) on a fixed bench-by-bench sequence, 10 periods, 4 bins, soft mill head-grade floor | 44.4 ms [42.9 ms to 60.6 ms] | not measured |
+| Two-stage stochastic schedule, `stochastic` | $40 \times 40 \times 10$ blocks (16,000), 125,316 arcs, 50 realizations, 10 periods | 1.85 s [1.79 s to 1.89 s] | not measured |
+| Short-term polygon schedule, `shortterm` | 2,000 polygons on 4 benches, 12 weekly buckets in 4 months, LP | 78.6 ms [75.4 ms to 95.0 ms] | not measured |
 
-Only the short-term row runs at its design target; the other design targets are not
-measured. Single probe runs made while sizing the benches show how far they are. Each was
-one run of a release build with several probes running at once, so read them as rough
-lower bounds, not benchmark results:
+The scale table comes from the probe, `cargo run --release -p minescheduling-bench --bin
+probe -- <workload> <size>`, which runs one workload once from a cold process and checks the
+result like the benches do. "Before" is the code of 2026-12-14. Both binaries ran in one
+session on the machine above, in alternating order, 5 runs each unless noted: median, and the
+range in brackets. CPU load before a run had a median of 3 % and a maximum of 100 %. The gap is
+the distance to the certified LP bound; every repeat gave the same schedule. All models are
+the seeded synthetic ones of the benches, so a real deposit can need more time or leave a
+larger gap.
 
-- DBS end to end: the table rows time older code. Single runs on 2026-12-15 of the current code
-  gave 180 blocks over 10 periods in 0.2 s (gap 7.2 %), 600 in 0.6 s (7.9 %), 1,800 in 1.5 s
-  (6.6 %), 5,000 in 3.3 s (1.9 %), and over 15 periods 13,500 in 1.8 s (9.8 %), 54,000 in 8.9 s
-  (1.8 %), and 200,000 in 56 s (1.1 %), 47 s of it in the BZ relaxation.
-- Underground activities: the table row times older code. Single runs on 2026-12-15 of the current
-  code over 24 periods, on a loaded machine, gave 96 activities in 0.2 s (gap 0.4 %), 240 in
-  0.4 s (2.6 %), 600 in 2.8 s (7.4 %), and 2,500 with 500 stopes in 4.1 s (8.2 %).
-- Underground strategic: the table row times older code. Single runs on 2026-12-15 of the current
-  code over 24 periods, on a loaded machine, gave 30 stopes in 0.4 s (gap 0.08 %), 100 in 0.3 s
-  (0.8 %), and 500 in 18 s (1.1 %), most of it in the LP bound.
-- Stockpile LP on a fixed sequence: 9,000 blocks over 10 periods took 131 s; 25,000 and
-  100,000 blocks did not finish in 15 min.
-- Two-stage stochastic schedule at its full target (100k blocks, 50 realizations, 10
-  periods): 27 s on 2026-12-15 (gap 0.15 %).
+| Workload | Size | Before | Now | Result now | Peak memory |
+|---|---|---|---|---|---|
+| Open-pit DBS, end to end | 600 blocks, 10 periods | 95.0 s [91.0 to 97.8], gap 15.8 % | 0.64 s [0.60 to 0.68] | gap 7.9 % | 20 MB |
+|  | 1,800 blocks, 10 periods | not finished in 20 min | 1.62 s [1.62 to 1.62] | gap 6.6 %, one run | 44 MB |
+|  | 13,500 blocks, 15 periods | not measured | 1.87 s [1.62 to 1.99] | gap 9.8 % | 63 MB |
+|  | 54,000 blocks, 15 periods | not measured | 8.74 s [8.67 to 8.98] | gap 1.8 % | 170 MB |
+|  | 200,000 blocks, 15 periods | not measured | 58.3 s [57.0 to 59.4] | gap 1.1 % | 565 MB |
+|  | 1,000,000 blocks, 15 periods | not measured | 331 s [327 to 332] | gap 0.11 %, 3 runs | 2487 MB |
+| Open-pit LP relaxation (BZ) | 200,000 blocks, 15 periods | 697 s (one run) | 49.4 s [48.7 to 49.6] | same bound to 6 digits, 3 runs | 555 MB |
+| Stochastic schedule | 100,000 blocks, 50 realizations, 10 periods | 171 s (one run), gap 2.1 % | 27.3 s [27.0 to 27.9] | gap 0.15 % | 445 MB |
+| Stockpile and blending LP | 25,000 blocks, 10 periods | not finished in 20 min | 1.63 s [1.39 to 1.70] | optimal | 56 MB |
+|  | 100,000 blocks, 10 periods | not measured | 26.2 s [22.2 to 28.7] | optimal | 205 MB |
+| Underground activities | 240 activities, 24 periods | 644 s (one run), gap 20.2 % | 0.43 s [0.39 to 0.46] | gap 2.6 % | 20 MB |
+|  | 2,500 activities, 500 stopes, 24 periods | not measured | 4.12 s [3.77 to 4.73] | gap 8.2 % | 73 MB |
+| Underground strategic | 30 stopes, 24 periods | 33.5 s [30.9 to 40.1], gap 0.87 % | 0.37 s [0.34 to 0.42] | gap 0.08 % | 21 MB |
+|  | 500 stopes, 24 periods | not measured | 22.2 s [18.1 to 25.0] | gap 1.1 % | 45 MB |
+| Short-term LP | 2,000 polygons, 12 buckets | 10.4 s [9.37 to 12.3] | 0.16 s [0.16 to 0.16] | optimal | 16 MB |
+
+The pseudoflow pricing of the BZ relaxation limits the large runs. In one run each it took
+49 s of 59 s for the open pit at 200,000 blocks, 277 s of 331 s at 1,000,000, and 14 s of
+27 s for the stochastic schedule. MineLib instances are not measured.
 
 ## License
 
