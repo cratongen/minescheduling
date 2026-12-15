@@ -404,11 +404,13 @@ def schedule_underground_strategic(
     charged in the period of its event.
 
     The LP relaxation of the coupled model gives ``lp_upper_bound``. Constructive schedules,
-    one per LP threshold in ``alpha_points``, give the first incumbent. When ``M * T`` is at
+    one per LP threshold in ``alpha_points``, and a seeded search over the order of the
+    stopes give the first incumbent. When ``M * T`` is at
     most ``exact_threshold_stope_periods``, branch and bound solves the whole model
     (``method == "exact"`` when it proves optimality, ``"exact_node_limit"`` when the node limit
     stops it). Otherwise branch and bound over sliding windows of ``window_periods`` periods
-    improves the incumbent (``method == "heuristic"``).
+    improves the incumbent where a work budget proportional to ``M * T`` buys a search
+    (``method == "heuristic"``).
 
     Parameters
     ----------
@@ -478,7 +480,7 @@ def schedule_underground_strategic(
     alpha_points
         LP thresholds in (0, 1) for the constructive schedules.
     node_limit
-        Branch-and-bound node limit per solve. A node limit, never a clock, so results do
+        Branch-and-bound node limit per solve; a work budget can stop it earlier. A node limit, never a clock, so results do
         not depend on machine speed.
     max_memory_bytes
         Memory budget. None uses 70% of the available RAM.

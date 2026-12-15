@@ -456,10 +456,11 @@ def schedule_underground_activities(
     within it.
 
     The LP relaxation of the time-indexed model with completion indicators gives
-    ``lp_upper_bound``. Finish-to-start constructive repair at every LP threshold builds
-    the first schedule, and branch and bound improves it over the full model (at most
+    ``lp_upper_bound``. Finish-to-start constructive repair at every LP threshold and a
+    seeded search over the order of the stopes build the first schedule, and branch and bound improves it over the full model (at most
     ``max_window_free_vars`` binaries, ``method == "exact"`` when it proves optimality) or
-    over sliding two-period windows (``method == "heuristic"``).
+    over sliding two-period windows where a work budget proportional to activities times
+    periods buys a search (``method == "heuristic"``).
 
     Parameters
     ----------
@@ -520,7 +521,7 @@ def schedule_underground_activities(
         Binaries at or below which the full model goes to branch and bound, and the most
         binaries a window frees otherwise.
     node_limit
-        Branch-and-bound node limit per solve. A node limit, never a clock, so results do
+        Branch-and-bound node limit per solve; a work budget can stop it earlier. A node limit, never a clock, so results do
         not depend on machine speed.
     max_memory_bytes
         Memory budget. None uses 70% of the available RAM.

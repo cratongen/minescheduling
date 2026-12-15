@@ -70,11 +70,13 @@ stockpile LP of `schedule_openpit_stockpiles_blending` with `sum_s w[m,s,t] = dy
 ## How it is solved
 
 1. The in-house simplex solver from the `mineplanning` workspace solves the LP
-   relaxation. You get its value as `lp_upper_bound`.
+   relaxation. Above 2,000 stope-periods a Bienstock-Zuckerberg decomposition solves it
+   instead. You get the bound as `lp_upper_bound`.
 2. A constructive pass builds one schedule per LP threshold in `alpha_points`, plus one
    that tries every stope. It places stopes in arc order, each at the period its LP
    fractions suggest, fills it in the first period with backfill room, and opens its
-   level (and the levels before it) as late as the limits allow. A routing LP with the
+   level (and the levels before it) as late as the limits allow. A seeded search over
+   the order of the stopes adds one more schedule. A routing LP with the
    binaries fixed values each schedule, and the best one wins. Moves that drop a level
    with the levels and stopes that depend on it follow while they pay.
 3. When `M * T <= exact_threshold_stope_periods`, branch and bound solves the whole
@@ -82,7 +84,8 @@ stockpile LP of `schedule_openpit_stockpiles_blending` with `sum_s w[m,s,t] = dy
    at `node_limit`). Otherwise, and after a node-limit stop, branch and bound runs over
    sliding windows of `window_periods` periods. A window frees the binaries of the
    stopes and levels whose event falls in or after it, nearest first, up to
-   `max_window_free_vars` binaries (`method == "heuristic"`).
+   `max_window_free_vars` binaries (`method == "heuristic"`). The function skips windows
+   too large for its work budget.
 4. The stockpile scheduler routes the mined stopes with their periods fixed. Its binned
    value plus the underground terms is `npv`. The function then checks every rule, the
    routing balances, the NPV, and `npv <= lp_upper_bound`, and raises `SolverError`

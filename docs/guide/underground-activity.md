@@ -82,11 +82,13 @@ horizon gets no variables.
 2. A constructive pass places activities in precedence order at the first period
    their predecessors and capacities allow, once in critical-path order and once
    for every LP threshold in `alpha_points`. Moves that shift costly activities to
-   their latest finish and add skipped stopes follow, and the best schedule wins.
+   their latest finish and add skipped stopes follow. A seeded search then tries
+   other orders of the stopes, and the best schedule wins.
 3. When the full model has at most `max_window_free_vars` binaries, branch and
    bound solves it from that schedule (`method == "exact"`, or `"exact_node_limit"`
    when it stops at `node_limit`). Otherwise sliding windows of two periods free a
-   bounded set of binaries each (`method == "heuristic"`).
+   bounded set of binaries each (`method == "heuristic"`). The function skips windows
+   too large for its work budget.
 4. The function places every activity again with exact arithmetic, computes late
    starts and total float, and checks every rule: rates, precedence and lags,
    filling, capacities, the active-stope limit, and the NPV. A failed check raises

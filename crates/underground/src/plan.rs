@@ -7,6 +7,7 @@ use std::collections::BinaryHeap;
 use mineplanning_core::NeumaierSum;
 
 use crate::cpm::DONE_TOL;
+use crate::order::{closure, search};
 
 /// Resource rows: development metres, hoisted stope tonnes, backfill cubic metres.
 pub(crate) const RESOURCES: usize = 3;
@@ -76,27 +77,16 @@ impl Plan {
         self.dw[a * inst.t..(a + 1) * inst.t].to_vec()
     }
 
-    /// Recomputed in activity order, so loads never drift with repeated moves.
-    fn refresh_load(&mut self, inst: &Instance, r: usize, t: usize) {
-        let mut s = NeumaierSum::new();
-        for a in 0..inst.n {
-            let w = self.dw[a * inst.t + t];
-            if w != 0.0 && inst.resource[a] == r {
-                s.add(inst.quantity[a] * w);
-            }
-        }
-        self.load[r * inst.t + t] = s.total();
-    }
-
     pub fn remove(&mut self, inst: &Instance, a: usize) {
         let tt = inst.t;
         for t in 0..tt {
-            if self.dw[a * tt + t] != 0.0 {
+            let w = self.dw[a * tt + t];
+            if w != 0.0 {
                 self.dw[a * tt + t] = 0.0;
+                self.load[inst.resource[a] * tt + t] -= inst.quantity[a] * w;
                 if inst.level_slot[a] != usize::MAX {
                     self.active[inst.level_slot[a] * tt + t] -= 1;
                 }
-                self.refresh_load(inst, inst.resource[a], t);
             }
         }
         self.start[a] = -1;
@@ -110,10 +100,10 @@ impl Plan {
             let w = profile[t];
             if w != 0.0 {
                 self.dw[a * tt + t] = w;
+                self.load[inst.resource[a] * tt + t] += inst.quantity[a] * w;
                 if inst.level_slot[a] != usize::MAX {
                     self.active[inst.level_slot[a] * tt + t] += 1;
                 }
-                self.refresh_load(inst, inst.resource[a], t);
                 if self.start[a] < 0 {
                     self.start[a] = t as i32;
                 }
@@ -178,6 +168,44 @@ impl Plan {
             rem -= avail;
         }
         if rem > 0.0 {
+            return false;
+        }
+        self.apply(inst, a, &take);
+        true
+    }
+
+    /// Completes activity `a` in the periods of `profile`, as close to it as the rate and the
+    /// remaining capacity allow. Returns false and changes nothing when it cannot complete.
+    pub fn follow(&mut self, inst: &Instance, a: usize, profile: &[f64]) -> bool {
+        let tt = inst.t;
+        if !inst.schedulable[a] {
+            return false;
+        }
+        let (q, r, l) = (inst.quantity[a], inst.resource[a], inst.level_slot[a]);
+        let most = |t: usize| {
+            let cap = inst.caps[r * tt + t];
+            let full = l != usize::MAX
+                && inst
+                    .max_active
+                    .is_some_and(|n| self.active[l * tt + t] >= n);
+            if profile[t] <= 0.0 || full {
+                0.0
+            } else if q > 0.0 && cap.is_finite() {
+                inst.rho[a * tt + t].min((cap - self.load[r * tt + t]) / q)
+            } else {
+                inst.rho[a * tt + t]
+            }
+        };
+        let most: Vec<f64> = (0..tt).map(|t| most(t).max(0.0)).collect();
+        let mut take: Vec<f64> = (0..tt).map(|t| profile[t].min(most[t])).collect();
+        let mut rem = 1.0 - take.iter().sum::<f64>();
+        for t in 0..tt {
+            // Also takes back what a profile a little above 1 holds too much.
+            let more = rem.clamp(-take[t], most[t] - take[t]);
+            take[t] += more;
+            rem -= more;
+        }
+        if rem > 1e-12 {
             return false;
         }
         self.apply(inst, a, &take);
@@ -431,6 +459,127 @@ fn insert_stopes(inst: &Instance, plan: &mut Plan) -> bool {
     changed
 }
 
+/// Activities that earn: the targets of a list schedule, each to be completed within the
+/// horizon with everything it needs.
+fn targets(inst: &Instance) -> Vec<u32> {
+    (0..inst.n as u32)
+        .filter(|&a| {
+            let a = a as usize;
+            inst.schedulable[a]
+                && (inst.value[a] > 0.0 || inst.fill[a].is_some_and(|b| inst.value[b] > 0.0))
+        })
+        .collect()
+}
+
+/// Value of activity `a` with everything it needs, over the largest share of a resource of the
+/// horizon that takes.
+fn cone_density(inst: &Instance, a: usize) -> f64 {
+    let mut seen = vec![false; inst.n];
+    seen[a] = true;
+    let mut cone = vec![a];
+    let mut value = 0.0;
+    let mut used = [0.0; RESOURCES];
+    while let Some(a) = cone.pop() {
+        value += inst.value[a];
+        used[inst.resource[a]] += inst.quantity[a];
+        for i in inst.preds[a].iter().map(|&(i, _)| i).chain(inst.fill[a]) {
+            if !seen[i] {
+                seen[i] = true;
+                cone.push(i);
+            }
+        }
+    }
+    let share = (0..RESOURCES)
+        .map(|r| used[r] / inst.caps[r * inst.t..(r + 1) * inst.t].iter().sum::<f64>())
+        .fold(1e-9, f64::max);
+    value / share
+}
+
+/// Serial list schedule: each target in `order` with the predecessors it still misses and
+/// their backfills, every activity at its rate from the first period its predecessors and the
+/// capacities allow. A group that cannot complete within the horizon stays out. What loses
+/// value is dropped at the end, not on the way: the first stope of a level seldom pays for the
+/// development the later ones share. Costly activities then move as late as their successors
+/// allow.
+fn list_schedule(inst: &Instance, pos: &[usize], order: &[u32]) -> Plan {
+    let mut plan = Plan::empty(inst);
+    let mut seen = vec![u32::MAX; inst.n];
+    let mut group = Vec::new();
+    for (k, &target) in order.iter().enumerate() {
+        let target = target as usize;
+        if plan.scheduled(target) {
+            continue;
+        }
+        group.clear();
+        group.push(target);
+        seen[target] = k as u32;
+        let mut head = 0;
+        while head < group.len() {
+            let a = group[head];
+            head += 1;
+            for i in inst.preds[a].iter().map(|&(i, _)| i).chain(inst.fill[a]) {
+                if seen[i] != k as u32 && !plan.scheduled(i) {
+                    seen[i] = k as u32;
+                    group.push(i);
+                }
+            }
+        }
+        group.sort_unstable_by_key(|&a| pos[a]);
+        let placed = group
+            .iter()
+            .take_while(|&&a| {
+                plan.earliest_start(inst, a)
+                    .is_some_and(|s| plan.place(inst, a, s, inst.t - 1, false))
+            })
+            .count();
+        if placed < group.len() {
+            for &a in &group[..placed] {
+                plan.remove(inst, a);
+            }
+        }
+    }
+    keep_closure(inst, &mut plan);
+    justify(inst, &mut plan);
+    plan
+}
+
+/// Keeps the part of the plan worth most at its present times: the maximum closure of the
+/// scheduled activities under their predecessors, a stope and its backfill as one.
+fn keep_closure(inst: &Instance, plan: &mut Plan) {
+    let mut node = vec![u32::MAX; inst.n];
+    let mut weight: Vec<f64> = Vec::new();
+    for a in 0..inst.n {
+        if plan.scheduled(a) && node[a] == u32::MAX {
+            node[a] = weight.len() as u32;
+            let mut v = plan.value_of(inst, a);
+            if let Some(b) = inst.fill[a] {
+                node[b] = node[a];
+                v += plan.value_of(inst, b);
+            }
+            weight.push(v);
+        }
+    }
+    let mut arcs = Vec::new();
+    for a in 0..inst.n {
+        if node[a] != u32::MAX {
+            for &(i, _) in &inst.preds[a] {
+                if node[i] != node[a] {
+                    arcs.push((node[a], node[i]));
+                }
+            }
+        }
+    }
+    if weight.is_empty() {
+        return;
+    }
+    let keep = closure(weight, arcs);
+    for a in 0..inst.n {
+        if node[a] != u32::MAX && !keep[node[a] as usize] {
+            plan.remove(inst, a);
+        }
+    }
+}
+
 /// Prune, justify, and insert until a round no longer raises the NPV.
 pub(crate) fn improve(inst: &Instance, plan: &mut Plan) {
     for _ in 0..20 {
@@ -474,8 +623,50 @@ pub(crate) fn close_selection(inst: &Instance, selected: &mut [bool]) {
 /// The best plan over the critical-path start and every LP threshold `beta`: activities
 /// whose LP completion by the horizon end reaches `beta` are selected, released at the
 /// first period their cumulative LP progress reaches `beta` less their duration, and
-/// ordered by expected completion `1 + sum_t (1 - W_lp[a, t])`.
-pub(crate) fn best_constructive(inst: &Instance, w_lp: Option<&[f64]>, alphas: &[f64]) -> Plan {
+/// ordered by expected completion `1 + sum_t (1 - W_lp[a, t])`. A seeded search over the
+/// order of a list schedule then starts from that plan, the LP, and the value of each
+/// activity's cone per scarce resource.
+pub(crate) fn best_constructive(
+    inst: &Instance,
+    w_lp: Option<&[f64]>,
+    alphas: &[f64],
+    seed: u64,
+) -> Plan {
+    let mut pos = vec![0usize; inst.n];
+    for (k, &a) in inst.order.iter().enumerate() {
+        pos[a] = k;
+    }
+    let all = targets(inst);
+    if all.is_empty() {
+        return Plan::empty(inst);
+    }
+    let mut best = rounded(inst, w_lp, alphas);
+    let tt = inst.t;
+    let by = |key: &dyn Fn(usize) -> f64| {
+        let mut order = all.clone();
+        order.sort_by(|&a, &b| key(a as usize).total_cmp(&key(b as usize)).then(a.cmp(&b)));
+        order
+    };
+    let mut starts = vec![by(&|a| match best.start[a] {
+        -1 => tt as f64,
+        s => f64::from(s),
+    })];
+    if let Some(w) = w_lp {
+        starts.push(by(&|a| -w[a * tt..(a + 1) * tt].iter().sum::<f64>()));
+    }
+    starts.push(by(&|a| -cone_density(inst, a)));
+    let (order, _) = search(starts, seed, |order| {
+        list_schedule(inst, &pos, order).npv(inst)
+    });
+    let mut found = list_schedule(inst, &pos, &order);
+    improve(inst, &mut found);
+    if better(found.npv(inst), best.npv(inst)) {
+        best = found;
+    }
+    best
+}
+
+fn rounded(inst: &Instance, w_lp: Option<&[f64]>, alphas: &[f64]) -> Plan {
     let (n, tt) = (inst.n, inst.t);
     let es_key: Vec<f64> = (0..n)
         .map(|a| inst.es[a].map_or(f64::MAX, |s| s as f64))

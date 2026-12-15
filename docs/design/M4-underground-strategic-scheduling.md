@@ -283,10 +283,22 @@ Validation instances (performance numbers not measured):
 
 ## 9. Departures in the Implementation
 
-- **Direct LP**: the in-house simplex solver solves the LP relaxation of the coupled
-  model directly, with no Bienstock-Zuckerberg decomposition or pseudoflow pricing.
-  `lp_upper_bound` is its value. The model size goes into the memory estimate, so a
-  large model raises `InvalidInput` against `max_memory_bytes` before the LP is built.
+- **LP bound**: up to 2,000 stope-periods the in-house simplex solver solves the LP
+  relaxation whole. Above that, `relax.rs` reads the same LP back as a closure problem and
+  solves it by Bienstock-Zuckerberg decomposition. The cumulative binaries are the nodes.
+  The routing fractions of a stope become a chain of nodes over sinks and periods that ends
+  in `y[m,t]`. Every other row is a side row, and the stockpile and `v[l,t]` columns stay in
+  the master LP, each with a finite range. The rows `dy[m,t] <= v[l(m),t]` join the master
+  when its solution breaks them, the most broken row of each level and period first. Each
+  iteration gives a Lagrangian bound, so `lp_upper_bound` holds wherever the loop stops; it
+  ends within the relative tolerance of `BzSettings` of the LP optimum. A model whose lower
+  limits forbid an empty schedule goes to the simplex solver at any size. The model size
+  goes into the memory estimate, so a large model raises `InvalidInput` against
+  `max_memory_bytes` before the LP is built.
+- **Tighter rows**: with both activity limits set, `sum_{m in l} dy[m,t] <= N v[l,t]`
+  replaces the limit `N` alone. The scheduler sets to zero the columns before the first period
+  in which a level can be open, given its ancestors, the opening limit, and the development
+  limit, and before the first period in which a stope can be mined.
 - **Whole-period stopes**: each stope is mined in one period and backfilled in one later
   period, so `y[m,t]`, `F[m,t]`, and `Y[l,t]` are cumulative binaries and the partial
   fractions `W` and completion binaries `c` of section 3.1 collapse into them. Strategic
@@ -298,15 +310,30 @@ Validation instances (performance numbers not measured):
   cost, and ore drive metres count against the development limit in the stope's
   mining period at `drive_cost_per_m`. Every cost falls in the period of its event.
 - **Search**: the constructive pass places stopes in arc order at their LP period for
-  every `alpha_points` threshold, plus one pass over every stope, and opens levels as
-  late as the limits allow. Moves that drop a level with the levels and stopes after
-  it follow. No clique or cover cuts are added, and no CPM preprocessing runs; the
-  arc rows set the columns that cannot be 1 to 0 when the model is built.
+  every `alpha_points` threshold, plus one pass over every stope. A level and the levels it
+  waits for open one by one, each as late as the limits allow, so a chain of levels longer
+  than `max_levels_opened_per_period` spreads over several periods. A serial list schedule
+  follows: it takes the stopes in a given order, brings the stopes each one waits for, and
+  sends each to its best destinations with room. It then drops the stopes and levels that
+  lose value together (a maximum closure) and puts off openings and fills that nothing
+  waits for. `order.rs` searches over the order: 8 rounds of 16 annealing chains start from
+  the LP order and from the value of each stope's cone per scarce resource. The work is a
+  fixed number of list schedules, and every chain draws from its own numbered stream. The
+  routing LP values the winner and the other candidates. Moves that drop a level with the
+  levels and stopes after it follow. The search adds no clique or cover cuts.
+- **What the list schedule leaves out**: it ignores stockpiles and soft blending penalties,
+  and treats hard blending bounds period by period. The routing LP sees all of them, but a
+  mine that earns only by blending through a stockpile can end with a poor or empty
+  heuristic schedule. Of six random instances with a hard blending bound one did: 0
+  against an optimum of 1.01 M.
 - **Windows**: a window frees the binaries of the stopes and levels whose event falls
   in or after it, nearest first, up to `max_window_free_vars`, and ties each freed
   family's columns between the window's end and its old event to the window's last
   column. A new schedule is kept only when a routing LP with its binaries fixed beats
-  the incumbent.
+  the incumbent. The windows share a work budget proportional to `M * T`, and a window
+  whose share buys fewer than 20 nodes is skipped, as all are in the 100 and 500 stope
+  probes. The exact path takes the smaller of `node_limit` and the nodes its own
+  budget buys.
 - **Outputs**: `stope_period` and `fill_period` replace `stope_start_period` and
   `stope_finish_period`. `routing_fractions` has shape (M, S) over destinations then
   stockpiles, since a stope's tonnes all leave in its mining period. `routing` is the

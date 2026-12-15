@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use mineplanning_core::NeumaierSum;
 use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipStatus, SimplexSolver};
 use minescheduling_core::memory::ensure_budget;
-use minescheduling_core::search::mip_settings;
+use minescheduling_core::search::{affordable_nodes, mip_settings, window_nodes};
 use minescheduling_core::{Horizon, Result, SchedulingError};
 use serde::{Deserialize, Serialize};
 
@@ -355,7 +355,7 @@ impl UndergroundSchedule {
 /// and finishes under unlimited capacities (activities that cannot finish within the
 /// horizon, and stopes whose backfill cannot, are left out); the LP relaxation of the model
 /// in [`crate::model`] for the certified upper bound; finish-to-start constructive repair
-/// at every LP threshold; then branch and bound over the full model when it has at most
+/// at every LP threshold and a seeded search over the order of the stopes; then branch and bound over the full model when it has at most
 /// `max_window_free_vars` binaries, or over sliding two-period windows otherwise, each
 /// solution rebuilt with exact arithmetic and improved by pruning, justification, and stope
 /// insertion. The result passes [`UndergroundSchedule::verify`].
@@ -458,7 +458,10 @@ pub fn schedule_underground_activities(
     let node_bytes = (cols + rows) as u64 * 16;
     let required = nnz as u64 * 48
         + (cols + rows) as u64 * 256
-        + node_bytes * settings.node_limit.min(100_000)
+        + node_bytes
+            * affordable_nodes(rows, n * tt)
+                .min(settings.node_limit)
+                .min(100_000)
         + (n * tt) as u64 * 64;
     ensure_budget(
         required,
@@ -486,7 +489,12 @@ pub fn schedule_underground_activities(
         (sol.objective, Some(w))
     };
 
-    let mut plan = best_constructive(&inst, w_lp.as_deref(), &settings.alpha_points);
+    let mut plan = best_constructive(
+        &inst,
+        w_lp.as_deref(),
+        &settings.alpha_points,
+        settings.seed,
+    );
     let nb = model.integer.iter().filter(|&&b| b).count();
     let threads = rayon::current_num_threads();
     let mut method = "heuristic".to_string();
@@ -496,7 +504,7 @@ pub fn schedule_underground_activities(
         let solver = BranchAndBoundSolver::new(mip_settings(
             settings.seed,
             threads,
-            Some(settings.node_limit),
+            Some(affordable_nodes(mip.num_rows(), inst.n * tt).clamp(1, settings.node_limit)),
         ));
         let start = model.plan_to_x(&inst, &plan);
         let sol = solver.solve_with_start(&mip, Some(&start))?;
@@ -552,7 +560,7 @@ fn adopt(inst: &Instance, model: &ActivityModel, x: Option<&[f64]>, plan: &mut P
     }
 }
 
-/// Branch and bound over two-period windows: binaries outside the window keep the current
+/// Branch and bound over two-period windows, where the work budget buys a search: binaries outside the window keep the current
 /// plan's values, and inside it at most `max_window_free_vars` binaries of the activities
 /// whose start or finish lies nearest the window are freed.
 fn window_sweep(
@@ -563,14 +571,9 @@ fn window_sweep(
     threads: usize,
 ) -> Result<()> {
     let tt = inst.t;
-    let solver = BranchAndBoundSolver::new(mip_settings(
-        settings.seed,
-        threads,
-        Some(settings.node_limit),
-    ));
-    for w0 in 0..tt.saturating_sub(1).max(1) {
+    let windows = tt.saturating_sub(1).max(1);
+    for w0 in 0..windows {
         let window = w0..(w0 + 2).min(tt);
-        let x0 = model.plan_to_x(inst, plan);
         let mut candidates: Vec<(i64, usize)> = Vec::new();
         for a in 0..inst.n {
             let anchor = |p: i32| {
@@ -598,6 +601,11 @@ fn window_sweep(
         for &(_, col) in &candidates {
             free[col] = true;
         }
+        let open = |j: usize| free[j] || !model.integer[j];
+        let Some(nodes) = window_nodes(&model.lp, open, inst.n * tt, windows) else {
+            continue;
+        };
+        let x0 = model.plan_to_x(inst, plan);
         let mut mip = MipModel::from_lp(model.lp.clone(), model.integer.clone())?;
         for (j, &is_int) in model.integer.iter().enumerate() {
             if is_int && !free[j] {
@@ -605,6 +613,11 @@ fn window_sweep(
                 mip.set_col_bounds(j, v, v)?;
             }
         }
+        let solver = BranchAndBoundSolver::new(mip_settings(
+            settings.seed,
+            threads,
+            Some(nodes.min(settings.node_limit)),
+        ));
         let sol = solver.solve_with_start(&mip, Some(&x0))?;
         adopt(inst, model, sol.x.as_deref(), plan);
     }

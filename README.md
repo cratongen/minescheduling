@@ -337,8 +337,8 @@ worked example, and the runnable acceptance check below.
   form), an unprofitable deep level left closed on both paths, the window heuristic
   against the exact optimum and the LP bound with every rule rechecked in NumPy, and
   per-period mass and metal balances with a stockpile. Departures recorded in design
-  section 9: the LP relaxation is solved directly with the simplex solver rather than
-  by decomposition, each stope is mined in one period, `rate_table` is dropped,
+  section 9: the simplex solver solves the LP relaxation up to 2,000 stope-periods and a
+  decomposition above that, each stope is mined in one period, `rate_table` is dropped,
   `stope_period` and `fill_period` replace the start and finish periods, routing
   fractions have shape (M, S), the brute-force instance has 6 stopes over 4 periods,
   and the function adds `destination_limits`, `alpha_points`, `node_limit`, and
@@ -506,10 +506,12 @@ lower bounds, not benchmark results:
   gave 180 blocks over 10 periods in 0.2 s (gap 7.2 %), 600 in 0.6 s (7.9 %), 1,800 in 1.5 s
   (6.6 %), 5,000 in 3.3 s (1.9 %), and over 15 periods 13,500 in 1.8 s (9.8 %), 54,000 in 8.9 s
   (1.8 %), and 200,000 in 56 s (1.1 %), 47 s of it in the BZ relaxation.
-- Underground activities: 96 activities over 24 periods took 185 s; 2,500 activities and
-  500 stopes over 24 periods did not finish in 15 min.
-- Underground strategic: 30 stopes over 24 periods took 78 s; 500 stopes over 24 periods
-  did not finish in 15 min.
+- Underground activities: the table row times older code. Single runs on 2026-12-15 of the current
+  code over 24 periods, on a loaded machine, gave 96 activities in 0.2 s (gap 0.4 %), 240 in
+  0.4 s (2.6 %), 600 in 2.8 s (7.4 %), and 2,500 with 500 stopes in 4.1 s (8.2 %).
+- Underground strategic: the table row times older code. Single runs on 2026-12-15 of the current
+  code over 24 periods, on a loaded machine, gave 30 stopes in 0.4 s (gap 0.08 %), 100 in 0.3 s
+  (0.8 %), and 500 in 18 s (1.1 %), most of it in the LP bound.
 - Stockpile LP on a fixed sequence: 9,000 blocks over 10 periods took 131 s; 25,000 and
   100,000 blocks did not finish in 15 min.
 - Two-stage stochastic schedule at its full target (100k blocks, 50 realizations, 10

@@ -343,7 +343,10 @@ Validation problem families (performance numbers not measured):
   time-indexed model (after CPM fixing) directly, with no Bienstock-Zuckerberg
   decomposition or pseudoflow pricing. `lp_upper_bound` is that LP value. The
   model size goes into the memory estimate, so a large network raises
-  `InvalidInput` against `max_memory_bytes` before the LP is built.
+  `InvalidInput` against `max_memory_bytes` before the LP is built. Under an
+  active-stope limit the model has one more row per stope and period,
+  `D c_p(m),t <= sum_{s<=t} u_m,s`, with `D` the fewest periods in which the stope can
+  complete by `t`. The limit hardly binds in the LP without it.
 - **Horizon rules**: an activity that starts must finish inside the horizon
   (`W_a,T-1 <= c_a,T-1`), and a mined stope must be filled inside it
   (`c_p(m),T-1 <= c_b(m),T-1`). An activity whose earliest finish falls past the
@@ -359,11 +362,16 @@ Validation problem families (performance numbers not measured):
 - **Solver path**: a constructive pass runs once in CPM order and once for every
   threshold in `alpha_points`, followed by moves that shift costly activities with
   float to their latest finish, insert skipped stopes, and retry single-activity
-  moves. When the full model has at most `max_window_free_vars` binaries, branch
+  moves. A seeded search over the order of the stopes follows (`order.rs`, shared with
+  M4): a serial list schedule places each stope with the activities it waits for, a
+  maximum closure drops the ones that lose value together, and the costs move late.
+  When the full model has at most `max_window_free_vars` binaries, branch
   and bound solves it whole (`method` `"exact"`, or `"exact_node_limit"` when the
   node limit stops it). Larger models use the two-period window sweep
-  (`method == "heuristic"`). Every MIP solution is placed again with exact
-  arithmetic and kept only when its NPV beats the current schedule.
+  (`method == "heuristic"`) where its work budget, proportional to activities times
+  periods, buys at least 20 nodes per window. The budget also caps the exact path
+  below `node_limit`. Every MIP solution is rebuilt with exact arithmetic along its
+  own progress profile and kept only when its NPV beats the current schedule.
 - **Extra keywords**: `alpha_points`, `node_limit`, and `max_memory_bytes`. The
   `stope_table` accepts `diluted_tonnes`, `value`, `backfill_volume_m3`, and
   `is_primary` as aliases, and `cure_lag_days` as a column.

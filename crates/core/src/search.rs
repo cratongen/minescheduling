@@ -4,7 +4,7 @@
 //! proportional to units x periods, so a run does not depend on the machine or its threads.
 
 use mineplanning_solver::stats::{self, Counter};
-use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipSettings, MipStatus, Sense};
+use mineplanning_solver::{BranchAndBoundSolver, LpModel, MipModel, MipSettings, MipStatus, Sense};
 
 use rayon::prelude::*;
 
@@ -66,9 +66,30 @@ fn node_work(mip: &MipModel) -> u64 {
 /// Node limit of an exact MIP over `unit_periods` units x periods: what its budget buys. None
 /// when that is too few to close a tree, where the time is better spent on the heuristics.
 pub fn exact_nodes(mip: &MipModel, unit_periods: usize) -> Option<u64> {
-    let node = (mip.num_rows() as u64).pow(2).max(1);
-    let nodes = EXACT_WORK.saturating_mul(unit_periods as u64) / node;
-    (nodes >= MIN_EXACT_NODES).then_some(nodes)
+    Some(affordable_nodes(mip.num_rows(), unit_periods)).filter(|&nodes| nodes >= MIN_EXACT_NODES)
+}
+
+/// The nodes the budget of an exact MIP of `rows` rows over `unit_periods` units x periods buys.
+pub fn affordable_nodes(rows: usize, unit_periods: usize) -> u64 {
+    let node = (rows as u64).pow(2).max(1);
+    EXACT_WORK.saturating_mul(unit_periods as u64) / node
+}
+
+/// Node limit of one of `windows` MIPs that share the window budget of `unit_periods` units x
+/// periods and fix every column of `lp` that is not `open`. None when the share is too small
+/// for a search.
+pub fn window_nodes(
+    lp: &LpModel,
+    open: impl Fn(usize) -> bool,
+    unit_periods: usize,
+    windows: usize,
+) -> Option<u64> {
+    let open: usize = (0..lp.num_cols())
+        .filter(|&j| open(j) && lp.col_lower()[j] < lp.col_upper()[j])
+        .map(|j| lp.column(j).len())
+        .sum();
+    let share = (WINDOW_FLOOR + WINDOW_WORK * unit_periods as u64) / windows.max(1) as u64;
+    Some(share / (open as u64).max(1)).filter(|&nodes| nodes >= MIN_WINDOW_NODES)
 }
 
 /// `(violation, npv)` of `b` beats `a`: less violation, or no more violation and more value.

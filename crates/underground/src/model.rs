@@ -12,7 +12,13 @@
 //!      c[p(m),T-1] <= c[b(m),T-1]                             mined stopes are filled
 //!      sum_{a in r} q_a (W[a,t] - W[a,t-1]) <= U[r,t]         capacities
 //!      W[p,t] - W[p,t-1] <= rho[p,t] u[m,t],  sum_{m in l} u[m,t] <= N    active stopes
+//!      D[p,t] c[p,t] <= sum_{s<=t} u[m,s]                     fewest active periods
 //! ```
+//!
+//! `D[p,t]` is the fewest periods in which the production of a stope can complete by period
+//! `t` at its rates. Every schedule meets the last row: without it the LP spreads a stope thinly
+//! over many periods, each with a small fraction of `u`, and the limit on active stopes binds
+//! nothing.
 //!
 //! Variables before an activity's early start (`W`) or early finish (`c`) are fixed at
 //! zero and never created, and unschedulable activities have no variables.
@@ -20,8 +26,11 @@
 use mineplanning_solver::{LpModel, Sense};
 use minescheduling_core::Result;
 
-use crate::cpm::DONE_TOL;
+use crate::cpm::backward_duration;
 use crate::plan::{Instance, Plan};
+
+/// Progress in one period below which a solver's tolerance explains it.
+const PROFILE_TOL: f64 = 1e-5;
 
 pub(crate) struct ActivityModel {
     pub lp: LpModel,
@@ -48,8 +57,8 @@ pub(crate) fn model_size(inst: &Instance) -> (usize, usize, usize) {
         nnz += 2 * w + 4 * c + 2 + w * inst.preds[a].len() * 2 + 2 * w;
         if inst.max_active.is_some() && inst.level_slot[a] != usize::MAX {
             cols += w;
-            rows += w;
-            nnz += 4 * w;
+            rows += w + c;
+            nnz += 4 * w + c * (w + 1);
         }
     }
     rows += 3 * tt + inst.num_levels * tt;
@@ -117,6 +126,8 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
                 lp.add_row(-inf, 0.0, &e)?;
             }
         }
+        let rho = &inst.rho[a * tt..(a + 1) * tt];
+        let mut fewest = usize::MAX;
         for t in ef..tt {
             let ct = c[a * tt + t].expect("completion column");
             lp.add_row(
@@ -124,6 +135,14 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
                 0.0,
                 &[(ct, 1.0), (w[a * tt + t].expect("progress column"), -1.0)],
             )?;
+            fewest = fewest.min(backward_duration(rho, t).unwrap_or(usize::MAX));
+            if u[a * tt + t].is_some() && (2..=tt).contains(&fewest) {
+                let mut e: Vec<(usize, f64)> = (es..=t)
+                    .map(|s| (u[a * tt + s].expect("active column"), -1.0))
+                    .collect();
+                e.push((ct, fewest as f64));
+                lp.add_row(-inf, 0.0, &e)?;
+            }
             if t > ef {
                 lp.add_row(
                     -inf,
@@ -250,59 +269,42 @@ impl ActivityModel {
             .collect()
     }
 
-    /// Rebuilds a model solution with exact progress arithmetic: activities complete in
-    /// the solution are placed again in order of their start period, inside their solution
-    /// window where possible, so the plan never exceeds a rate or capacity by more than
-    /// rounding. Activities that no longer fit are dropped with their successors.
+    /// Rebuilds a model solution with exact progress arithmetic. Each completed activity keeps
+    /// its progress profile, cut to the rate and the capacity left; what the solver's
+    /// tolerances leave over goes to its own periods first. An activity that still does not
+    /// complete goes to the first periods with room, or out with its successors.
     pub fn x_to_plan(&self, inst: &Instance, x: &[f64]) -> Plan {
         let tt = inst.t;
         let finish = self.finish_periods(inst, x);
-        let start: Vec<usize> = (0..inst.n)
-            .map(|a| {
-                let mut prev = 0.0;
-                for t in 0..tt {
-                    if let Some(j) = self.w[a * tt + t] {
-                        if x[j] - prev > DONE_TOL.sqrt() {
-                            return t;
-                        }
-                        prev = x[j];
+        let mut profile = vec![0.0; inst.n * tt];
+        let mut start = vec![0; inst.n];
+        for a in (0..inst.n).filter(|&a| finish[a] >= 0) {
+            let row = &mut profile[a * tt..(a + 1) * tt];
+            let mut done = 0.0;
+            for t in 0..=finish[a] as usize {
+                if let Some(j) = self.w[a * tt + t] {
+                    if x[j] - done > PROFILE_TOL {
+                        row[t] = x[j] - done;
                     }
+                    done = x[j].max(done);
                 }
-                inst.es[a].unwrap_or(0)
-            })
-            .collect();
+            }
+            start[a] = row.iter().position(|&w| w > 0.0).unwrap_or(0);
+        }
         let mut pos = vec![0usize; inst.n];
         for (k, &a) in inst.order.iter().enumerate() {
             pos[a] = k;
         }
+        // A predecessor finishes before its successor starts, so it comes first.
         let mut list: Vec<usize> = (0..inst.n).filter(|&a| finish[a] >= 0).collect();
         list.sort_by_key(|&a| (start[a], pos[a]));
-        // A start-ordered list can put a successor first; order by position among equals
-        // and rely on earliest_start returning None for an unplaced predecessor.
         let mut plan = Plan::empty(inst);
-        let mut pending = list;
-        for _ in 0..inst.n.max(1) {
-            let mut rest = Vec::new();
-            for &a in &pending {
-                let Some(s0) = plan.earliest_start(inst, a) else {
-                    if inst.preds[a].iter().all(|&(i, _)| finish[i] >= 0) {
-                        rest.push(a);
-                    }
-                    continue;
-                };
-                let s = s0.max(start[a]);
-                let f = (finish[a].max(0) as usize).max(s);
-                let backward = inst.value[a] < 0.0;
-                let placed = plan.place(inst, a, s, f, backward)
-                    || plan.place(inst, a, s0, inst.t - 1, false);
-                if !placed {
-                    continue;
-                }
+        for a in list {
+            if let Some(s) = plan.earliest_start(inst, a)
+                && !(s <= start[a] && plan.follow(inst, a, &profile[a * tt..(a + 1) * tt]))
+            {
+                plan.place(inst, a, s, tt - 1, false);
             }
-            if rest.is_empty() || rest.len() == pending.len() {
-                break;
-            }
-            pending = rest;
         }
         for a in 0..inst.n {
             if let Some(b) = inst.fill[a]
