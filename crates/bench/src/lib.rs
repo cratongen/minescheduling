@@ -205,12 +205,14 @@ pub fn pit_problem(m: &PitModel) -> Result<Problem> {
     )
 }
 
-/// The LP relaxation alone: the time-expanded graph and the Bienstock-Zuckerberg loop.
+/// The LP relaxation alone: the ultimate pit, the time-expanded graph, and the
+/// Bienstock-Zuckerberg loop.
 pub fn openpit_bz_lp(m: &PitModel) -> Result<Workload> {
     let p = pit_problem(m)?;
     let solve = |p: &Problem| -> Result<_> {
-        let te = TimeExpandedGraph::build(p)?;
-        solve_bz(p, &te, &BzSettings::default())
+        let p = p.clone().restrict_to_ultimate_pit()?;
+        let te = TimeExpandedGraph::build(&p)?;
+        solve_bz(&p, &te, &BzSettings::default())
     };
     let bz = solve(&p)?;
     let tol = 1e-6 * bz.lp_upper_bound.abs().max(1.0);

@@ -79,13 +79,12 @@ fn full_lp(p: &Problem) -> f64 {
                 )
                 .unwrap();
             }
-            for &j in p.graph.predecessors(i as u32) {
-                lp.add_row(
-                    f64::NEG_INFINITY,
-                    0.0,
-                    &[(i * t + s, 1.0), (j as usize * t + s, -1.0)],
-                )
-                .unwrap();
+            for (j, off) in p.lagged_predecessors(i) {
+                let mut e = vec![(i * t + s, 1.0)];
+                if s >= off {
+                    e.push((j * t + s - off, -1.0));
+                }
+                lp.add_row(f64::NEG_INFINITY, 0.0, &e).unwrap();
             }
         }
     }
@@ -98,7 +97,12 @@ fn full_lp(p: &Problem) -> f64 {
                     e.push((i * t + s - 1, -row.q[i]));
                 }
             }
-            lp.add_row(f64::NEG_INFINITY, row.upper[s], &e).unwrap();
+            let lower = if row.lower[s] > 0.0 {
+                row.lower[s]
+            } else {
+                f64::NEG_INFINITY
+            };
+            lp.add_row(lower, row.upper[s], &e).unwrap();
         }
     }
     let sol = lp.solve().unwrap();
@@ -176,6 +180,7 @@ fn bz_bound_matches_the_full_lp() {
             &BzSettings {
                 rel_tol: 1e-9,
                 max_iters: 500,
+                ..BzSettings::default()
             },
         )
         .unwrap();
@@ -197,6 +202,106 @@ fn bz_bound_matches_the_full_lp() {
             bz.lp_upper_bound
         );
     }
+}
+
+fn bz_bounds(p: &Problem) -> (f64, f64) {
+    let te = TimeExpandedGraph::build(p).unwrap();
+    // A partition that is never merged, and one merged after every iteration that can be.
+    let [kept, merged] = [usize::MAX, 0].map(|consolidate_above| {
+        let settings = BzSettings {
+            rel_tol: 1e-9,
+            max_iters: 500,
+            consolidate_above,
+        };
+        let bz = solve_bz(p, &te, &settings).unwrap();
+        assert!(bz.iterations < settings.max_iters);
+        bz
+    });
+    (
+        kept.master_lower_bound.min(merged.master_lower_bound),
+        kept.lp_upper_bound.max(merged.lp_upper_bound),
+    )
+}
+
+/// Lower limits, a third resource, and arc lags, alone and together.
+#[test]
+fn bz_bound_matches_the_full_lp_on_constrained_instances() {
+    for seed in 0..6 {
+        for case in 0..4 {
+            let mut p = section(6, 3, 40 + seed, 4);
+            if case != 1 {
+                p.rows[0].lower = vec![1800.0, 1500.0, 0.0, 900.0];
+            }
+            if case != 0 {
+                let q = (0..p.n()).map(|i| ((i * 7 + 3) % 5) as f64).collect();
+                p.rows.push(SideRow {
+                    name: "hours".into(),
+                    q,
+                    upper: vec![7.0, f64::INFINITY, 6.0, 5.0],
+                    lower: vec![0.0; 4],
+                });
+            }
+            if case == 3 {
+                let arcs: Vec<(u32, u32)> = (0..p.n() as u32)
+                    .flat_map(|i| p.graph.predecessors(i).iter().map(move |&j| (i, j)))
+                    .collect();
+                let lags: Vec<u32> = (0..arcs.len() as u32).map(|k| k % 2).collect();
+                p = p.with_lags(&arcs, &lags).unwrap();
+                p.rows[0].lower = vec![900.0, 0.0, 0.0, 0.0];
+            }
+            let lp = full_lp(&p);
+            let (lb, ub) = bz_bounds(&p);
+            let tol = 1e-6 * lp.abs().max(1.0);
+            assert!(
+                (ub - lp).abs() <= tol && (lb - lp).abs() <= tol,
+                "seed {seed} case {case}: LB {lb}, UB {ub}, LP {lp}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ultimate_pit_restriction_keeps_the_lp_and_the_integer_optimum() {
+    let mut dropped = 0;
+    for seed in 0..8 {
+        let mut p = section(4, 3, 200 + seed, 3);
+        for v in &mut p.value {
+            *v -= 1500.0;
+        }
+        let lp = full_lp(&p);
+        let opt = brute_force(&p);
+        let r = p.clone().restrict_to_ultimate_pit().unwrap();
+        let outside: Vec<usize> = (0..r.n()).filter(|&i| r.earliest[i] >= r.t()).collect();
+        dropped += outside.len();
+        let tol = 1e-6 * lp.abs().max(1.0);
+        for q in [&p, &r] {
+            let (lb, ub) = bz_bounds(q);
+            assert!(
+                (ub - lp).abs() <= tol && (lb - lp).abs() <= tol,
+                "seed {seed}: LB {lb}, UB {ub}, LP {lp}"
+            );
+        }
+        // Periods and fractions keep the index of every unit.
+        let s = schedule_units(&r, &UnitSettings::default()).unwrap();
+        assert!(
+            (s.npv - opt).abs() <= tol,
+            "seed {seed}: {} vs {opt}",
+            s.npv
+        );
+        assert!(s.lp_upper_bound >= opt - tol);
+        assert_eq!((s.period.len(), s.y_lp.len()), (p.n(), p.n() * p.t()));
+        assert!(p.precedence_feasible(&s.period));
+        for i in outside {
+            assert_eq!(s.period[i], -1);
+            assert!(s.y_lp[i * 3..i * 3 + 3].iter().all(|&y| y == 0.0));
+        }
+
+        // A lower limit can force units from outside the pit.
+        p.rows[0].lower[0] = 1.0;
+        let kept = p.clone().restrict_to_ultimate_pit().unwrap();
+        assert_eq!((kept.earliest, kept.pit_slack), (p.earliest, 0.0));
+    }
+    assert!(dropped > 0, "no seed has a unit outside the ultimate pit");
 }
 
 #[test]

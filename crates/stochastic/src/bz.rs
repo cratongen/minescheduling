@@ -29,9 +29,9 @@ use std::time::Instant;
 use mineplanning_solver::pseudoflow::run_workspace;
 use mineplanning_solver::stats::{self, Counter};
 use mineplanning_solver::{
-    LpModel, LpStatus, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
+    Basis, LpModel, LpStatus, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
 };
-use minescheduling_core::bz::{BzSettings, TimeExpandedGraph};
+use minescheduling_core::bz::{BzSettings, TimeExpandedGraph, cell_pairs, consolidate};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::{Result, SchedulingError, probe};
 use rayon::prelude::*;
@@ -72,6 +72,7 @@ struct Master {
     piles: Option<(PileRows, Vec<PileCol>)>,
     objective: f64,
     duals: Vec<f64>,
+    basis: Option<Basis>,
     /// False when the elastic CVaR floor slack is in use, so the objective bounds nothing.
     feasible: bool,
 }
@@ -227,15 +228,67 @@ pub(crate) fn second_stage_columns(
     Ok(())
 }
 
+/// Length of a cell's coefficient sums: `v[s]`, `a[r S + s]`, `b[r S + s]`, then with
+/// stockpiles the member tonnes of each bin at `kj S + s`.
+fn cell_stride(m: &Model, piles: bool) -> usize {
+    m.s * (1 + 2 * m.nr)
+        + if piles {
+            m.piles.len() * m.jmax * m.s
+        } else {
+            0
+        }
+}
+
+/// Adds the coefficient records of a chunk of units, from `first_unit` on, to the sums of their
+/// cells. Every cell lies in one period and `groups[t]` holds the sums of the cells of period
+/// `t` (`slot` is a cell's place in its group), so the periods run in parallel and each sum
+/// adds its units in index order whatever the number of threads.
+fn aggregate(
+    m: &Model,
+    te: &TimeExpandedGraph,
+    cell: &[u32],
+    slot: &[usize],
+    first_unit: usize,
+    coef: &[f64],
+    bins: &[u32],
+    groups: &mut [Vec<&mut [f64]>],
+) {
+    let (tt, s) = (m.tt, m.s);
+    let lay = m.layout();
+    let nrs = m.nr * s;
+    groups.par_iter_mut().enumerate().for_each(|(t, group)| {
+        for (u, rec) in coef.chunks_exact(lay.k()).enumerate() {
+            let node = te.node_of[(first_unit + u) * tt + t];
+            if node == u32::MAX {
+                continue;
+            }
+            let sums = &mut *group[slot[cell[node as usize] as usize]];
+            for (x, y) in sums[..s].iter_mut().zip(&rec[lay.v()..]) {
+                *x += y;
+            }
+            // Rows are contiguous in the record and in the sums: a of every row, then b.
+            for (x, y) in sums[s..s + 2 * nrs].iter_mut().zip(&rec[lay.a(0)..]) {
+                *x += y;
+            }
+            if !bins.is_empty() {
+                let ce = &mut sums[s + 2 * nrs..];
+                for (sc, &kj) in bins[u * s..(u + 1) * s].iter().enumerate() {
+                    if kj != u32::MAX {
+                        ce[kj as usize * s + sc] += rec[lay.ton() + sc];
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn solve_master(
     m: &Model,
     pairs: &[(u32, u32)],
     cell_t: &[usize],
-    cv: &[f64],
-    ca: &[f64],
-    cb: &[f64],
+    sums: &[f64],
     eta: &EtaBox,
-    piles: Option<(&Relaxation, &[f64])>,
+    piles: Option<&Relaxation>,
 ) -> Result<(Master, RowIndex)> {
     let (s, rs) = (m.s, m.nr * m.s);
     let ncells = cell_t.len();
@@ -245,10 +298,10 @@ fn solve_master(
     }
     let idx = side_rows(m, &mut lp)?;
     let prows = match piles {
-        Some((rel, _)) => Some(pile_rows(m, rel, &mut lp, None)?),
+        Some(rel) => Some(pile_rows(m, rel, &mut lp, None)?),
         None => None,
     };
-    let nks = m.piles.len() * m.jmax * s;
+    let stride = cell_stride(m, piles.is_some());
     let mut entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ncells];
     for (row, &(a, b)) in pairs.iter().enumerate() {
         entries[a as usize].push((row, 1.0));
@@ -256,19 +309,12 @@ fn solve_master(
     }
     for k in 0..ncells {
         let mut e = std::mem::take(&mut entries[k]);
-        let obj = first_stage_entries(
-            m,
-            &idx.up,
-            &idx.lo,
-            &idx.cv,
-            cell_t[k],
-            &cv[k * s..(k + 1) * s],
-            &ca[k * rs..(k + 1) * rs],
-            &cb[k * rs..(k + 1) * rs],
-            &mut e,
-        );
-        if let (Some(rows), Some((_, ce))) = (&prows, piles) {
-            link_entries(m, rows, cell_t[k], &ce[k * nks..(k + 1) * nks], &mut e);
+        let (v, rest) = sums[k * stride..(k + 1) * stride].split_at(s);
+        let (a, rest) = rest.split_at(rs);
+        let (b, ce) = rest.split_at(rs);
+        let obj = first_stage_entries(m, &idx.up, &idx.lo, &idx.cv, cell_t[k], v, a, b, &mut e);
+        if let Some(rows) = &prows {
+            link_entries(m, rows, cell_t[k], ce, &mut e);
         }
         // With every unit forced, the cells of the last period hold y = 1.
         let lb = if m.mine_all && cell_t[k] + 1 == m.tt {
@@ -280,7 +326,7 @@ fn solve_master(
     }
     second_stage_columns(m, &mut lp, &idx.up, &idx.lo, &idx.cv, &idx.fl, eta)?;
     let piles = match (prows, piles) {
-        (Some(rows), Some((rel, _))) => {
+        (Some(rows), Some(rel)) => {
             let cols = pile_columns(m, rel, &mut lp, &rows, &idx.up, &idx.lo, &idx.cv)?;
             Some((rows, cols))
         }
@@ -305,6 +351,7 @@ fn solve_master(
             objective: sol.objective,
             feasible: slack.iter().all(|&j| sol.x[j] <= 1e-9),
             duals: sol.row_duals,
+            basis: sol.basis,
             piles,
         },
         idx,
@@ -470,11 +517,9 @@ pub(crate) fn solve(
             }
         }
     };
-    let nks = if rel.is_some() {
-        m.piles.len() * m.jmax * s
-    } else {
-        0
-    };
+    let stride = cell_stride(m, rel.is_some());
+    let mut forest: Option<PseudoflowWorkspace> = None;
+    let mut big: f64 = 0.0;
     let mut w = vec![0.0; n * tt];
     let mut wn = vec![0.0; nv];
     let mut y_nodes = vec![0.0; nv];
@@ -482,86 +527,60 @@ pub(crate) fn solve(
     let mut lb;
     let mut iterations = 0;
     let mut converged = false;
+    let mut merged_at = f64::NEG_INFINITY;
+    let mut objective = f64::NEG_INFINITY;
     loop {
         iterations += 1;
         probe::phase("bz_master_aggregate");
         let clock = Instant::now();
         let ncells = cell_t.len();
         ensure_budget(
-            (ncells * (s * (1 + 2 * nr) + nks) * 8 + ncells * 64) as u64,
+            (ncells * (stride * 8 + 64)) as u64,
             max_memory_bytes,
             "the stochastic master cell aggregates",
         )?;
-        let mut cv = vec![0.0; ncells * s];
-        let mut ca = vec![0.0; ncells * nr * s];
-        let mut cb = vec![0.0; ncells * nr * s];
-        // Member tonnes of each bin per cell, at `c * nks + kj S + s`.
-        let mut ce = vec![0.0; ncells * nks];
+        let mut sums = vec![0.0; ncells * stride];
+        let mut groups: Vec<Vec<&mut [f64]>> = (0..tt).map(|_| Vec::new()).collect();
+        let mut slot = Vec::with_capacity(ncells);
+        for (cell_sums, &t) in sums.chunks_exact_mut(stride).zip(&cell_t) {
+            slot.push(groups[t].len());
+            groups[t].push(cell_sums);
+        }
         stream(src, chunk_units, &mut |view| {
             m.chunk(&view, &mut coef, &mut dest);
             fill_bins(&view, &mut bins);
-            for u in 0..view.num_units {
-                let i = view.first_unit + u;
-                let rec = &coef[u * k..(u + 1) * k];
-                for t in 0..tt {
-                    let node = te.node_of[i * tt + t];
-                    if node == u32::MAX {
-                        continue;
-                    }
-                    let c = cell[node as usize] as usize;
-                    for sc in 0..s {
-                        cv[c * s + sc] += rec[lay.v() + sc];
-                    }
-                    for r in 0..nr {
-                        let base = (c * nr + r) * s;
-                        for sc in 0..s {
-                            ca[base + sc] += rec[lay.a(r) + sc];
-                            cb[base + sc] += rec[lay.b(r) + sc];
-                        }
-                    }
-                    if nks > 0 {
-                        for (sc, &kj) in bins[u * s..(u + 1) * s].iter().enumerate() {
-                            if kj != u32::MAX {
-                                ce[c * nks + kj as usize * s + sc] += rec[lay.ton() + sc];
-                            }
-                        }
-                    }
-                }
-            }
+            aggregate(
+                m,
+                te,
+                &cell,
+                &slot,
+                view.first_unit,
+                &coef,
+                &bins,
+                &mut groups,
+            );
             Ok(())
         })?;
+        drop(groups);
         let aggregate_s = clock.elapsed().as_secs_f64();
         let clock = Instant::now();
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
-        for u in 0..nv {
-            for &v in te.graph.predecessors(u as u32) {
-                let (a, b) = (cell[u], cell[v as usize]);
-                if a != b {
-                    pairs.push((a, b));
-                }
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
+        let pairs = cell_pairs(&te.graph, &cell, ncells);
         let pairs_s = clock.elapsed().as_secs_f64();
         probe::phase("bz_master_simplex");
         let before = [Counter::LpNs, Counter::LpIterations].map(stats::get);
         let clock = Instant::now();
-        let (master, idx) = solve_master(
-            m,
-            &pairs,
-            &cell_t,
-            &cv,
-            &ca,
-            &cb,
-            eta,
-            rel.map(|r| (r, ce.as_slice())),
-        )?;
-        drop((cv, ca, cb, ce));
+        let (master, idx) = solve_master(m, &pairs, &cell_t, &sums, eta, rel)?;
+        drop(sums);
         let master_s = clock.elapsed().as_secs_f64();
         let simplex = [Counter::LpNs, Counter::LpIterations].map(stats::get);
         probe::phase("bz_pricing");
         let clock = Instant::now();
+        debug_assert!(
+            master.objective >= objective - 1e-6 * objective.abs().max(1.0),
+            "the master objective fell from {objective} to {}",
+            master.objective
+        );
+        objective = master.objective;
         lb = if master.feasible {
             master.objective
         } else {
@@ -649,11 +668,11 @@ pub(crate) fn solve(
         let max_abs = wn.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
         // Forced extraction: a weight above twice the total absolute weight puts every node
         // of the last period in the maximum closure, which is then the closure with
-        // y_{i,T-1} = 1; the weight is taken back out of the bound.
+        // y_{i,T-1} = 1; the weight is taken back out of the bound. It only rises, so most
+        // warm starts leave it alone.
         let mut forced = 0usize;
-        let mut big = 0.0;
         if m.mine_all {
-            big = 2.0 * wn.iter().map(|x| x.abs()).sum::<f64>() + 1.0;
+            big = big.max(2.0 * wn.iter().map(|x| x.abs()).sum::<f64>() + 1.0);
             for (x, &g) in wn.iter_mut().zip(&te.gid) {
                 if g as usize % tt + 1 == tt {
                     *x += big;
@@ -663,10 +682,20 @@ pub(crate) fn solve(
         }
         let weights_s = clock.elapsed().as_secs_f64();
         let clock = Instant::now();
-        let mut ws = PseudoflowWorkspace::new(&te.graph, &wn)?;
-        // A tighter tie threshold than the solver default keeps the bound certified.
-        ws.tie_threshold = 1e-12 * max_abs;
-        let record = run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+        // A tighter tie threshold than the solver default keeps the bound tight: every weak root
+        // may hold that much excess.
+        let tie = 1e-12 * max_abs;
+        let warm = forest.is_some();
+        if let Some(ws) = &mut forest {
+            ws.warm_update_with(&te.graph, &wn, tie)?;
+        }
+        let ws = match &mut forest {
+            Some(ws) => ws,
+            none => none.insert(PseudoflowWorkspace::with_tie_threshold(
+                &te.graph, &wn, tie,
+            )?),
+        };
+        let record = run_workspace(&te.graph, ws, SelectionRule::LowestLabel, warm)?;
         let mask = ws.closure_mask(&te.graph);
         if forced > 0 {
             let inside = te
@@ -681,9 +710,7 @@ pub(crate) fn solve(
                 ));
             }
         }
-        bound += ws.closure_weight(&mask) - big * forced as f64;
-        // Every excluded strong root holds at most the tie threshold of excess.
-        bound += nv as f64 * ws.tie_threshold;
+        bound += ws.flow_bound(&te.graph) - big * forced as f64;
         ub = ub.min(bound);
         probe::emit(
             "bz_iteration",
@@ -713,6 +740,17 @@ pub(crate) fn solve(
         if iterations >= settings.max_iters {
             break;
         }
+        consolidate(
+            &mut cell,
+            &mut cell_t,
+            &master.alpha,
+            &pairs,
+            master.basis.as_ref(),
+            settings.consolidate_above,
+            master.objective,
+            &mut merged_at,
+        );
+        let ncells = cell_t.len();
         let mut inside = vec![0u32; ncells];
         let mut size = vec![0u32; ncells];
         for u in 0..nv {

@@ -11,7 +11,10 @@
 //! partition of the time-expanded nodes (a lower bound on the LP), prices the side-row duals
 //! into node weights, and solves the maximum-weight closure with pseudoflow (an upper bound by
 //! Lagrangian duality). The closure splits every cell it cuts. When no cell splits, the two
-//! bounds meet.
+//! bounds meet. A partition that outgrows `consolidate_above` is merged along the basis of the
+//! master (`consolidate`) before the split. Pricing starts from the flow of the iteration
+//! before; the bound is read from the flow itself (`PseudoflowWorkspace::flow_bound`), so it
+//! holds whatever the warm starts did to the rounding.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -19,8 +22,10 @@ use std::time::Instant;
 use mineplanning_solver::pseudoflow::run_workspace;
 use mineplanning_solver::stats::{self, Counter};
 use mineplanning_solver::{
-    LpModel, LpStatus, PrecedenceGraph, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
+    Basis, LpModel, LpStatus, PrecedenceGraph, PseudoflowWorkspace, SelectionRule, Sense,
+    SimplexSolver, VarStatus,
 };
+use rayon::prelude::*;
 
 use crate::error::{Result, SchedulingError, invalid};
 use crate::probe;
@@ -33,6 +38,10 @@ pub struct BzSettings {
     /// Stop when `(UB - LB) / max(1, |UB|) <= rel_tol`.
     pub rel_tol: f64,
     pub max_iters: usize,
+    /// Partition size above which an iteration that raised the lower bound merges the cells
+    /// its solution ties together. Merging keeps the master small and costs iterations,
+    /// because later closures cut some cells again. Any value gives the same LP optimum.
+    pub consolidate_above: usize,
 }
 
 impl Default for BzSettings {
@@ -40,6 +49,7 @@ impl Default for BzSettings {
         Self {
             rel_tol: 1e-6,
             max_iters: 200,
+            consolidate_above: 200,
         }
     }
 }
@@ -134,6 +144,123 @@ impl TimeExpandedGraph {
     }
 }
 
+/// Distinct pairs `(cell[u], cell[v])` of different cells over the arcs `(u, v)`, sorted. The
+/// nodes are grouped by cell first, so a stamp per cell removes the repeats without a sort of
+/// the arcs. The cells run in parallel and come back in order.
+pub fn cell_pairs(graph: &PrecedenceGraph, cell: &[u32], ncells: usize) -> Vec<(u32, u32)> {
+    let mut start = vec![0usize; ncells + 1];
+    for &c in cell {
+        start[c as usize + 1] += 1;
+    }
+    for c in 0..ncells {
+        start[c + 1] += start[c];
+    }
+    let mut at = start.clone();
+    let mut nodes = vec![0u32; cell.len()];
+    for (u, &c) in cell.iter().enumerate() {
+        nodes[at[c as usize]] = u as u32;
+        at[c as usize] += 1;
+    }
+    let rows: Vec<Vec<(u32, u32)>> = (0..ncells as u32)
+        .into_par_iter()
+        .map_init(
+            || vec![NONE; ncells],
+            |seen, a| {
+                let mut row = Vec::new();
+                for &u in &nodes[start[a as usize]..start[a as usize + 1]] {
+                    for &v in graph.predecessors(u) {
+                        let b = cell[v as usize];
+                        if b != a && seen[b as usize] != a {
+                            seen[b as usize] = a;
+                            row.push((a, b));
+                        }
+                    }
+                }
+                row.sort_unstable();
+                row
+            },
+        )
+        .collect();
+    rows.concat()
+}
+
+/// Merges the cells that the optimal basis of a restricted master ties together, as in step 6
+/// of Bienstock and Zuckerberg (2015): within a period, the non-basic cells at each bound, and
+/// the cells joined by a precedence row whose logical is non-basic. The master solution is
+/// constant on every merged cell, so the next master still holds it and the lower bound cannot
+/// fall. The precedence rows are the first rows of the master (`pairs`) and the cells its first
+/// columns (`cell_t` holds their periods, `alpha` their values). New cells are numbered by
+/// their first old cell.
+///
+/// Runs only above `above` cells, and only when `objective` rose since the last merge
+/// (`merged_at`): without a rise the partition only grows, so a degenerate master cannot cycle
+/// through partitions.
+pub fn consolidate(
+    cell: &mut [u32],
+    cell_t: &mut Vec<usize>,
+    alpha: &[f64],
+    pairs: &[(u32, u32)],
+    basis: Option<&Basis>,
+    above: usize,
+    objective: f64,
+    merged_at: &mut f64,
+) {
+    let Some(basis) = basis else { return };
+    let ncells = cell_t.len();
+    if ncells <= above || objective <= *merged_at + 1e-9 * objective.abs().max(1.0) {
+        return;
+    }
+    *merged_at = objective;
+    fn root(up: &mut [u32], mut c: u32) -> u32 {
+        while up[c as usize] != c {
+            up[c as usize] = up[up[c as usize] as usize];
+            c = up[c as usize];
+        }
+        c
+    }
+    // Exactly one entry per row is basic, and the rows follow the columns.
+    let m = basis
+        .status
+        .iter()
+        .filter(|&&s| s == VarStatus::Basic)
+        .count();
+    let rows = basis.status.len() - m;
+    let mut up: Vec<u32> = (0..ncells as u32).collect();
+    let join = |up: &mut [u32], a: u32, b: u32| {
+        let (a, b) = (root(up, a), root(up, b));
+        up[a.max(b) as usize] = a.min(b);
+    };
+    let mut at_bound: HashMap<(usize, bool), u32> = HashMap::new();
+    for c in 0..ncells {
+        if basis.status[c] != VarStatus::Basic {
+            let first = *at_bound
+                .entry((cell_t[c], alpha[c] >= 0.5))
+                .or_insert(c as u32);
+            join(&mut up, first, c as u32);
+        }
+    }
+    for (k, &(a, b)) in pairs.iter().enumerate() {
+        if basis.status[rows + k] != VarStatus::Basic && cell_t[a as usize] == cell_t[b as usize] {
+            join(&mut up, a, b);
+        }
+    }
+    let mut id = vec![NONE; ncells];
+    let mut periods = Vec::new();
+    for c in 0..ncells {
+        let r = root(&mut up, c as u32) as usize;
+        if r == c {
+            id[c] = periods.len() as u32;
+            periods.push(cell_t[c]);
+        } else {
+            id[c] = id[r];
+        }
+    }
+    for c in cell.iter_mut() {
+        *c = id[*c as usize];
+    }
+    *cell_t = periods;
+}
+
 struct LowerRow {
     r: usize,
     t: usize,
@@ -143,12 +270,14 @@ struct LowerRow {
 
 struct Master {
     alpha: Vec<f64>,
+    pairs: Vec<(u32, u32)>,
+    basis: Option<Basis>,
     objective: f64,
     mu: Vec<f64>,
     nu: Vec<f64>,
     /// Probe readings: seconds of the pair scan, of the rest of the build and of the simplex,
-    /// pairs before and after the dedup, then the size of the LP and its pivots.
-    timing: [f64; 10],
+    /// the number of pairs, then the size of the LP and its pivots.
+    timing: [f64; 9],
 }
 
 struct Rows {
@@ -209,18 +338,7 @@ fn solve_master(
     let tt = p.t();
     let nr = p.rows.len();
     let nv = te.gid.len();
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    for u in 0..nv {
-        for &v in te.graph.predecessors(u as u32) {
-            let (a, b) = (cell[u], cell[v as usize]);
-            if a != b {
-                pairs.push((a, b));
-            }
-        }
-    }
-    let raw_pairs = pairs.len();
-    pairs.sort_unstable();
-    pairs.dedup();
+    let pairs = cell_pairs(&te.graph, cell, ncells);
     let pairs_s = clock.elapsed().as_secs_f64();
     let nup = rows.upper.len();
     let nside = nup + rows.lower.len();
@@ -291,7 +409,6 @@ fn solve_master(
         pairs_s,
         build_s,
         clock.elapsed().as_secs_f64(),
-        raw_pairs as f64,
         np as f64,
         lp.num_rows() as f64,
         lp.num_cols() as f64,
@@ -318,6 +435,8 @@ fn solve_master(
     let penalty_const: f64 = rows.lower.iter().map(|l| l.penalty * l.bound).sum();
     Ok(Master {
         alpha: sol.x[..ncells].iter().map(|a| a.clamp(0.0, 1.0)).collect(),
+        pairs,
+        basis: sol.basis,
         objective: sol.objective - penalty_const,
         mu,
         nu,
@@ -346,9 +465,12 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
         .map(|&g| p.cumulative_coefficient(g as usize / tt, g as usize % tt))
         .collect();
 
-    // First partition: period, sign of the unit value, and bench.
-    let mut keys: HashMap<(usize, i8, i64), u32> = HashMap::new();
+    // First partition: period and sign of the unit value. The pricing closures find the cells
+    // that matter; a finer start (by bench) only adds rows to every master.
+    let mut keys: HashMap<(usize, i8), u32> = HashMap::new();
     let mut cell = vec![0u32; nv];
+    // Period of each cell; a cell never leaves its period.
+    let mut cell_t: Vec<usize> = Vec::new();
     for u in 0..nv {
         let g = te.gid[u] as usize;
         let (i, t) = (g / tt, g % tt);
@@ -360,26 +482,33 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             0
         };
         let next = keys.len() as u32;
-        cell[u] = *keys.entry((t, sign, p.bench[i])).or_insert(next);
+        cell[u] = *keys.entry((t, sign)).or_insert_with(|| {
+            cell_t.push(t);
+            next
+        });
     }
-    let mut ncells = keys.len();
 
     let mut ub = f64::INFINITY;
     let mut best_mu = vec![0.0; nr * tt];
-    let mut lb;
+    let mut lb = f64::NEG_INFINITY;
     let mut y_nodes = vec![0.0; nv];
     let mut iterations = 0;
     let mut w = vec![0.0; nv];
+    let mut forest: Option<PseudoflowWorkspace> = None;
     let mut split_s = 0.0;
+    let mut merged_at = f64::NEG_INFINITY;
     loop {
         iterations += 1;
+        let ncells = cell_t.len();
         let master = if nv == 0 {
             Master {
                 alpha: Vec::new(),
+                pairs: Vec::new(),
+                basis: None,
                 objective: 0.0,
                 mu: vec![0.0; nr * tt],
                 nu: vec![0.0; nr * tt],
-                timing: [0.0; 10],
+                timing: [0.0; 9],
             }
         } else {
             probe::phase("bz_master_build");
@@ -387,6 +516,11 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
         };
         probe::phase("bz_pricing");
         let clock = Instant::now();
+        debug_assert!(
+            master.objective >= lb - 1e-6 * lb.abs().max(1.0),
+            "the master lower bound fell from {lb} to {}",
+            master.objective
+        );
         lb = master.objective;
         for u in 0..nv {
             y_nodes[u] = master.alpha[cell[u] as usize];
@@ -415,13 +549,13 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             w[u] = wu;
             max_abs = max_abs.max(wu.abs());
         }
-        let mut bound = 0.0;
+        let mut bound = p.pit_slack;
         for &(r, t) in &rows.upper {
             bound += master.mu[r * tt + t] * p.rows[r].upper[t];
         }
         for low in &rows.lower {
-            let nu = master.nu[low.r * tt + low.t];
-            bound += (low.penalty - nu).max(0.0) * low.bound - low.penalty * low.bound;
+            // max over z in [0, L] of (M - nu) z, minus M L, without the cancellation.
+            bound -= master.nu[low.r * tt + low.t].min(low.penalty) * low.bound;
         }
         let weights_s = clock.elapsed().as_secs_f64();
         let clock = Instant::now();
@@ -429,19 +563,25 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
         let mask = if nv == 0 {
             Vec::new()
         } else {
-            let mut ws = PseudoflowWorkspace::new(&te.graph, &w)?;
-            // A tighter tie threshold than the solver default keeps the bound certified.
-            ws.tie_threshold = 1e-12 * max_abs;
+            // A tighter tie threshold than the solver default keeps the bound tight: every weak
+            // root may hold that much excess.
+            let tie = 1e-12 * max_abs;
+            let warm = forest.is_some();
+            if let Some(ws) = &mut forest {
+                ws.warm_update_with(&te.graph, &w, tie)?;
+            }
+            let ws = match &mut forest {
+                Some(ws) => ws,
+                none => none.insert(PseudoflowWorkspace::with_tie_threshold(&te.graph, &w, tie)?),
+            };
             pseudoflow[0] = clock.elapsed().as_secs_f64();
-            let record = run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+            let record = run_workspace(&te.graph, ws, SelectionRule::LowestLabel, warm)?;
             pseudoflow[1] = record.solve_time_s;
             pseudoflow[2] = record.mergers as f64;
             let clock = Instant::now();
             let mask = ws.closure_mask(&te.graph);
+            bound += ws.flow_bound(&te.graph);
             pseudoflow[3] = clock.elapsed().as_secs_f64();
-            bound += ws.closure_weight(&mask);
-            // Every excluded strong root holds at most the tie threshold of excess.
-            bound += nv as f64 * ws.tie_threshold;
             mask
         };
         if bound < ub {
@@ -452,7 +592,6 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             pairs_s,
             build_s,
             simplex_s,
-            raw_pairs,
             pair_rows,
             lp_rows,
             lp_cols,
@@ -466,7 +605,6 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
                 ("iteration", iterations as f64),
                 ("cells", ncells as f64),
                 ("previous_split_s", split_s),
-                ("master_pairs_scanned", raw_pairs),
                 ("master_pair_rows", pair_rows),
                 ("master_rows", lp_rows),
                 ("master_cols", lp_cols),
@@ -481,7 +619,7 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
                 ("pseudoflow_init_s", pseudoflow[0]),
                 ("pseudoflow_run_s", pseudoflow[1]),
                 ("pseudoflow_mergers", pseudoflow[2]),
-                ("closure_mask_s", pseudoflow[3]),
+                ("closure_mask_and_bound_s", pseudoflow[3]),
                 ("closure_nodes", mask.iter().filter(|&&k| k).count() as f64),
                 ("lower_bound", lb),
                 ("pricing_bound", bound),
@@ -492,8 +630,19 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
         if gap <= settings.rel_tol || iterations >= settings.max_iters {
             break;
         }
-        // Split every cell the closure cuts.
         let clock = Instant::now();
+        consolidate(
+            &mut cell,
+            &mut cell_t,
+            &master.alpha,
+            &master.pairs,
+            master.basis.as_ref(),
+            settings.consolidate_above,
+            lb,
+            &mut merged_at,
+        );
+        // Split every cell the closure cuts.
+        let ncells = cell_t.len();
         let mut inside = vec![0u32; ncells];
         let mut size = vec![0u32; ncells];
         for u in 0..nv {
@@ -503,14 +652,13 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             }
         }
         let mut new_id = vec![NONE; ncells];
-        let mut split = 0;
         for k in 0..ncells {
             if inside[k] > 0 && inside[k] < size[k] {
-                new_id[k] = (ncells + split) as u32;
-                split += 1;
+                new_id[k] = cell_t.len() as u32;
+                cell_t.push(cell_t[k]);
             }
         }
-        if split == 0 {
+        if cell_t.len() == ncells {
             break;
         }
         for u in 0..nv {
@@ -519,7 +667,6 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
                 cell[u] = new_id[k];
             }
         }
-        ncells += split;
         split_s = clock.elapsed().as_secs_f64();
     }
     let mut y_lp = vec![0.0; n * tt];
@@ -532,6 +679,6 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
         master_lower_bound: lb,
         dual_multipliers: best_mu,
         iterations,
-        cells: ncells,
+        cells: cell_t.len(),
     })
 }

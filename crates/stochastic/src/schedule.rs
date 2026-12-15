@@ -1598,6 +1598,14 @@ mod tests {
         ]
     }
 
+    /// Each case with a partition merged whenever it can be, and with the default rule.
+    fn merge_rules<C: Clone>(case: C) -> [(C, usize); 2] {
+        [
+            (case.clone(), 0),
+            (case, BzSettings::default().consolidate_above),
+        ]
+    }
+
     #[test]
     fn decomposition_bound_matches_the_extensive_lp() {
         let tt = 3;
@@ -1605,12 +1613,16 @@ mod tests {
         let src =
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
-        for cvar in [
+        for (cvar, consolidate_above) in [
             None,
             Some(PeriodCvar::new(0.4, 0.3, None).unwrap()),
             Some(PeriodCvar::new(0.25, 0.0, Some(vec![Some(-500.0); tt])).unwrap()),
-        ] {
-            let settings = StochasticSettings::default();
+        ]
+        .into_iter()
+        .flat_map(merge_rules)
+        {
+            let mut settings = StochasticSettings::default();
+            settings.bz.consolidate_above = consolidate_above;
             let prep = prepare(
                 &src,
                 None,
@@ -1727,8 +1739,12 @@ mod tests {
             ),
             row("ramp", "total_tonnes", None, Some(0.5), None, true),
         ]);
-        for cvar in [None, Some(PeriodCvar::new(0.4, 0.3, None).unwrap())] {
-            let settings = StochasticSettings::default();
+        for (cvar, consolidate_above) in [None, Some(PeriodCvar::new(0.4, 0.3, None).unwrap())]
+            .into_iter()
+            .flat_map(merge_rules)
+        {
+            let mut settings = StochasticSettings::default();
+            settings.bz.consolidate_above = consolidate_above;
             let prep = prepare(
                 &src,
                 None,
@@ -2010,8 +2026,12 @@ mod tests {
         let src =
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
-        for cvar in [None, Some(PeriodCvar::new(0.5, 0.3, None).unwrap())] {
-            let settings = StochasticSettings::default();
+        for (cvar, consolidate_above) in [None, Some(PeriodCvar::new(0.5, 0.3, None).unwrap())]
+            .into_iter()
+            .flat_map(merge_rules)
+        {
+            let mut settings = StochasticSettings::default();
+            settings.bz.consolidate_above = consolidate_above;
             let mut prep = prepare(
                 &src,
                 None,

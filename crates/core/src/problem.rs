@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 
 use mineplanning_core::NeumaierSum;
-use mineplanning_solver::PrecedenceGraph;
+use mineplanning_solver::pseudoflow::run_workspace;
+use mineplanning_solver::{PrecedenceGraph, PseudoflowWorkspace, SelectionRule};
 
 use crate::error::{Result, invalid};
 
@@ -31,9 +32,10 @@ pub struct Problem {
     pub value: Vec<f64>,
     pub discount: Vec<f64>,
     pub rows: Vec<SideRow>,
-    /// First period each unit may be mined in, raised along precedence.
+    /// First period each unit may be mined in, raised along precedence. `T` or more keeps the
+    /// unit out of the schedule.
     pub earliest: Vec<usize>,
-    /// Bench or level key of each unit; the first BZ partition groups by it.
+    /// Bench or level key of each unit.
     pub bench: Vec<i64>,
     /// Topological order: every unit comes after its predecessors.
     pub order: Vec<u32>,
@@ -43,6 +45,9 @@ pub struct Problem {
     /// `t` needs predecessor `j` mined by `t - offset`. Empty when every offset is 0. Set by
     /// `with_lags`; the deterministic unit search of `schedule_units` rejects it.
     pub offset: Vec<usize>,
+    /// Most the LP optimum can lose to `restrict_to_ultimate_pit`: the numerical slack of its
+    /// closure, 0 without the restriction. `solve_bz` adds it to the upper bound.
+    pub pit_slack: f64,
 }
 
 /// Kahn's topological order (predecessors first, ties by node id) and the depth of each node.
@@ -125,7 +130,42 @@ impl Problem {
             order,
             depth,
             offset: Vec::new(),
+            pit_slack: 0.0,
         })
+    }
+
+    /// Keeps the units outside the ultimate pit (the maximum closure `P` of `value`) out of the
+    /// schedule when that is exact, and returns the problem unchanged when it is not: some row
+    /// has a lower limit, or the discount factors rise or go negative.
+    ///
+    /// Proof. Take any LP or integer solution `y` and set it to 0 outside `P`. Precedence (with
+    /// or without lags) holds because `P` is closed, and no usage rises because `q >= 0`
+    /// (checked in `new`), so upper limits hold. The objective is `sum_t d_t (value . y_t)` with
+    /// `d_t = discount[t] - discount[t + 1] >= 0`. Each `y_t` is a convex combination of closures
+    /// `C`, and `value(C \ P) = value(C u P) - value(P) <= 0` because `P` is maximum, so the
+    /// objective does not fall. The solver proves `value(C u P) <= bound` for its flow bound, so
+    /// the loss is at most `sum_t d_t (bound - value(P)) = discount[0] (bound - value(P))`.
+    pub fn restrict_to_ultimate_pit(mut self) -> Result<Self> {
+        let exact = self.rows.iter().all(|r| r.lower.iter().all(|&l| l <= 0.0))
+            && self.discount.windows(2).all(|d| d[0] >= d[1])
+            && self.discount.iter().all(|&d| d >= 0.0);
+        if !exact {
+            return Ok(self);
+        }
+        let max_abs = self.value.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+        let mut ws =
+            PseudoflowWorkspace::with_tie_threshold(&self.graph, &self.value, 1e-12 * max_abs)?;
+        run_workspace(&self.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+        let pit = ws.closure_mask(&self.graph);
+        let slack = ws.flow_bound(&self.graph) - ws.closure_weight(&pit);
+        self.pit_slack = self.discount[0] * slack.max(0.0);
+        let t = self.t();
+        for (e, inside) in self.earliest.iter_mut().zip(pit) {
+            if !inside {
+                *e = t.max(*e);
+            }
+        }
+        Ok(self)
     }
 
     /// Makes every arc finish-to-start: arc `(i, j)` with lag `L` lets unit `i` be mined only

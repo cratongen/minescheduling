@@ -270,6 +270,7 @@ fn _optimize_transition_depth(
         bz: minescheduling_core::BzSettings {
             rel_tol: bz_rel_tol,
             max_iters: bz_max_iters,
+            ..Default::default()
         },
         exact_threshold: exact_threshold_unit_periods,
         node_limit,

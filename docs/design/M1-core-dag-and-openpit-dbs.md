@@ -235,14 +235,14 @@ Run Tarjan's strongly connected components algorithm (Tarjan 1972) from `minepla
 #### Step 2: Bienstock-Zuckerberg (BZ) LP Relaxation
 Following Bienstock and Zuckerberg (2010) and Muñoz et al. (2018):
 
-1. **Initial Partition**: Partition the $N \cdot T$ variables $(i, t)$ into a coarse collection of disjoint non-empty subsets (cells) $\mathcal{P}^{(0)} = \{P_1, \dots, P_m\}$, initially grouping blocks by period, sign of $v_i$, and bench.
+1. **Initial Partition**: Partition the $N \cdot T$ variables $(i, t)$ into a coarse collection of disjoint non-empty subsets (cells) $\mathcal{P}^{(0)} = \{P_1, \dots, P_m\}$, initially grouping blocks by period and sign of $v_i$. When every side row has upper limits only and the discount factors are non-negative and do not rise, the blocks outside the ultimate pit (the maximum closure of $v$) first get an earliest period of $T$ and no nodes: zeroing any solution outside the pit keeps it feasible and does not lower its value, so the LP and integer optima stay the same. Lower limits switch this off.
 2. **Restricted Master Problem (RMP)**: Associated with each cell $P_k \in \mathcal{P}^{(iter)}$ is a single scalar variable $\alpha_k \in [0, 1]$ constraining $y_{i,t} = \alpha_k$ for all $(i, t) \in P_k$. Keep only the cross-cell precedence arcs $(P_k, P_\ell)$ and project the $R \cdot T$ side constraints onto $\alpha_k$. Solve the compact RMP using the in-house revised dual simplex solver from `mineplanning` to obtain primal cell values $\alpha^*$ and non-negative dual multipliers $\mu^*_{r,t} \ge 0$ on the side constraints. This gives a valid lower bound $Z_{\text{RMP}}^{(iter)}$ on the LP relaxation.
 3. **Lagrangian Pricing Subproblem (Maximum-Weight Closure)**: Dualize the side constraints with $\mu^*_{r,t}$. The Lagrangian relaxation over the time-expanded closure polytope is:
    $$L(\mu^*) = \sum_{r=0}^{R-1} \sum_{t=0}^{T-1} \mu^*_{r,t} U_{r,t} + \max_{y \in \mathcal{C}} \sum_{i=0}^{N-1} \sum_{t=0}^{T-1} w_{i,t}(\mu^*)\, y_{i,t}$$
    where $\mathcal{C}$ is the time-expanded closure polytope defined by constraints (1) and (2), and the pricing node weights are:
    $$w_{i,t}(\mu^*) = c_{i,t} - \sum_{r=0}^{R-1} \left( \mu^*_{r,t} - \mu^*_{r,t+1}\,\mathbf{1}_{\{t < T-1\}} \right) q_{r,i}$$
-   Solve this maximum-weight closure problem on the time-expanded graph $G_T = (V_T, E_T)$ ($|V_T| = N \cdot T$, $|E_T| = T|\mathcal{E}| + N(T-1)$) using `mineplanning`'s Hochbaum pseudoflow solver with strict minimal-closure threshold $\varepsilon = 10^{-9}\max(1, \max_{i,t}|w_{i,t}|)$. Update the best known upper bound $Z_{\text{UB}} = \min(Z_{\text{UB}}, L(\mu^*))$.
-4. **Partition Refinement**: Let $S^* \subset V_T$ be the binary closure returned by pseudoflow ($y^*_{i,t} \in \{0, 1\}$). For every cell $P_k \in \mathcal{P}^{(iter)}$ that is split by $S^*$ ($P_k \cap S^* \ne \emptyset$ and $P_k \setminus S^* \ne \emptyset$), replace $P_k$ with the two sub-cells $P_k \cap S^*$ and $P_k \setminus S^*$.
+   Solve this maximum-weight closure problem on the time-expanded graph $G_T = (V_T, E_T)$ ($|V_T| = N \cdot T$, $|E_T| = T|\mathcal{E}| + N(T-1)$) using `mineplanning`'s Hochbaum pseudoflow solver with strict minimal-closure threshold $\varepsilon = 10^{-12}\max(1, \max_{i,t}|w_{i,t}|)$, starting from the flow of the previous iteration. The closure value in $L(\mu^*)$ is bounded from the flow $f \ge 0$ itself, by $\sum_v \max(0, w_v + f^{\text{in}}_v - f^{\text{out}}_v)$, which holds for any flow. Update the best known upper bound $Z_{\text{UB}} = \min(Z_{\text{UB}}, L(\mu^*))$.
+4. **Partition Refinement**: If the partition has more than 200 cells and $Z_{\text{RMP}}$ rose since the last merge, first merge the cells that the master basis ties together (step 6 of Bienstock and Zuckerberg 2015): within a period, the non-basic cells at 0, those at 1, and the cells joined by a precedence row with a non-basic logical. The master solution is constant on the merged cells, so $Z_{\text{RMP}}$ cannot fall; requiring a rise before each merge rules out cycling. Then let $S^* \subset V_T$ be the binary closure returned by pseudoflow ($y^*_{i,t} \in \{0, 1\}$). For every cell $P_k \in \mathcal{P}^{(iter)}$ that is split by $S^*$ ($P_k \cap S^* \ne \emptyset$ and $P_k \setminus S^* \ne \emptyset$), replace $P_k$ with the two sub-cells $P_k \cap S^*$ and $P_k \setminus S^*$.
 5. **Stopping Criterion**: Terminate when $(Z_{\text{UB}} - Z_{\text{RMP}}) / \max(1, |Z_{\text{UB}}|) \le \text{bz\_rel\_tol}$ (default $10^{-6}$) or `iter == bz_max_iters`. Record $V_{\text{LP}} = Z_{\text{UB}}$ as the certified LP upper bound.
 
 #### Step 3: TopoSort Threshold Rounding
@@ -271,7 +271,7 @@ From the LP cumulative extraction $y^{\text{LP}}_{i,t}$:
 
 - **Complexity**: Tarjan SCC runs in $O(N + |\mathcal{E}|)$. Each BZ pricing call runs Hochbaum pseudoflow on $N \cdot T$ nodes and $T|\mathcal{E}| + N(T-1)$ arcs in $O(|V_T||E_T|\log |V_T|)$ worst-case time. Master simplex solve scales with the number of partition cells $m \ll N \cdot T$ and $R \cdot T$ rows. TopoSort rounding is $O(N \log N + N \cdot T + |\mathcal{E}|)$. The 1D phase-clustering DP is $O(K n^2)$ with $n \le 100(T + 1)$.
 - **Numerical Guards**:
-  - Scaling tie threshold $\varepsilon = 10^{-9}\max(1, \max_{i,t}|w_{i,t}|)$ prevents floating-point noise from pulling zero-value waste blocks into the pricing cut.
+  - Scaling tie threshold $\varepsilon = 10^{-12}\max(1, \max_{i,t}|w_{i,t}|)$ prevents floating-point noise from pulling zero-value waste blocks into the pricing cut.
   - Unmined fraction in $\bar t_i$ is weighted at $T+1$ so partially mined surface blocks never sort ahead of their predecessors.
   - All BZ side constraints are normalized to $\le$ with non-negative right-hand sides so $y = 0$ is always primal-feasible in the master LP.
 
@@ -365,6 +365,7 @@ Validation benchmarks to run once the M1 code lands (timings and gaps are not me
 ### References
 
 - Bienstock, D., and Zuckerberg, M. (2010). Solving LP relaxations of large-scale precedence constrained problems. In *Integer Programming and Combinatorial Optimization (IPCO 2010)*, Lecture Notes in Computer Science, vol. 6080, pp. 1-14. Springer.
+- Bienstock, D., and Zuckerberg, M. (2015). A new LP algorithm for precedence constrained production scheduling. Manuscript, May 2015. https://www.columbia.edu/~dano/papers/newSuperblockPaper.pdf
 - Chicoisne, R., Espinoza, D., Goycoolea, M., Moreno, E., and Rubio, E. (2012). A new algorithm for the open-pit mine production scheduling problem. *Operations Research*, 60(3), 517-528.
 - Espinoza, D., Goycoolea, M., Moreno, E., and Newman, A. (2013). MineLib: a library of open pit mining problems. *Annals of Operations Research*, 206(1), 93-114.
 - Hochbaum, D. S. (2008). The pseudoflow algorithm: A new algorithm for the maximum-flow problem. *Operations Research*, 56(4), 992-1009.
@@ -377,7 +378,7 @@ Validation benchmarks to run once the M1 code lands (timings and gaps are not me
 ## 8. Risks and What is Deliberately Left Out
 
 ### Risks
-- **Degeneracy in the BZ Master Simplex**: As partition cells refine, the restricted master LP can exhibit primal or dual degeneracy. Mitigation: use steepest-edge dual simplex pricing with Harris ratio testing and lexicographic perturbation in `mineplanning`'s simplex crate, and merge or prune inactive partition cells whose dual slack is zero across 10 consecutive iterations.
+- **Degeneracy in the BZ Master Simplex**: As partition cells refine, the restricted master LP can exhibit primal or dual degeneracy. Mitigation: use steepest-edge dual simplex pricing with Harris ratio testing and lexicographic perturbation in `mineplanning`'s simplex crate, and merge the partition along the master basis when it passes 200 cells (section 3.2, step 2.4).
 - **Hard Lower-Bound Feasibility After Rounding**: TopoSort rounding guarantees precedence feasibility, and pushing blocks later repairs upper capacity violations, but hard lower-bound targets can become infeasible. Mitigation: 2-period window branch-and-bound repair prioritizes hard-constraint slack removal lexicographically before NPV improvement.
 
 ### Deliberately Left Out of M1

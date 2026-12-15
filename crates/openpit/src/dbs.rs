@@ -282,7 +282,8 @@ pub fn schedule_openpit_dbs(
         prep.rows,
         earliest,
         prep.bench,
-    )?;
+    )?
+    .restrict_to_ultimate_pit()?;
     let unit = schedule_units(&problem, &settings.engine)?;
     assemble(
         blocks,

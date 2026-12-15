@@ -141,7 +141,8 @@ pub fn schedule_phase_benches(
         rows,
         earliest,
         bench,
-    )?;
+    )?
+    .restrict_to_ultimate_pit()?;
     let unit = schedule_units(&problem, &settings.engine)?;
 
     let mut period = vec![-1; n];

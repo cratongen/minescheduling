@@ -693,6 +693,7 @@ fn _schedule_stochastic(
         bz: minescheduling_core::BzSettings {
             rel_tol: bz_rel_tol,
             max_iters: bz_max_iters,
+            ..Default::default()
         },
         alpha_points,
         exact_threshold: exact_threshold_unit_periods,
