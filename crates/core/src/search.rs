@@ -1,12 +1,18 @@
-//! Integer improvement: single-unit moves, k-period window branch-and-bound repair, and the
-//! full branch-and-bound MIP for small instances.
+//! Integer improvement: moves of a unit with the cone it needs, seeded rescheduling of runs of
+//! periods, k-period window branch and bound where a window is small enough, and the full
+//! branch-and-bound MIP for small instances. Every stage counts its work and stops on a budget
+//! proportional to units x periods, so a run does not depend on the machine or its threads.
 
 use mineplanning_solver::stats::{self, Counter};
 use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipSettings, MipStatus, Sense};
 
+use rayon::prelude::*;
+
 use crate::error::Result;
 use crate::probe;
 use crate::problem::{Problem, UNMINED};
+use crate::sequence::{Slab, rank_of};
+use crate::toposort::{lp_mined, reverse_topological};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchSettings {
@@ -31,101 +37,321 @@ pub fn mip_settings(seed: u64, threads: usize, node_limit: Option<u64>) -> MipSe
     }
 }
 
+/// Work of the window MIPs per unit and period, in the units of `node_work`.
+const WINDOW_WORK: u64 = 20_000;
+
+/// The same while the schedule breaks a limit, because it is an error until a window mends it.
+const REPAIR_WORK: u64 = 200_000;
+
+/// Work of the exact MIP per unit and period, in the units of `node_work`.
+const EXACT_WORK: u64 = 4_000_000;
+
+/// An exact MIP that its budget would stop before this many nodes is not started.
+const MIN_EXACT_NODES: u64 = 200;
+
+/// A window MIP that its budget would stop before this many nodes is skipped.
+const MIN_WINDOW_NODES: u64 = 20;
+
+/// Relative gap that ends a window MIP.
+const WINDOW_GAP: f64 = 1e-4;
+
+/// Work of one branch-and-bound node: its LP factorizes and prices a basis as wide as the
+/// rows, which costs up to the square of their number.
+fn node_work(mip: &MipModel) -> u64 {
+    (mip.num_rows() as u64).pow(2).max(1)
+}
+
+/// Node limit of an exact MIP over `unit_periods` units x periods: what its budget buys. None
+/// when that is too few to close a tree, where the time is better spent on the heuristics.
+pub fn exact_nodes(mip: &MipModel, unit_periods: usize) -> Option<u64> {
+    let nodes = EXACT_WORK * unit_periods as u64 / node_work(mip);
+    (nodes >= MIN_EXACT_NODES).then_some(nodes)
+}
+
 /// `(violation, npv)` of `b` beats `a`: less violation, or no more violation and more value.
 pub fn better(a: (f64, f64), b: (f64, f64)) -> bool {
     b.0 < a.0 - 1e-12 || (b.0 <= a.0 && b.1 > a.1 + 1e-9 * a.1.abs().max(1.0))
 }
 
-fn movable(p: &Problem, period: &[i32], i: usize, to: i32) -> bool {
-    if to >= 0 {
-        if (to as usize) < p.earliest[i] {
-            return false;
-        }
-        for &j in p.graph.predecessors(i as u32) {
-            let q = period[j as usize];
-            if q < 0 || q > to {
-                return false;
-            }
-        }
-    }
-    p.graph.successors(i as u32).iter().all(|&s| {
-        let q = period[s as usize];
-        q < 0 || (to >= 0 && q >= to)
-    })
-}
+/// Units `cone_moves` walks per unit and period.
+const MOVE_WORK: u64 = 50;
 
-/// Moves single units to the adjacent period (or in and out of the last period) while a move
-/// lowers the violation or, at no more violation, raises the NPV.
-pub fn single_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> bool {
-    let tt = p.t() as i32;
-    let nr = p.rows.len();
-    let mut any = false;
+/// Units `resequence` walks per unit and period.
+const RESEQUENCE_WORK: u64 = 500;
+
+/// Units one move may take along.
+const MAX_CONE: usize = 256;
+
+/// Moves a unit, with the predecessors it needs when it goes earlier and the successors that
+/// need it when it goes later, to the period of the horizon (or out of the schedule) that
+/// lowers the violation most or, at no more violation, raises the NPV most. Passes in
+/// topological order for the earlier periods and in reverse for the later ones repeat until
+/// nothing moves or the budget of `MOVE_WORK` is spent.
+pub fn cone_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> bool {
+    let (nr, tt) = (p.rows.len(), p.t());
+    let budget = MOVE_WORK * (p.n() * tt) as u64;
+    let clock = std::time::Instant::now();
+    let mut stamp = vec![0u32; p.n()];
+    let mut mark = 0u32;
+    let mut cone: Vec<usize> = Vec::new();
+    let mut best_cone: Vec<usize> = Vec::new();
+    let mut delta = vec![0.0; nr * tt];
+    let mut work = 0u64;
+    let mut violated = p.violation(usage) > 0.0;
+    let (mut accepted, mut passes) = (0u32, 0u32);
     loop {
-        let clock = std::time::Instant::now();
-        let mut accepted = 0u32;
-        let mut improved = false;
-        for &u in &p.order {
-            let i = u as usize;
+        passes += 1;
+        let before = accepted;
+        for step in 0..2 * p.n() {
+            let earlier = step < p.n();
+            let i = p.order[if earlier { step } else { 2 * p.n() - 1 - step }] as usize;
             let cur = period[i];
-            let options: [Option<i32>; 2] = if cur < 0 {
-                [Some(tt - 1), None]
-            } else {
-                [
-                    (cur > 0).then_some(cur - 1),
-                    Some(if cur + 1 < tt { cur + 1 } else { UNMINED }),
-                ]
+            let options = match (earlier, cur) {
+                (true, UNMINED) => p.earliest[i]..tt,
+                (true, _) => p.earliest[i]..cur as usize,
+                (false, UNMINED) => continue,
+                // The step past the horizon takes the unit out of the schedule.
+                (false, _) => cur as usize + 1..tt + 1,
             };
-            for to in options.into_iter().flatten() {
-                if !movable(p, period, i, to) {
+            let mut best = (-1e-12, 1e-12 * p.value[i].abs().max(1.0));
+            let mut best_to = None;
+            for to in options {
+                work += 1;
+                // Without a violated limit to relieve, the unit itself needs room.
+                if !violated
+                    && to < tt
+                    && (0..nr).any(|r| {
+                        let q = p.rows[r].q[i];
+                        q > 0.0 && p.row_violation(r, to, usage[r * tt + to] + q) > 0.0
+                    })
+                {
                     continue;
                 }
-                let mut old_v = 0.0;
-                let mut new_v = 0.0;
-                for r in 0..nr {
-                    let q = p.rows[r].q[i];
-                    if q == 0.0 {
-                        continue;
-                    }
-                    for (t, delta) in [(cur, -q), (to, q)] {
-                        if t >= 0 {
-                            let k = r * tt as usize + t as usize;
-                            old_v += p.row_violation(r, t as usize, usage[k]);
-                            new_v += p.row_violation(r, t as usize, usage[k] + delta);
+                mark += 1;
+                cone.clear();
+                cone.push(i);
+                stamp[i] = mark;
+                let mut head = 0;
+                while head < cone.len() && cone.len() <= MAX_CONE {
+                    let u = cone[head] as u32;
+                    head += 1;
+                    let near = if earlier {
+                        p.graph.predecessors(u)
+                    } else {
+                        p.graph.successors(u)
+                    };
+                    for &j in near {
+                        let j = j as usize;
+                        let follows = if earlier {
+                            period[j] == UNMINED || period[j] > to as i32
+                        } else {
+                            period[j] != UNMINED && period[j] < to as i32
+                        };
+                        if follows && stamp[j] != mark {
+                            stamp[j] = mark;
+                            cone.push(j);
                         }
                     }
                 }
-                let dnpv = p.value[i] * (p.df(to) - p.df(cur));
-                let accept = new_v < old_v - 1e-12
-                    || (new_v <= old_v && dnpv > 1e-12 * p.value[i].abs().max(1.0));
-                if accept {
-                    for r in 0..nr {
-                        let q = p.rows[r].q[i];
-                        if cur >= 0 {
-                            usage[r * tt as usize + cur as usize] -= q;
+                work += head as u64;
+                if cone.len() > MAX_CONE {
+                    continue;
+                }
+                let target = if to < tt { to as i32 } else { UNMINED };
+                let npv: f64 = cone
+                    .iter()
+                    .map(|&u| p.value[u] * (p.df(target) - p.df(period[u])))
+                    .sum();
+                if !violated && npv <= best.1 {
+                    continue;
+                }
+                delta.fill(0.0);
+                for &u in &cone {
+                    for (r, row) in p.rows.iter().enumerate() {
+                        if to < tt {
+                            delta[r * tt + to] += row.q[u];
                         }
-                        if to >= 0 {
-                            usage[r * tt as usize + to as usize] += q;
+                        if period[u] != UNMINED {
+                            delta[r * tt + period[u] as usize] -= row.q[u];
                         }
                     }
-                    period[i] = to;
-                    improved = true;
-                    accepted += 1;
-                    break;
+                }
+                let violation: f64 = (0..nr * tt)
+                    .filter(|&a| delta[a] != 0.0)
+                    .map(|a| {
+                        p.row_violation(a / tt, a % tt, usage[a] + delta[a])
+                            - p.row_violation(a / tt, a % tt, usage[a])
+                    })
+                    .sum();
+                if violation < best.0 || (violation <= best.0.max(0.0) && npv > best.1) {
+                    best = (violation.min(0.0), npv);
+                    best_to = Some(target);
+                    std::mem::swap(&mut cone, &mut best_cone);
+                }
+            }
+            let Some(target) = best_to else {
+                continue;
+            };
+            for &u in &best_cone {
+                for (r, row) in p.rows.iter().enumerate() {
+                    if period[u] != UNMINED {
+                        usage[r * tt + period[u] as usize] -= row.q[u];
+                    }
+                    if target != UNMINED {
+                        usage[r * tt + target as usize] += row.q[u];
+                    }
+                }
+                period[u] = target;
+            }
+            accepted += 1;
+            if violated {
+                violated = p.violation(usage) > 0.0;
+            }
+        }
+        if accepted == before || work > budget {
+            break;
+        }
+    }
+    probe::emit(
+        "cone_moves",
+        &[
+            ("accepted", f64::from(accepted)),
+            ("passes", f64::from(passes)),
+            ("work", work as f64),
+            ("seconds", clock.elapsed().as_secs_f64()),
+        ],
+    );
+    accepted > 0
+}
+
+/// Widths, in periods, of the runs of periods `resequence` schedules again.
+const WIDTHS: [usize; 4] = [2, 3, 4, 6];
+
+/// Jittered cone orders tried per run of periods and visit.
+const TRIES: usize = 4;
+
+/// Schedules runs of consecutive periods again from scratch, in cone orders with seeded noise
+/// on the scores, and keeps the best schedule of each run when it beats the current one. This
+/// exchanges whole cones across period boundaries. The runs of one step share no period, so
+/// they are independent and solved in parallel. `units` marks the unmined units that may
+/// enter in the last period run; it must be closed under predecessors together with the mined
+/// ones. Stops when the budget of `RESEQUENCE_WORK` is spent.
+pub fn resequence(
+    p: &Problem,
+    period: &mut [i32],
+    usage: &mut Vec<f64>,
+    units: &[bool],
+    tbar: &[f64],
+    seed: u64,
+) -> bool {
+    let (n, tt) = (p.n(), p.t());
+    let budget = RESEQUENCE_WORK * (n * tt) as u64;
+    let mut order = reverse_topological(p, tbar);
+    order.reverse();
+    let rank = rank_of(&order);
+    let mut widths: Vec<usize> = WIDTHS.iter().map(|&k| k.min(tt)).collect();
+    widths.dedup();
+    let steps: Vec<(usize, usize)> = widths
+        .iter()
+        .flat_map(|&k| (0..k.min(tt - k + 1)).map(move |from| (k, from)))
+        .collect();
+    let clock = std::time::Instant::now();
+    let mut local = vec![0u32; n];
+    let (mut work, mut runs, mut accepted) = (0u64, 0u64, 0u32);
+    for &(k, from) in steps.iter().cycle() {
+        if work >= budget {
+            break;
+        }
+        // Run of each period, and the units of each run.
+        let count = (tt - from) / k;
+        let run_of = |i: usize| match period[i] {
+            UNMINED => (units[i] && from + count * k == tt).then(|| count - 1),
+            q => (q as usize)
+                .checked_sub(from)
+                .map(|q| q / k)
+                .filter(|&w| w < count),
+        };
+        let mut members: Vec<Vec<u32>> = vec![Vec::new(); count];
+        for i in 0..n {
+            if let Some(w) = run_of(i) {
+                local[i] = members[w].len() as u32;
+                members[w].push(i as u32);
+            }
+        }
+        work += n as u64;
+        let found: Vec<(u64, Option<(Vec<u32>, Vec<i32>)>)> = members
+            .into_par_iter()
+            .enumerate()
+            .map(|(w, members)| {
+                let size = members.len() as u64;
+                if size < 2 {
+                    return (size, None);
+                }
+                let inside = |u: u32| run_of(u as usize) == Some(w);
+                let slab = Slab::new(p, members, &local, inside, from + w * k, k);
+                let tries: Vec<(u64, Option<((f64, f64), Vec<i32>)>)> = (0..TRIES)
+                    .into_par_iter()
+                    .map(|a| {
+                        let stream = (runs + w as u64) * TRIES as u64 + a as u64;
+                        let (order, walked) = slab.noisy_cone_order(&rank, seed, stream);
+                        let tried = slab.schedule(&order).map(|t| (slab.score(&t), t));
+                        (walked + size, tried)
+                    })
+                    .collect();
+                let now: Vec<i32> = slab.units.iter().map(|&u| period[u as usize]).collect();
+                let mut best = slab.score(&now);
+                let mut keep = None;
+                let mut walked = size;
+                for (cost, tried) in tries {
+                    walked += cost;
+                    if let Some((score, t)) = tried
+                        && better(best, score)
+                    {
+                        best = score;
+                        keep = Some(t);
+                    }
+                }
+                (walked, keep.map(|t| (slab.units, t)))
+            })
+            .collect();
+        for (walked, keep) in found {
+            work += walked;
+            if let Some((members, t)) = keep {
+                accepted += 1;
+                for (u, t) in members.into_iter().zip(t) {
+                    period[u as usize] = t;
                 }
             }
         }
-        probe::emit(
-            "single_moves_pass",
-            &[
-                ("accepted", f64::from(accepted)),
-                ("seconds", clock.elapsed().as_secs_f64()),
-            ],
-        );
-        if !improved {
-            return any;
-        }
-        any = true;
+        runs += count as u64;
     }
+    *usage = p.usage(period);
+    probe::emit(
+        "resequence",
+        &[
+            ("runs", runs as f64),
+            ("accepted", f64::from(accepted)),
+            ("work", work as f64),
+            ("seconds", clock.elapsed().as_secs_f64()),
+        ],
+    );
+    accepted > 0
+}
+
+/// The combinatorial search between rounding and the MIPs, near-linear in units x periods.
+/// `y` are the cumulative LP fractions: units the LP never mines stay out unless a single
+/// move brings them in.
+pub fn local_search(
+    p: &Problem,
+    period: &mut [i32],
+    usage: &mut Vec<f64>,
+    y: &[f64],
+    tbar: &[f64],
+    seed: u64,
+) {
+    cone_moves(p, period, usage);
+    resequence(p, period, usage, &lp_mined(p, y), tbar, seed);
+    cone_moves(p, period, usage);
 }
 
 struct Window<'a> {
@@ -280,6 +506,7 @@ impl Window<'_> {
     }
 }
 
+/// Solves one window within `budget`, and returns the work done with the schedule found.
 fn solve_window(
     p: &Problem,
     period: &[i32],
@@ -288,7 +515,8 @@ fn solve_window(
     t0: usize,
     k: usize,
     s: &SearchSettings,
-) -> Result<Option<Vec<i32>>> {
+    budget: u64,
+) -> Result<(u64, Option<Vec<i32>>)> {
     let tt = p.t();
     let n = p.n();
     let t1 = t0 + k - 1;
@@ -314,8 +542,16 @@ fn solve_window(
     }
     let mut free: Vec<usize> = (0..n).filter(|&i| cand[i]).collect();
     let candidates = free.len();
+    let nr = p.rows.len();
+    let violated =
+        (0..nr).any(|r| (t0..=t1).any(|t| p.row_violation(r, t, usage[r * tt + t]) > 0.0));
     let cap = (s.max_window_free_vars / k).max(1);
     if free.len() > cap {
+        // A truncated window has little freedom left. It is worth solving only to meet a limit
+        // that the cheaper moves could not, because the schedule is an error without it.
+        if !violated {
+            return Ok((0, None));
+        }
         // Keep the units whose expected extraction time sits closest to a period boundary.
         let mut bounds: Vec<f64> = (t0..t1).map(|t| t as f64 + 1.5).collect();
         if last {
@@ -332,7 +568,7 @@ fn solve_window(
         free.sort_unstable();
     }
     if free.is_empty() {
-        return Ok(None);
+        return Ok((0, None));
     }
     let mut is_free = vec![false; n];
     for &i in &free {
@@ -375,11 +611,9 @@ fn solve_window(
         }
     }
     if lo.iter().zip(&up).any(|(l, u)| l > u) {
-        return Ok(None);
+        return Ok((0, None));
     }
-    let nr = p.rows.len();
     let mut fixed = vec![0.0; nr * k];
-    let mut violated = false;
     for r in 0..nr {
         for sp in t0..=t1 {
             let used = usage[r * tt + sp];
@@ -389,7 +623,6 @@ fn solve_window(
                 .map(|&i| p.rows[r].q[i])
                 .sum();
             fixed[r * k + sp - t0] = used - free_use;
-            violated |= p.row_violation(r, sp, used) > 0.0;
         }
     }
     let w = Window {
@@ -403,13 +636,31 @@ fn solve_window(
         up,
         fixed,
     };
-    let solver = BranchAndBoundSolver::new(mip_settings(s.seed, s.threads, Some(20_000)));
+    let solve = |mip: &MipModel, start: &[f64], rel_gap: f64, budget: u64| -> Result<_> {
+        let cost = node_work(mip);
+        let nodes = match budget / cost {
+            // Too few nodes to beat the start, except that a violated limit is worth a try.
+            0..MIN_WINDOW_NODES if !violated => return Ok(None),
+            nodes => nodes.max(MIN_WINDOW_NODES),
+        };
+        let settings = MipSettings {
+            rel_gap,
+            ..mip_settings(s.seed, s.threads, Some(nodes))
+        };
+        let sol = BranchAndBoundSolver::new(settings).solve_with_start(mip, Some(start))?;
+        let work = sol.report.nodes_explored.max(1) * cost;
+        Ok(Some((sol, work)))
+    };
+    let mut work = 0;
     // Probe readings of the slack MIP: nodes, simplex iterations, seconds.
     let clock = std::time::Instant::now();
     let mut slack_mip = [0.0; 3];
     let slack_cap = if violated {
         let (mip, start) = w.build(true, false, None)?;
-        let sol = solver.solve_with_start(&mip, Some(&start))?;
+        let Some((sol, spent)) = solve(&mip, &start, 1e-9, budget / 2)? else {
+            return Ok((0, None));
+        };
+        work += spent;
         slack_mip = [
             sol.report.nodes_explored as f64,
             sol.report.lp_iterations as f64,
@@ -417,13 +668,16 @@ fn solve_window(
         ];
         match sol.report.incumbent {
             Some(v) => Some(-v + 1e-9),
-            None => return Ok(None),
+            None => return Ok((work, None)),
         }
     } else {
         None
     };
     let (mip, start) = w.build(violated, true, slack_cap)?;
-    let sol = solver.solve_with_start(&mip, Some(&start))?;
+    let Some((sol, spent)) = solve(&mip, &start, WINDOW_GAP, budget.saturating_sub(work))? else {
+        return Ok((work, None));
+    };
+    work += spent;
     probe::emit(
         "window",
         &[
@@ -450,56 +704,109 @@ fn solve_window(
             ("npv_mip_has_solution", f64::from(u8::from(sol.x.is_some()))),
         ],
     );
-    Ok(sol.x.map(|x| w.decode(&x)))
+    Ok((work, sol.x.map(|x| w.decode(&x))))
 }
 
-/// Slides a `window_periods` window over the horizon and re-solves the free units in it.
-pub fn window_sweep(
-    p: &Problem,
-    period: &mut Vec<i32>,
-    usage: &mut Vec<f64>,
-    tbar: &[f64],
-    s: &SearchSettings,
-) -> Result<bool> {
-    let tt = p.t();
-    let k = s.window_periods.clamp(1, tt);
-    let mut improved = false;
-    for t0 in 0..=tt - k {
-        if let Some(cand) = solve_window(p, period, usage, tbar, t0, k, s)? {
-            if !p.precedence_feasible(&cand) {
-                continue;
-            }
-            let cand_usage = p.usage(&cand);
-            let old = (p.violation(usage), p.npv(period));
-            let new = (p.violation(&cand_usage), p.npv(&cand));
-            probe::emit(
-                "window_result",
-                &[
-                    ("first_period", t0 as f64),
-                    ("npv_before", old.1),
-                    ("npv_candidate", new.1),
-                    ("violation_before", old.0),
-                    ("violation_candidate", new.0),
-                    ("accepted", f64::from(u8::from(better(old, new)))),
-                ],
-            );
-            if better(old, new) {
-                *period = cand;
-                *usage = cand_usage;
-                improved = true;
+/// Branch and bound over a sliding window of `window_periods` periods, within one budget of
+/// work for all its sweeps. A window is solved again only after a period in it changed.
+pub struct WindowRepair {
+    /// Work of the MIPs solved so far.
+    spent: u64,
+    /// The schedule the `solved` flags refer to, and one flag per first period.
+    seen: Vec<i32>,
+    solved: Vec<bool>,
+}
+
+impl WindowRepair {
+    pub fn new(p: &Problem, s: &SearchSettings) -> Self {
+        let k = s.window_periods.clamp(1, p.t());
+        Self {
+            spent: 0,
+            seen: vec![UNMINED; p.n()],
+            solved: vec![false; p.t() - k + 1],
+        }
+    }
+
+    /// Clears the flag of every window that holds a period changed since the last call.
+    fn note(&mut self, period: &[i32], k: usize) {
+        let last = self.solved.len() - 1;
+        for (seen, &now) in self.seen.iter_mut().zip(period) {
+            if *seen != now {
+                for q in [*seen, now] {
+                    let windows = match q {
+                        UNMINED => last..=last,
+                        q => (q as usize + 1).saturating_sub(k)..=(q as usize).min(last),
+                    };
+                    self.solved[windows].fill(false);
+                }
+                *seen = now;
             }
         }
     }
-    Ok(improved)
+
+    /// One pass over the windows that may improve. Returns whether any did.
+    pub fn sweep(
+        &mut self,
+        p: &Problem,
+        period: &mut Vec<i32>,
+        usage: &mut Vec<f64>,
+        tbar: &[f64],
+        s: &SearchSettings,
+    ) -> Result<bool> {
+        let k = s.window_periods.clamp(1, p.t());
+        self.note(period, k);
+        let mut improved = false;
+        for t0 in 0..self.solved.len() {
+            if self.solved[t0] {
+                continue;
+            }
+            let to_go = self.solved[t0..].iter().filter(|&&done| !done).count() as u64;
+            let rate = if p.violation(usage) > 0.0 {
+                REPAIR_WORK
+            } else {
+                WINDOW_WORK
+            };
+            let left = (rate * (p.n() * p.t()) as u64).saturating_sub(self.spent);
+            let (work, cand) = solve_window(p, period, usage, tbar, t0, k, s, left / to_go)?;
+            self.spent += work;
+            if let Some(cand) = cand
+                && p.precedence_feasible(&cand)
+            {
+                let cand_usage = p.usage(&cand);
+                let old = (p.violation(usage), p.npv(period));
+                let new = (p.violation(&cand_usage), p.npv(&cand));
+                probe::emit(
+                    "window_result",
+                    &[
+                        ("first_period", t0 as f64),
+                        ("npv_before", old.1),
+                        ("npv_candidate", new.1),
+                        ("violation_before", old.0),
+                        ("violation_candidate", new.0),
+                        ("accepted", f64::from(u8::from(better(old, new)))),
+                    ],
+                );
+                if better(old, new) {
+                    *period = cand;
+                    *usage = cand_usage;
+                    improved = true;
+                    self.note(period, k);
+                }
+            }
+            self.solved[t0] = true;
+        }
+        Ok(improved)
+    }
 }
 
 /// The full binary cumulative MIP, warm-started from `start`. Returns the best schedule the
-/// search found (None when it found none) and the search status.
+/// search found (None when it found none) and the search status, or None without a search when
+/// `exact_nodes` finds the model too large.
 pub fn exact_schedule(
     p: &Problem,
     start: &[i32],
     s: &SearchSettings,
-) -> Result<(Option<Vec<i32>>, MipStatus, f64)> {
+) -> Result<Option<(Option<Vec<i32>>, MipStatus)>> {
     let (n, tt) = (p.n(), p.t());
     let mut idx = vec![usize::MAX; n * tt];
     let mut mip = MipModel::new(Sense::Maximize);
@@ -556,7 +863,10 @@ pub fn exact_schedule(
             mip.add_row(lower, upper, &entries)?;
         }
     }
-    let solver = BranchAndBoundSolver::new(mip_settings(s.seed, s.threads, Some(1_000_000)));
+    let Some(nodes) = exact_nodes(&mip, n * tt) else {
+        return Ok(None);
+    };
+    let solver = BranchAndBoundSolver::new(mip_settings(s.seed, s.threads, Some(nodes)));
     let sol = solver.solve_with_start(&mip, Some(&x0))?;
     let period = sol.x.map(|x| {
         (0..n)
@@ -567,5 +877,88 @@ pub fn exact_schedule(
             })
             .collect()
     });
-    Ok((period, sol.report.status, sol.report.bound))
+    Ok(Some((period, sol.report.status)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::SideRow;
+    use mineplanning_solver::PrecedenceGraph;
+
+    /// Independent units of one tonne, three per period.
+    fn flat(n: usize, tt: usize) -> Problem {
+        Problem::new(
+            PrecedenceGraph::from_arcs(n as u32, Vec::new()).unwrap(),
+            (0..n).map(|i| 1.0 + i as f64).collect(),
+            (1..=tt).map(|t| 0.9f64.powi(t as i32)).collect(),
+            vec![SideRow {
+                name: "mining".into(),
+                q: vec![1.0; n],
+                upper: vec![3.0; tt],
+                lower: vec![0.0; tt],
+            }],
+            vec![0; n],
+            vec![0; n],
+        )
+        .unwrap()
+    }
+
+    fn settings(max_window_free_vars: usize) -> SearchSettings {
+        SearchSettings {
+            window_periods: 2,
+            max_window_free_vars,
+            seed: 1,
+            threads: 1,
+        }
+    }
+
+    #[test]
+    fn windows_are_solved_once_until_a_period_changes() {
+        let p = flat(12, 4);
+        let tbar = vec![1.0; 12];
+        // The worst units first: every window has something to swap.
+        let mut period: Vec<i32> = (0..12).map(|i| i / 3).collect();
+        let mut usage = p.usage(&period);
+        let s = settings(2000);
+        let mut w = WindowRepair::new(&p, &s);
+        while w.sweep(&p, &mut period, &mut usage, &tbar, &s).unwrap() {}
+        let best: Vec<i32> = (0..12).map(|i| 3 - i / 3).collect();
+        assert_eq!(p.npv(&period).to_bits(), p.npv(&best).to_bits());
+        assert!(w.solved.iter().all(|&done| done));
+        let spent = w.spent;
+        assert!(!w.sweep(&p, &mut period, &mut usage, &tbar, &s).unwrap());
+        assert_eq!(w.spent, spent);
+        // A unit leaving period 3 touches the last window only.
+        let u = period.iter().position(|&t| t == 3).unwrap();
+        period[u] = UNMINED;
+        w.note(&period, 2);
+        assert_eq!(w.solved, [true, true, false]);
+    }
+
+    #[test]
+    fn windows_that_do_not_fit_are_not_solved() {
+        let p = flat(12, 4);
+        let start: Vec<i32> = (0..12).map(|i| i / 3).collect();
+        let (mut period, mut usage) = (start.clone(), p.usage(&start));
+        // Six units in two periods need twelve columns.
+        let s = settings(11);
+        let mut w = WindowRepair::new(&p, &s);
+        assert!(
+            !w.sweep(&p, &mut period, &mut usage, &[1.0; 12], &s)
+                .unwrap()
+        );
+        assert_eq!((w.spent, period), (0, start));
+    }
+
+    #[test]
+    fn exact_mip_needs_a_budget_worth_a_tree() {
+        let mut mip = MipModel::new(Sense::Maximize);
+        let x = mip.add_binary(1.0).unwrap();
+        for _ in 0..1000 {
+            mip.add_row(f64::NEG_INFINITY, 1.0, &[(x, 1.0)]).unwrap();
+        }
+        assert_eq!(exact_nodes(&mip, 100), Some(400));
+        assert_eq!(exact_nodes(&mip, 49), None);
+    }
 }

@@ -1,5 +1,5 @@
-//! The scheduling driver: BZ relaxation, TopoSort rounding, then the exact MIP for small
-//! instances or single-unit moves and window repair for large ones.
+//! The scheduling driver: BZ relaxation, the rounding portfolio, the combinatorial local
+//! search, then the exact MIP for small instances or window MIPs where the windows are small.
 
 use std::time::Instant;
 
@@ -8,7 +8,9 @@ use crate::error::{Result, SchedulingError, invalid};
 use crate::memory::ensure_budget;
 use crate::probe;
 use crate::problem::Problem;
-use crate::search::{SearchSettings, better, exact_schedule, single_moves, window_sweep};
+use crate::search::{
+    SearchSettings, WindowRepair, better, cone_moves, exact_schedule, local_search,
+};
 use crate::toposort::{clean_fractions, expected_extraction_time, toposort_round};
 use mineplanning_solver::MipStatus;
 
@@ -18,7 +20,8 @@ pub struct UnitSettings {
     pub alpha_points: Vec<f64>,
     pub window_periods: usize,
     pub max_window_free_vars: usize,
-    /// Units x periods at or below which the full MIP runs.
+    /// Units x periods at or below which the full MIP runs, if its work budget buys enough
+    /// nodes (`search::exact_nodes`).
     pub exact_threshold: usize,
     pub max_memory_bytes: Option<u64>,
     pub seed: u64,
@@ -112,11 +115,15 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
         seed: s.seed,
         threads: rayon::current_num_threads(),
     };
+    probe::phase("local_search");
+    local_search(p, &mut period, &mut usage, &y, &tbar, s.seed);
+
     let mut method = "heuristic".to_string();
     let mut mip_status = None;
-    if n * tt <= s.exact_threshold {
-        probe::phase("exact_mip");
-        let (best, status, _) = exact_schedule(p, &period, &search)?;
+    probe::phase("exact_mip");
+    if n * tt <= s.exact_threshold
+        && let Some((best, status)) = exact_schedule(p, &period, &search)?
+    {
         mip_status = Some(status.as_str().to_string());
         if status == MipStatus::Infeasible {
             return Err(infeasible(p, &usage).unwrap_or_else(|| {
@@ -134,6 +141,7 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
                 (p.violation(&cand_usage), p.npv(&cand)),
             ) {
                 period = cand;
+                usage = cand_usage;
             }
         }
         method = if status == MipStatus::Optimal {
@@ -141,34 +149,22 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
         } else {
             "exact_node_limit".into()
         };
-    } else {
-        for pass in 0..20 {
-            probe::phase("single_moves");
-            let clock = Instant::now();
-            let moved = single_moves(p, &mut period, &mut usage);
-            let moves_s = clock.elapsed().as_secs_f64();
-            let after_moves = (p.npv(&period), p.violation(&usage));
-            probe::phase("window_repair");
-            let clock = Instant::now();
-            let repaired = window_sweep(p, &mut period, &mut usage, &tbar, &search)?;
-            probe::emit(
-                "improvement_pass",
-                &[
-                    ("pass", pass as f64),
-                    ("single_moves_s", moves_s),
-                    ("moved", f64::from(u8::from(moved))),
-                    ("npv_after_moves", after_moves.0),
-                    ("violation_after_moves", after_moves.1),
-                    ("window_sweep_s", clock.elapsed().as_secs_f64()),
-                    ("repaired", f64::from(u8::from(repaired))),
-                    ("npv", p.npv(&period)),
-                    ("violation", p.violation(&usage)),
-                ],
-            );
-            if !moved && !repaired {
-                break;
-            }
+    }
+    if method != "exact" {
+        probe::phase("window_repair");
+        let clock = Instant::now();
+        let mut windows = WindowRepair::new(p, &search);
+        while windows.sweep(p, &mut period, &mut usage, &tbar, &search)? {
+            cone_moves(p, &mut period, &mut usage);
         }
+        probe::emit(
+            "window_repair",
+            &[
+                ("seconds", clock.elapsed().as_secs_f64()),
+                ("npv", p.npv(&period)),
+                ("violation", p.violation(&usage)),
+            ],
+        );
     }
     if !p.precedence_feasible(&period) {
         return Err(SchedulingError::SolverError(

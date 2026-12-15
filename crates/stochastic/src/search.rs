@@ -1,8 +1,9 @@
 //! TopoSort rounding against the exact two-stage objective, and the streamed single-unit
-//! move search with seeded perturbations for instances above the exact threshold.
+//! move search from the rounded schedule and from seeded ones, for instances above the exact
+//! threshold.
 
 use minescheduling_core::search::better;
-use minescheduling_core::{Problem, Result, UNMINED, Xoshiro256PlusPlus, probe};
+use minescheduling_core::{Problem, Result, UNMINED, probe};
 
 use crate::eval::{Agg, PeriodEval, total};
 use crate::model::Model;
@@ -178,27 +179,33 @@ fn sweep(
     Ok(improved)
 }
 
-/// Sweeps until no single-unit move improves, then tries `perturbations` seeded kicks:
-/// a random mined unit moves one period later (out of the schedule after the last period),
-/// every successor that it would no longer precede by the arc's offset moves just late enough
-/// (or out), the sweeps run again, and the kick is kept only when the result beats the
-/// schedule before it.
+/// Sweeps of one descent. A sweep streams every realization, so the count is bounded.
+const MAX_SWEEPS: usize = 20;
+
+/// Relative gain of the objective below which a descent stops.
+const SWEEP_GAIN: f64 = 1e-5;
+
+/// Sweeps until single-unit moves stop paying, from `st` and then from each schedule of
+/// `kicks`. Returns the best result.
 pub(crate) fn improve(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
     p: &Problem,
     st: State,
-    perturbations: usize,
-    seed: u64,
+    kicks: &[Vec<i32>],
 ) -> Result<State> {
-    const MAX_SWEEPS: usize = 50;
     let descend = |mut st: State| -> Result<State> {
         let clock = std::time::Instant::now();
         let mut sweeps = 0;
         for _ in 0..MAX_SWEEPS {
             sweeps += 1;
+            let before = st.score();
             if !sweep(m, src, chunk_units, p, &mut st)? {
+                break;
+            }
+            let after = st.score();
+            if before.0 == after.0 && after.1 - before.1 <= SWEEP_GAIN * after.1.abs() {
                 break;
             }
         }
@@ -214,45 +221,13 @@ pub(crate) fn improve(
         Ok(st)
     };
     let mut best = descend(st)?;
-    for kick in 0..perturbations {
-        let mined: Vec<usize> = (0..m.n).filter(|&i| best.period[i] >= 0).collect();
-        if mined.is_empty() {
-            break;
-        }
-        let mut rng = Xoshiro256PlusPlus::stream(seed, kick as u64);
-        let i = mined[(rng.next_u64() % mined.len() as u64) as usize];
-        let mut period = best.period.clone();
-        let to = if period[i] + 1 < m.tt as i32 {
-            period[i] + 1
-        } else {
-            UNMINED
-        };
-        let mut stack = vec![i];
-        period[i] = to;
-        while let Some(u) = stack.pop() {
-            let pu = period[u];
-            for &j in p.graph.successors(u as u32) {
-                let j = j as usize;
-                let pj = period[j];
-                if pj < 0 {
-                    continue;
-                }
-                let need = if pu < 0 {
-                    m.tt as i32
-                } else {
-                    pu + p.arc_offset(j, u) as i32
-                };
-                if pj < need {
-                    period[j] = if need < m.tt as i32 { need } else { UNMINED };
-                    stack.push(j);
-                }
-            }
-        }
-        if m.mine_all && period.contains(&UNMINED) {
-            continue;
-        }
-        let agg = aggregate(m, src, chunk_units, &[&period])?.remove(0);
-        let cand = descend(State::new(m, period, agg))?;
+    let refs: Vec<&[i32]> = kicks
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|k| !(m.mine_all && k.contains(&UNMINED)))
+        .collect();
+    for (period, agg) in refs.iter().zip(aggregate(m, src, chunk_units, &refs)?) {
+        let cand = descend(State::new(m, period.to_vec(), agg))?;
         if better(best.score(), cand.score()) {
             best = cand;
         }

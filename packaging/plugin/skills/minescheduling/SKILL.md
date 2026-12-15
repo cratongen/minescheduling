@@ -129,7 +129,7 @@ Correct `minescheduling` code runs slowly when you feed a large model into a mon
 
 ### Keep exact thresholds and window caps bounded
 
-Branch and bound runs over the full problem whenever `N * T <= exact_threshold_block_periods` (or `exact_threshold_stope_periods` / `exact_threshold_unit_periods`). Raise that threshold only on small verification instances. On large models, leave the threshold and `max_window_free_vars` bounded so Bienstock-Zuckerberg + TopoSort + sliding window repair handle the scale.
+Branch and bound runs over the full problem whenever `N * T <= exact_threshold_block_periods` (or `exact_threshold_stope_periods` / `exact_threshold_unit_periods`). Raise that threshold only on small verification instances. On large models, leave the threshold and `max_window_free_vars` bounded so Bienstock-Zuckerberg, the rounding portfolio, and the local search handle the scale; window MIPs run only where they fit a work budget proportional to `N * T`.
 
 ### Filter open-pit models to the pit envelope
 

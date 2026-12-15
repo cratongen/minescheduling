@@ -4,9 +4,10 @@
 //!
 //! The engine solves the LP relaxation of the cumulative ("by") formulation with the
 //! Bienstock-Zuckerberg decomposition (maximum-closure pricing on the time-expanded
-//! precedence graph), rounds it with TopoSort thresholds, and repairs and improves the
-//! integer schedule with single-unit moves and k-period window branch-and-bound. Small
-//! instances go to the full branch-and-bound MIP. The precedence graph, pseudoflow,
+//! precedence graph), rounds it with TopoSort thresholds and list schedules in cone order, and
+//! improves the integer schedule with cone moves, seeded re-sequencing of short runs of
+//! periods, and k-period window branch-and-bound under a work budget. Small instances go to
+//! the full branch-and-bound MIP. The precedence graph, pseudoflow,
 //! simplex, and branch-and-bound solvers come from `mineplanning-solver`.
 
 pub mod balance;
@@ -19,6 +20,7 @@ pub mod probe;
 pub mod problem;
 pub mod schedule;
 pub mod search;
+mod sequence;
 pub mod toposort;
 
 pub use balance::{PeriodSummary, summarize_periods, verify_mass_and_metal_balance};

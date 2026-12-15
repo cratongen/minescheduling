@@ -1,6 +1,10 @@
-//! Expected extraction times and TopoSort threshold rounding (Chicoisne et al. 2012).
+//! Expected extraction times, TopoSort threshold rounding, and list scheduling
+//! (Chicoisne et al. 2012).
+
+use rayon::prelude::*;
 
 use crate::problem::{Problem, UNMINED};
+use crate::sequence::{Slab, rank_of};
 
 /// Projects cumulative fractions onto `[0, 1]`, makes them non-decreasing in time, zeroes them
 /// before each unit's earliest period, and enforces `y_{i,t} <= y_{j,t-offset}` on every arc. The LP
@@ -134,24 +138,120 @@ pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
     }
 }
 
-/// Best TopoSort schedule over the thresholds: least violation of the lower limits, then the
-/// highest NPV. Returns the schedule and its threshold.
+/// Largest cones, in periods of capacity, of the cone orders tried.
+const CONE_PERIODS: [f64; 5] = [0.25, 0.5, 0.75, 1.0, 1.5];
+
+/// Units each of them walks per unit. They are few, so they refresh their scores more often
+/// than the noisy orders.
+const FIXED_ORDER_WORK: u64 = 100;
+
+/// LP fraction at the horizon above which a list schedule may mine a unit.
+const LP_MINED: f64 = 1e-6;
+
+/// Units the LP mines, if only in part.
+pub fn lp_mined(p: &Problem, y: &[f64]) -> Vec<bool> {
+    let tt = p.t();
+    (0..p.n()).map(|i| y[i * tt + tt - 1] > LP_MINED).collect()
+}
+
+/// All periods as one slab of the units the LP mines.
+fn whole_slab<'a>(p: &'a Problem, y: &[f64]) -> Slab<'a> {
+    let mined = lp_mined(p, y);
+    let mut local = vec![0u32; p.n()];
+    let mut units = Vec::new();
+    for i in (0..p.n()).filter(|&i| mined[i]) {
+        local[i] = units.len() as u32;
+        units.push(i as u32);
+    }
+    Slab::new(p, units, &local, |u| mined[u as usize], 0, p.t())
+}
+
+/// The cone orders of a slab: alone, and as tie-break of the expected time.
+fn slab_orders(slab: &Slab, tbar: &[f64], rank: &[u32]) -> Vec<Vec<u32>> {
+    let budget = FIXED_ORDER_WORK * slab.units.len() as u64;
+    CONE_PERIODS
+        .par_iter()
+        .flat_map(|&periods| {
+            let (order, _) = slab.cone_order(periods, rank, |_| 1.0, budget);
+            let time = |u: u32| tbar[slab.units[u as usize] as usize];
+            let mut tied = order.clone();
+            tied.sort_by(|&a, &b| time(a).total_cmp(&time(b)));
+            [order, tied]
+        })
+        .collect()
+}
+
+/// Topological orders of the units the LP mines, built from cones that pay per unit of the
+/// rows of `p`: the fixed ones of the rounding portfolio, then `noisy` seeded ones.
+pub fn cone_orders(
+    p: &Problem,
+    y: &[f64],
+    tbar: &[f64],
+    noisy: usize,
+    seed: u64,
+) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let mut order = reverse_topological(p, tbar);
+    order.reverse();
+    let rank = rank_of(&order);
+    let slab = whole_slab(p, y);
+    let units = |order: Vec<u32>| order.iter().map(|&u| slab.units[u as usize]).collect();
+    let fixed = slab_orders(&slab, tbar, &rank);
+    let noisy: Vec<Vec<u32>> = (0..noisy as u64)
+        .into_par_iter()
+        .map(|k| slab.noisy_cone_order(&rank, seed, k).0)
+        .collect();
+    (
+        fixed.into_iter().map(units).collect(),
+        noisy.into_iter().map(units).collect(),
+    )
+}
+
+/// List schedules of the units the LP mines: by expected extraction time (Chicoisne et al.
+/// 2012, Algorithm 3), and by the cone orders.
+fn list_schedules(p: &Problem, y: &[f64], tbar: &[f64], rank: &[u32]) -> Vec<Vec<i32>> {
+    let slab = whole_slab(p, y);
+    let mut orders = vec![(0..slab.units.len() as u32).collect::<Vec<u32>>()];
+    orders[0].sort_unstable_by_key(|&u| rank[slab.units[u as usize] as usize]);
+    orders.extend(slab_orders(&slab, tbar, rank));
+    orders
+        .par_iter()
+        .filter_map(|order| slab.schedule(order))
+        .map(|part| {
+            let mut period = vec![UNMINED; p.n()];
+            for (&u, t) in slab.units.iter().zip(part) {
+                period[u as usize] = t;
+            }
+            period
+        })
+        .collect()
+}
+
+/// Best integer schedule of the rounding portfolio, the TopoSort thresholds and the list
+/// schedules: least violation of the limits, then the highest NPV, the first one on a tie.
+/// Returns the schedule and its threshold, 0 for a list schedule.
 pub fn toposort_round(p: &Problem, y: &[f64], tbar: &[f64], alphas: &[f64]) -> (Vec<i32>, f64) {
-    let reverse = reverse_topological(p, tbar);
-    let mut best: Option<(Vec<i32>, f64, f64, f64)> = None;
-    for &beta in alphas {
-        let mut period = threshold_round(p, y, beta);
-        repair_upper(p, &mut period, &reverse);
-        let viol = p.violation(&p.usage(&period));
-        let npv = p.npv(&period);
-        let better = match &best {
-            None => true,
-            Some((_, _, bv, bn)) => viol < bv - 1e-12 || (viol <= *bv && npv > *bn),
-        };
-        if better {
-            best = Some((period, beta, viol, npv));
+    let mut order = reverse_topological(p, tbar);
+    let mut tries: Vec<(Vec<i32>, f64)> = alphas
+        .par_iter()
+        .map(|&beta| {
+            let mut period = threshold_round(p, y, beta);
+            repair_upper(p, &mut period, &order);
+            (period, beta)
+        })
+        .collect();
+    order.reverse();
+    let lists = list_schedules(p, y, tbar, &rank_of(&order));
+    tries.extend(lists.into_iter().map(|period| (period, 0.0)));
+    let scores: Vec<(f64, f64)> = tries
+        .par_iter()
+        .map(|(period, _)| (p.violation(&p.usage(period)), p.npv(period)))
+        .collect();
+    let mut best = 0;
+    for k in 1..tries.len() {
+        let (b, s) = (scores[best], scores[k]);
+        if s.0 < b.0 - 1e-12 || (s.0 <= b.0 && s.1 > b.1) {
+            best = k;
         }
     }
-    let (period, beta, _, _) = best.expect("alpha_points is not empty");
-    (period, beta)
+    tries.swap_remove(best)
 }

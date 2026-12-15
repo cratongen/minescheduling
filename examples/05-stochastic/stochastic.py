@@ -208,8 +208,8 @@ print("truck hours per year without the fleet row:", before.row_quantity("fleet"
 print("truck hours per year with the fleet row:   ", sm.row_quantity("fleet")[:, 0].round(1))
 print(
     "mean yearly fall in truck hours, without and with:",
-    before.shortfall("fleet").mean(),
-    sm.shortfall("fleet").mean(),
+    before.shortfall("fleet").mean().round(1),
+    sm.shortfall("fleet").mean().round(1),
 )
 
 # The fleet row sums tonnes times hours per tonne over the blocks mined in each year. Its

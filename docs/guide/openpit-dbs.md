@@ -25,15 +25,23 @@ with `y_it <= y_jt` on every arc `(i, j)`, `y_i,t-1 <= y_it`, and
    stops when the bounds meet within `bz_rel_tol`. You get the upper bound as
    `lp_upper_bound`. A hard lower limit enters with a big-M shortfall penalty,
    so the LP stays feasible.
-3. TopoSort rounding mines block `i` in the first period where its LP
-   fraction reaches a threshold, tries every value of `alpha_points`, and
-   pushes successor cones later until the upper limits hold.
-4. When `N * T <= exact_threshold_block_periods`, branch and bound solves the
-   full binary problem from the rounded start (`method == "exact"`).
-   Otherwise single-block moves and sliding two-period window MIPs improve
-   the schedule (`method == "heuristic"`). Both use node limits, never a
-   clock, so the same seed gives the same schedule on any machine.
-5. A final check confirms precedence, raises `InfeasibleSchedule` for the
+3. Rounding keeps the best of two families. TopoSort mines block `i` in the
+   first period where its LP fraction reaches a threshold, tries every value
+   of `alpha_points`, and pushes successor cones later until the upper limits
+   hold. List schedules take the blocks the LP mines in one order and dig
+   each in the first period with room: by expected extraction time, and by
+   the cones that pay most per unit of capacity. They matter because the LP
+   often mines one large group of blocks in equal shares, and its fractions
+   then say nothing about the order inside the group.
+4. A local search moves blocks with the cones they need and digs short runs
+   of periods again in seeded orders. It keeps what raises the NPV.
+5. When `N * T <= exact_threshold_block_periods`, branch and bound solves the
+   full binary problem from that schedule (`method == "exact"`). Otherwise
+   sliding two-period window MIPs improve it (`method == "heuristic"`). Both
+   spend a work budget proportional to `N * T`, never a clock, so the same
+   seed gives the same schedule on any machine. When the budget cannot pay for
+   a useful search, the scheduler skips that MIP.
+6. A final check confirms precedence, raises `InfeasibleSchedule` for the
    worst violated row, and verifies mass and metal balance across periods and
    destinations.
 

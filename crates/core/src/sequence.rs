@@ -1,0 +1,441 @@
+//! List scheduling of the units of consecutive periods in an order built from cones.
+//!
+//! The LP relaxation often mines one large cell in equal shares over many periods, which gives
+//! all its units the same expected extraction time. The order inside the cell then decides the
+//! NPV, and an order by depth strips the whole pit bench by bench. [`Slab::cone_order`] instead
+//! digs, again and again, the valuable unit whose remaining predecessor cone is worth most
+//! per period of capacity it uses.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use mineplanning_core::rng::Xoshiro256PlusPlus;
+
+use crate::problem::{CAP_TOL, Problem, UNMINED};
+
+/// Units a cone order walks per unit of the slab, up to a constant factor.
+const CONE_WORK: u64 = 10;
+
+/// The units of periods `t0 .. t0 + k` (with the unmined candidates when `last`) and the arcs
+/// among them. Every predecessor outside the slab must be mined before `t0`.
+pub(crate) struct Slab<'a> {
+    p: &'a Problem,
+    pub units: Vec<u32>,
+    t0: usize,
+    k: usize,
+    /// The slab ends at the horizon, so its units may stay unmined.
+    last: bool,
+    pred_at: Vec<u32>,
+    preds: Vec<u32>,
+    succ_at: Vec<u32>,
+    succs: Vec<u32>,
+    /// Consumption of each unit over the mean limit of one period, per limited row.
+    share: Vec<f64>,
+    nr: usize,
+}
+
+struct Entry {
+    score: f64,
+    unit: u32,
+    version: u32,
+}
+
+impl Ord for Entry {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.score
+            .total_cmp(&o.score)
+            .then(o.unit.cmp(&self.unit))
+            .then(self.version.cmp(&o.version))
+    }
+}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+
+impl Eq for Entry {}
+
+/// Scratch of the cone walks of one `cone_order` call.
+struct Cones<'s, 'a> {
+    s: &'s Slab<'a>,
+    done: Vec<bool>,
+    stamp: Vec<u32>,
+    mark: u32,
+    cone: Vec<u32>,
+    used: Vec<f64>,
+    work: u64,
+}
+
+impl Cones<'_, '_> {
+    /// Walks the undug cone of `j` into `self.cone`: its value per period of digging, and the
+    /// periods. None when it needs more than `cap` periods.
+    fn eval(&mut self, j: u32, cap: f64) -> Option<(f64, f64)> {
+        let s = self.s;
+        self.cone.clear();
+        self.mark += 1;
+        self.stamp[j as usize] = self.mark;
+        self.cone.push(j);
+        self.used.fill(0.0);
+        let mut value = 0.0;
+        let mut head = 0;
+        while head < self.cone.len() {
+            let u = self.cone[head] as usize;
+            head += 1;
+            self.work += 1;
+            value += s.value(u);
+            for r in 0..s.nr {
+                self.used[r] += s.share[u * s.nr + r];
+                if self.used[r] > cap {
+                    return None;
+                }
+            }
+            for &q in s.predecessors(u) {
+                if !self.done[q as usize] && self.stamp[q as usize] != self.mark {
+                    self.stamp[q as usize] = self.mark;
+                    self.cone.push(q);
+                }
+            }
+        }
+        let periods = self.used.iter().copied().fold(1e-12, f64::max);
+        Some((value / periods, periods))
+    }
+}
+
+impl<'a> Slab<'a> {
+    /// `local[u]` is the index of unit `u` in `units`, and `inside(u)` tells slab units apart.
+    pub fn new(
+        p: &'a Problem,
+        units: Vec<u32>,
+        local: &[u32],
+        inside: impl Fn(u32) -> bool,
+        t0: usize,
+        k: usize,
+    ) -> Self {
+        let n = units.len();
+        let (mut pred_at, mut succ_at) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
+        let (mut preds, mut succs) = (Vec::new(), Vec::new());
+        pred_at.push(0);
+        succ_at.push(0);
+        for &u in &units {
+            let to_local = |&&j: &&u32| inside(j);
+            preds.extend(
+                p.graph
+                    .predecessors(u)
+                    .iter()
+                    .filter(to_local)
+                    .map(|&j| local[j as usize]),
+            );
+            succs.extend(
+                p.graph
+                    .successors(u)
+                    .iter()
+                    .filter(to_local)
+                    .map(|&j| local[j as usize]),
+            );
+            pred_at.push(preds.len() as u32);
+            succ_at.push(succs.len() as u32);
+        }
+        let limited: Vec<(usize, f64)> = p
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(r, row)| {
+                let finite = row.upper[t0..t0 + k].iter().filter(|u| u.is_finite());
+                let count = finite.clone().count();
+                (count > 0).then(|| (r, finite.sum::<f64>() / count as f64))
+            })
+            .collect();
+        let nr = limited.len().max(1);
+        let mut share = Vec::with_capacity(n * nr);
+        for &u in &units {
+            if limited.is_empty() {
+                share.push(1.0 / n as f64);
+            }
+            for &(r, cap) in &limited {
+                let q = p.rows[r].q[u as usize];
+                share.push(if q == 0.0 { 0.0 } else { q / cap });
+            }
+        }
+        Self {
+            p,
+            units,
+            t0,
+            k,
+            last: t0 + k == p.t(),
+            pred_at,
+            preds,
+            succ_at,
+            succs,
+            share,
+            nr,
+        }
+    }
+
+    fn value(&self, i: usize) -> f64 {
+        self.p.value[self.units[i] as usize]
+    }
+
+    fn predecessors(&self, i: usize) -> &[u32] {
+        &self.preds[self.pred_at[i] as usize..self.pred_at[i + 1] as usize]
+    }
+
+    fn successors(&self, i: usize) -> &[u32] {
+        &self.succs[self.succ_at[i] as usize..self.succ_at[i + 1] as usize]
+    }
+
+    /// A topological order of the slab (local ids), cone by cone. Cones that use more than
+    /// `max_periods` of capacity wait until no smaller one is left. `rank` is a topological rank
+    /// of all units: it orders each cone and the units no chosen cone contains. `jitter` scales
+    /// the score of each unit. `budget` bounds the units walked, up to a constant factor: it
+    /// sets how often the scores are refreshed and, when one pass over the cones costs more,
+    /// how many units each refresh samples. Returns the order and the units walked.
+    pub fn cone_order(
+        &self,
+        max_periods: f64,
+        rank: &[u32],
+        jitter: impl Fn(u32) -> f64,
+        budget: u64,
+    ) -> (Vec<u32>, u64) {
+        let n = self.units.len();
+        let mut c = Cones {
+            s: self,
+            done: vec![false; n],
+            stamp: vec![0; n],
+            mark: 0,
+            cone: Vec::new(),
+            used: vec![0.0; self.nr],
+            work: 0,
+        };
+        let total = (0..self.nr)
+            .map(|r| (0..n).map(|i| self.share[i * self.nr + r]).sum::<f64>())
+            .fold(0.0, f64::max);
+        let targets: Vec<u32> = (0..n as u32)
+            .filter(|&i| self.value(i as usize) > 0.0)
+            .collect();
+        let mut order = Vec::with_capacity(n);
+        let mut version = vec![0u32; n];
+        let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
+        let mut cap = max_periods;
+
+        // The cost of scoring every unit once, from an even sample.
+        let sample = targets.len().min(64);
+        for a in 0..sample {
+            c.eval(targets[a * targets.len() / sample], cap);
+        }
+        let mut refresh_cost = c.work * targets.len() as u64 / sample.max(1) as u64;
+        let stride = (4 * refresh_cost).div_ceil(budget.max(1)).max(1) as usize;
+
+        let mut phase = 0;
+        let mut dug = 0.0;
+        let mut refresh = !targets.is_empty();
+        while c.work <= 2 * budget {
+            if refresh {
+                refresh = false;
+                dug = 0.0;
+                heap.clear();
+                let before = c.work;
+                for &j in targets.iter().skip(phase % stride).step_by(stride) {
+                    if !c.done[j as usize]
+                        && let Some((score, _)) = c.eval(j, cap)
+                    {
+                        version[j as usize] += 1;
+                        heap.push(Entry {
+                            score: score * jitter(j),
+                            unit: j,
+                            version: version[j as usize],
+                        });
+                    }
+                }
+                phase += 1;
+                refresh_cost = c.work - before;
+            }
+            let Some(top) = heap.pop() else {
+                if targets.is_empty() || order.len() == n {
+                    break;
+                }
+                if phase % stride == 0 {
+                    if cap >= total {
+                        break;
+                    }
+                    cap *= 2.0;
+                }
+                refresh = true;
+                continue;
+            };
+            let j = top.unit as usize;
+            if c.done[j] || version[j] != top.version {
+                continue;
+            }
+            // Scores go stale as cones are dug, so the best one is walked again.
+            let Some((score, periods)) = c.eval(top.unit, cap) else {
+                continue;
+            };
+            let score = score * jitter(top.unit);
+            if score < top.score && heap.peek().is_some_and(|next| next.score > score) {
+                version[j] += 1;
+                heap.push(Entry {
+                    score,
+                    unit: top.unit,
+                    version: version[j],
+                });
+                continue;
+            }
+            let mut cone = std::mem::take(&mut c.cone);
+            cone.sort_unstable_by_key(|&u| rank[self.units[u as usize] as usize]);
+            for &u in &cone {
+                c.done[u as usize] = true;
+            }
+            order.extend_from_slice(&cone);
+            dug += periods;
+            // Spread the refreshes the budget still pays for over the rest of the dig.
+            let left = budget.saturating_sub(c.work);
+            if left > refresh_cost && dug * (left / refresh_cost.max(1)) as f64 >= total {
+                refresh = true;
+            } else {
+                let mut front: Vec<u32> = cone
+                    .iter()
+                    .flat_map(|&u| self.successors(u as usize))
+                    .copied()
+                    .filter(|&s| !c.done[s as usize] && self.value(s as usize) > 0.0)
+                    .collect();
+                front.sort_unstable();
+                front.dedup();
+                for s in front {
+                    if let Some((score, _)) = c.eval(s, cap) {
+                        version[s as usize] += 1;
+                        heap.push(Entry {
+                            score: score * jitter(s),
+                            unit: s,
+                            version: version[s as usize],
+                        });
+                    }
+                }
+            }
+            c.cone = cone;
+        }
+        let mut rest: Vec<u32> = (0..n as u32).filter(|&u| !c.done[u as usize]).collect();
+        rest.sort_unstable_by_key(|&u| rank[self.units[u as usize] as usize]);
+        order.extend(rest);
+        (order, c.work)
+    }
+
+    /// A cone order with seeded noise: cones of a tenth of a period to about one and a half,
+    /// and scores scaled by 0.5 to 1.5.
+    pub fn noisy_cone_order(&self, rank: &[u32], seed: u64, stream: u64) -> (Vec<u32>, u64) {
+        let mut rng = Xoshiro256PlusPlus::stream(seed, stream);
+        let mut unit = || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        let periods = 0.1 * 15f64.powf(unit());
+        let noise: Vec<f64> = self.units.iter().map(|_| 0.5 + unit()).collect();
+        let budget = CONE_WORK * self.units.len() as u64;
+        self.cone_order(periods, rank, |u| noise[u as usize], budget)
+    }
+
+    /// List scheduling (Chicoisne et al. 2012, Algorithm 3): in `order`, each unit takes the
+    /// first period from its predecessors' on with room under every upper limit. Then, in
+    /// reverse, units that cost money move to the last period their successors and the limits
+    /// allow, or out of the schedule when nothing needs them. None when a unit of a slab that
+    /// is not the last finds no period.
+    pub fn schedule(&self, order: &[u32]) -> Option<Vec<i32>> {
+        let (p, t0, k) = (self.p, self.t0, self.k);
+        let nr = p.rows.len();
+        let mut used = vec![0.0; nr * k];
+        let fits = |used: &[f64], i: usize, t: usize| {
+            p.rows.iter().enumerate().all(|(r, row)| {
+                let u = row.upper[t0 + t];
+                row.q[i] == 0.0 || used[r * k + t] + row.q[i] <= u + 0.5 * CAP_TOL * u.max(1.0)
+            })
+        };
+        let shift = |used: &mut [f64], i: usize, t: usize, sign: f64| {
+            for (r, row) in p.rows.iter().enumerate() {
+                used[r * k + t] += sign * row.q[i];
+            }
+        };
+        let mut period = vec![UNMINED; self.units.len()];
+        for &x in order {
+            let i = self.units[x as usize] as usize;
+            let mut t = p.earliest[i].saturating_sub(t0);
+            for &q in self.predecessors(x as usize) {
+                t = match period[q as usize] {
+                    UNMINED => k,
+                    q => t.max(q as usize),
+                };
+            }
+            while t < k && !fits(&used, i, t) {
+                t += 1;
+            }
+            if t < k {
+                period[x as usize] = t as i32;
+                shift(&mut used, i, t, 1.0);
+            } else if !self.last {
+                return None;
+            }
+        }
+        for &x in order.iter().rev() {
+            let (i, now) = (self.units[x as usize] as usize, period[x as usize]);
+            if now == UNMINED || p.value[i] > 0.0 {
+                continue;
+            }
+            let until = self
+                .successors(x as usize)
+                .iter()
+                .map(|&s| period[s as usize])
+                .filter(|&q| q != UNMINED)
+                .min();
+            shift(&mut used, i, now as usize, -1.0);
+            period[x as usize] = match until {
+                None if self.last => UNMINED,
+                _ => {
+                    let until = until.unwrap_or(k as i32 - 1) as usize;
+                    let t = (now as usize + 1..=until)
+                        .rev()
+                        .find(|&t| fits(&used, i, t))
+                        .unwrap_or(now as usize);
+                    shift(&mut used, i, t, 1.0);
+                    t as i32
+                }
+            };
+        }
+        for q in &mut period {
+            if *q != UNMINED {
+                *q += t0 as i32;
+            }
+        }
+        Some(period)
+    }
+
+    /// `(violation, NPV)` of the slab's periods with its units mined in `period`.
+    pub fn score(&self, period: &[i32]) -> (f64, f64) {
+        let (p, t0, k) = (self.p, self.t0, self.k);
+        let mut used = vec![0.0; p.rows.len() * k];
+        let mut npv = 0.0;
+        for (&u, &t) in self.units.iter().zip(period) {
+            if t != UNMINED {
+                npv += p.df(t) * p.value[u as usize];
+                for (r, row) in p.rows.iter().enumerate() {
+                    used[r * k + t as usize - t0] += row.q[u as usize];
+                }
+            }
+        }
+        let violation = (0..used.len())
+            .map(|a| p.row_violation(a / k, t0 + a % k, used[a]))
+            .sum();
+        (violation, npv)
+    }
+}
+
+/// Rank of every unit by `(expected time, depth, id)`, a topological order.
+pub(crate) fn rank_of(order: &[u32]) -> Vec<u32> {
+    let mut rank = vec![0; order.len()];
+    for (k, &u) in order.iter().enumerate() {
+        rank[u as usize] = k as u32;
+    }
+    rank
+}

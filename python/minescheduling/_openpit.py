@@ -66,10 +66,12 @@ def schedule_openpit_dbs(
 
     The LP relaxation of the cumulative ("by") formulation is solved by Bienstock-Zuckerberg
     decomposition with maximum-closure pricing, which gives a certified upper bound. The
-    fractional schedule is rounded by TopoSort thresholds, upper capacities are repaired by
-    pushing successor cones later, and the integer schedule is improved by single-block moves
-    and sliding window MIPs. When ``N * T <= exact_threshold_block_periods`` the full binary
-    problem is solved by branch and bound from the rounded start instead.
+    fractional schedule is rounded by TopoSort thresholds and by list schedules that dig the
+    best paying cones first, and the best one is improved by moves of blocks with their cones
+    and by seeded re-sequencing of short runs of periods. When
+    ``N * T <= exact_threshold_block_periods`` branch and bound then solves the full binary
+    problem; otherwise sliding window MIPs improve the schedule. Both spend a work budget
+    proportional to ``N * T`` and are skipped where it cannot pay for a useful search.
 
     Parameters
     ----------
@@ -103,9 +105,10 @@ def schedule_openpit_dbs(
     alpha_points
         TopoSort thresholds in (0, 1).
     window_periods, max_window_free_vars
-        Size of the window MIPs of the local search.
+        Size of the window MIPs. A window with more free binaries is skipped, or cut to this
+        many when it holds a violated limit.
     exact_threshold_block_periods
-        Solve the full binary problem when ``N * T`` is at most this.
+        Solve the full binary problem when ``N * T`` is at most this and the work budget allows.
     max_memory_bytes
         Memory budget. None uses 70% of the available RAM.
     seed

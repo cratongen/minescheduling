@@ -9,10 +9,14 @@ use mineplanning_solver::MipStatus;
 use minescheduling_core::bz::{BzSettings, TimeExpandedGraph};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::better;
-use minescheduling_core::toposort::{clean_fractions, threshold_round};
-use minescheduling_core::{
-    DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, UNMINED, probe,
+use minescheduling_core::toposort::{
+    clean_fractions, cone_orders, expected_extraction_time, threshold_round,
 };
+use minescheduling_core::{
+    DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, SideRow, UNMINED,
+    probe,
+};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::bz::{self, EtaBox};
@@ -33,7 +37,7 @@ pub struct StochasticSettings {
     /// Units x periods at or below which the extensive-form MIP runs.
     pub exact_threshold: usize,
     pub node_limit: u64,
-    /// Seeded kicks of the move search above the exact threshold.
+    /// Seeded cone orders the move search also starts from above the exact threshold.
     pub perturbations: usize,
     pub max_memory_bytes: Option<u64>,
     pub seed: u64,
@@ -808,7 +812,7 @@ pub(crate) fn schedule_with(
         m,
         ev,
         mut eta,
-        p,
+        mut p,
         resolved_penalties,
     } = prepare(
         source,
@@ -891,28 +895,43 @@ pub(crate) fn schedule_with(
         }
         Ok(())
     })?;
-    let order = expected_time_order(&y, tt, &topological_rank(n, arcs));
-    let mut rounded: Vec<Vec<i32>> = Vec::with_capacity(2 * settings.alpha_points.len());
-    let mut tags = Vec::with_capacity(rounded.capacity());
-    for &beta in &settings.alpha_points {
-        rounded.push(threshold_round(&p, &y, beta));
-        tags.push(beta);
-        let fill = fill_expected_tonnage(&y, tt, &tbar, &order, beta);
-        if p.precedence_feasible(&fill) {
-            rounded.push(fill);
-            tags.push(beta);
-        }
-    }
-    let refs: Vec<&[i32]> = rounded.iter().map(Vec::as_slice).collect();
-    let aggs = aggregate(&m, source, chunk, &refs)?;
+    // Cone orders dig what pays most, in expected value, per share of the LP's tonnage.
+    p.value = ev;
+    p.rows = vec![SideRow {
+        name: "lp_tonnage".into(),
+        upper: period_tonnage(&y, tt, &tbar),
+        lower: vec![0.0; tt],
+        q: tbar.clone(),
+    }];
+    let lp_time = expected_extraction_time(&y, tt);
+    let (mut orders, noisy) = cone_orders(&p, &y, &lp_time, settings.perturbations, settings.seed);
+    orders.push(expected_time_order(&y, tt, &topological_rank(n, arcs)));
+    let fills = |orders: &[Vec<u32>], beta: f64| -> Vec<Vec<i32>> {
+        orders
+            .par_iter()
+            .map(|order| fill_expected_tonnage(&y, tt, &tbar, order, beta))
+            .filter(|fill| p.precedence_feasible(fill))
+            .collect()
+    };
     let mut best: Option<(State, f64)> = None;
-    for ((period, agg), &beta) in rounded.into_iter().zip(aggs).zip(&tags) {
-        let st = State::new(&m, period, agg);
-        if best
-            .as_ref()
-            .is_none_or(|(b, _)| better(b.score(), st.score()))
-        {
-            best = Some((st, beta));
+    let mut last = None;
+    for &beta in &settings.alpha_points {
+        let mut rounded = vec![threshold_round(&p, &y, beta)];
+        // The sets mined at the thresholds are nested: the same count is the same set.
+        let mined = (0..n).filter(|&i| y[i * tt + tt - 1] >= beta).count();
+        if last.replace(mined) != Some(mined) {
+            rounded.extend(fills(&orders, beta));
+        }
+        let refs: Vec<&[i32]> = rounded.iter().map(Vec::as_slice).collect();
+        let aggs = aggregate(&m, source, chunk, &refs)?;
+        for (period, agg) in rounded.into_iter().zip(aggs) {
+            let st = State::new(&m, period, agg);
+            if best
+                .as_ref()
+                .is_none_or(|(b, _)| better(b.score(), st.score()))
+            {
+                best = Some((st, beta));
+            }
         }
     }
     let (mut state, beta) = best.expect("alpha_points is not empty");
@@ -925,8 +944,8 @@ pub(crate) fn schedule_with(
 
     let mut method = "heuristic".to_string();
     let mut mip_status = None;
-    if n * tt <= settings.exact_threshold {
-        let out = exact::solve(
+    if n * tt <= settings.exact_threshold
+        && let Some(out) = exact::solve(
             &m,
             source,
             chunk,
@@ -937,7 +956,8 @@ pub(crate) fn schedule_with(
             &state.per,
             settings.node_limit,
             settings.seed,
-        )?;
+        )?
+    {
         mip_status = Some(out.status.as_str().to_string());
         if out.status == MipStatus::Infeasible && state.score().0 == 0.0 {
             return Err(SchedulingError::SolverError(
@@ -957,26 +977,11 @@ pub(crate) fn schedule_with(
             method = "exact".into();
         } else {
             method = "exact_node_limit".into();
-            state = improve(
-                &m,
-                source,
-                chunk,
-                &p,
-                state,
-                settings.perturbations,
-                settings.seed,
-            )?;
         }
-    } else {
-        state = improve(
-            &m,
-            source,
-            chunk,
-            &p,
-            state,
-            settings.perturbations,
-            settings.seed,
-        )?;
+    }
+    if method != "exact" {
+        let kicks = fills(&noisy, beta);
+        state = improve(&m, source, chunk, &p, state, &kicks)?;
     }
     probe::emit("improve", &[("seconds", clock.elapsed().as_secs_f64())]);
     probe::phase("report");
@@ -1250,7 +1255,6 @@ fn report(
     let mut v_true = vec![0.0; s];
     let mut delta_v_bound = vec![0.0; s];
     if piles {
-        use rayon::prelude::*;
         // Each scenario's LP depends on that scenario alone, so the thread count does not matter.
         let plans = (0..s)
             .into_par_iter()
@@ -1456,16 +1460,28 @@ fn expected_time_order(y: &[f64], tt: usize, rank: &[u32]) -> Vec<u32> {
     order
 }
 
+/// Expected tonnes the LP mines in each period.
+fn period_tonnage(y: &[f64], tt: usize, tbar: &[f64]) -> Vec<f64> {
+    let mut cum = vec![0.0; tt];
+    for (y, tonnes) in y.chunks_exact(tt).zip(tbar) {
+        for t in 0..tt {
+            cum[t] += tonnes * y[t];
+        }
+    }
+    for t in (1..tt).rev() {
+        cum[t] -= cum[t - 1];
+    }
+    cum
+}
+
 /// Mines the units with `y_{i,T-1} >= beta` in `order`, each in the period where the midpoint
 /// of its expected tonnes falls on the LP's cumulative expected tonnage, scaled to the units
 /// mined.
 fn fill_expected_tonnage(y: &[f64], tt: usize, tbar: &[f64], order: &[u32], beta: f64) -> Vec<i32> {
     let n = tbar.len();
-    let mut cum = vec![0.0; tt];
-    for i in 0..n {
-        for t in 0..tt {
-            cum[t] += tbar[i] * y[i * tt + t];
-        }
+    let mut cum = period_tonnage(y, tt, tbar);
+    for t in 1..tt {
+        cum[t] += cum[t - 1];
     }
     let mined = |i: usize| y[i * tt + tt - 1] >= beta;
     let total: f64 = (0..n).filter(|&i| mined(i)).map(|i| tbar[i]).sum();

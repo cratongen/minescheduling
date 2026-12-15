@@ -211,6 +211,7 @@ class OpenPitScheduleResult:
 
     @property
     def toposort_threshold(self) -> float:
+        """The winning ``alpha_points`` threshold, 0 when a list schedule won the rounding."""
         return self._inner.toposort_threshold
 
     @property
