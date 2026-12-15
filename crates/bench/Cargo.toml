@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+mineplanning-solver.workspace = true
 minescheduling-core.workspace = true
 minescheduling-openpit.workspace = true
 minescheduling-underground.workspace = true

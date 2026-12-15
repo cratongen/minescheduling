@@ -1,9 +1,11 @@
 //! Integer improvement: single-unit moves, k-period window branch-and-bound repair, and the
 //! full branch-and-bound MIP for small instances.
 
+use mineplanning_solver::stats::{self, Counter};
 use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipSettings, MipStatus, Sense};
 
 use crate::error::Result;
+use crate::probe;
 use crate::problem::{Problem, UNMINED};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +61,8 @@ pub fn single_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> bool 
     let nr = p.rows.len();
     let mut any = false;
     loop {
+        let clock = std::time::Instant::now();
+        let mut accepted = 0u32;
         let mut improved = false;
         for &u in &p.order {
             let i = u as usize;
@@ -105,10 +109,18 @@ pub fn single_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> bool 
                     }
                     period[i] = to;
                     improved = true;
+                    accepted += 1;
                     break;
                 }
             }
         }
+        probe::emit(
+            "single_moves_pass",
+            &[
+                ("accepted", f64::from(accepted)),
+                ("seconds", clock.elapsed().as_secs_f64()),
+            ],
+        );
         if !improved {
             return any;
         }
@@ -301,6 +313,7 @@ fn solve_window(
         }
     }
     let mut free: Vec<usize> = (0..n).filter(|&i| cand[i]).collect();
+    let candidates = free.len();
     let cap = (s.max_window_free_vars / k).max(1);
     if free.len() > cap {
         // Keep the units whose expected extraction time sits closest to a period boundary.
@@ -391,9 +404,17 @@ fn solve_window(
         fixed,
     };
     let solver = BranchAndBoundSolver::new(mip_settings(s.seed, s.threads, Some(20_000)));
+    // Probe readings of the slack MIP: nodes, simplex iterations, seconds.
+    let clock = std::time::Instant::now();
+    let mut slack_mip = [0.0; 3];
     let slack_cap = if violated {
         let (mip, start) = w.build(true, false, None)?;
         let sol = solver.solve_with_start(&mip, Some(&start))?;
+        slack_mip = [
+            sol.report.nodes_explored as f64,
+            sol.report.lp_iterations as f64,
+            sol.report.solve_time_s,
+        ];
         match sol.report.incumbent {
             Some(v) => Some(-v + 1e-9),
             None => return Ok(None),
@@ -403,6 +424,32 @@ fn solve_window(
     };
     let (mip, start) = w.build(violated, true, slack_cap)?;
     let sol = solver.solve_with_start(&mip, Some(&start))?;
+    probe::emit(
+        "window",
+        &[
+            ("first_period", t0 as f64),
+            ("candidate_units", candidates as f64),
+            ("free_units", w.free.len() as f64),
+            ("seconds", clock.elapsed().as_secs_f64()),
+            ("mip_cols", mip.num_cols() as f64),
+            ("mip_rows", mip.num_rows() as f64),
+            ("mip_nonzeros", stats::get(Counter::ModelNonzeros) as f64),
+            ("presolved_cols", stats::get(Counter::PresolvedCols) as f64),
+            ("presolved_rows", stats::get(Counter::PresolvedRows) as f64),
+            ("slack_mip_nodes", slack_mip[0]),
+            ("slack_mip_lp_iterations", slack_mip[1]),
+            ("slack_mip_s", slack_mip[2]),
+            ("npv_mip_nodes", sol.report.nodes_explored as f64),
+            ("npv_mip_lp_iterations", sol.report.lp_iterations as f64),
+            ("npv_mip_s", sol.report.solve_time_s),
+            (
+                "npv_mip_node_limit",
+                f64::from(u8::from(sol.report.status == MipStatus::NodeLimit)),
+            ),
+            ("npv_mip_gap_rel", sol.report.gap_rel),
+            ("npv_mip_has_solution", f64::from(u8::from(sol.x.is_some()))),
+        ],
+    );
     Ok(sol.x.map(|x| w.decode(&x)))
 }
 
@@ -425,6 +472,17 @@ pub fn window_sweep(
             let cand_usage = p.usage(&cand);
             let old = (p.violation(usage), p.npv(period));
             let new = (p.violation(&cand_usage), p.npv(&cand));
+            probe::emit(
+                "window_result",
+                &[
+                    ("first_period", t0 as f64),
+                    ("npv_before", old.1),
+                    ("npv_candidate", new.1),
+                    ("violation_before", old.0),
+                    ("violation_candidate", new.0),
+                    ("accepted", f64::from(u8::from(better(old, new)))),
+                ],
+            );
             if better(old, new) {
                 *period = cand;
                 *usage = cand_usage;

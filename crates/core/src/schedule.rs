@@ -1,9 +1,12 @@
 //! The scheduling driver: BZ relaxation, TopoSort rounding, then the exact MIP for small
 //! instances or single-unit moves and window repair for large ones.
 
+use std::time::Instant;
+
 use crate::bz::{BzSettings, TimeExpandedGraph, solve_bz, time_expanded_size};
 use crate::error::{Result, SchedulingError, invalid};
 use crate::memory::ensure_budget;
+use crate::probe;
 use crate::problem::Problem;
 use crate::search::{SearchSettings, better, exact_schedule, single_moves, window_sweep};
 use crate::toposort::{clean_fractions, expected_extraction_time, toposort_round};
@@ -84,13 +87,25 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
     )?;
     let (n, tt) = (p.n(), p.t());
     let te = TimeExpandedGraph::build(p)?;
+    let clock = Instant::now();
     let bz = solve_bz(p, &te, &s.bz)?;
     drop(te);
+    probe::emit("bz", &[("seconds", clock.elapsed().as_secs_f64())]);
+    probe::phase("toposort_rounding");
+    let clock = Instant::now();
     let mut y = bz.y_lp.clone();
     clean_fractions(p, &mut y);
     let tbar = expected_extraction_time(&y, tt);
     let (mut period, beta) = toposort_round(p, &y, &tbar, &s.alpha_points);
     let mut usage = p.usage(&period);
+    probe::emit(
+        "toposort_rounding",
+        &[
+            ("seconds", clock.elapsed().as_secs_f64()),
+            ("npv", p.npv(&period)),
+            ("violation", p.violation(&usage)),
+        ],
+    );
     let search = SearchSettings {
         window_periods: s.window_periods,
         max_window_free_vars: s.max_window_free_vars,
@@ -100,6 +115,7 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
     let mut method = "heuristic".to_string();
     let mut mip_status = None;
     if n * tt <= s.exact_threshold {
+        probe::phase("exact_mip");
         let (best, status, _) = exact_schedule(p, &period, &search)?;
         mip_status = Some(status.as_str().to_string());
         if status == MipStatus::Infeasible {
@@ -126,9 +142,29 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
             "exact_node_limit".into()
         };
     } else {
-        for _ in 0..20 {
+        for pass in 0..20 {
+            probe::phase("single_moves");
+            let clock = Instant::now();
             let moved = single_moves(p, &mut period, &mut usage);
+            let moves_s = clock.elapsed().as_secs_f64();
+            let after_moves = (p.npv(&period), p.violation(&usage));
+            probe::phase("window_repair");
+            let clock = Instant::now();
             let repaired = window_sweep(p, &mut period, &mut usage, &tbar, &search)?;
+            probe::emit(
+                "improvement_pass",
+                &[
+                    ("pass", pass as f64),
+                    ("single_moves_s", moves_s),
+                    ("moved", f64::from(u8::from(moved))),
+                    ("npv_after_moves", after_moves.0),
+                    ("violation_after_moves", after_moves.1),
+                    ("window_sweep_s", clock.elapsed().as_secs_f64()),
+                    ("repaired", f64::from(u8::from(repaired))),
+                    ("npv", p.npv(&period)),
+                    ("violation", p.violation(&usage)),
+                ],
+            );
             if !moved && !repaired {
                 break;
             }

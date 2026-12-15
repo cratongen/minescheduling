@@ -2,7 +2,7 @@
 //! move search with seeded perturbations for instances above the exact threshold.
 
 use minescheduling_core::search::better;
-use minescheduling_core::{Problem, Result, UNMINED, Xoshiro256PlusPlus};
+use minescheduling_core::{Problem, Result, UNMINED, Xoshiro256PlusPlus, probe};
 
 use crate::eval::{Agg, PeriodEval, total};
 use crate::model::Model;
@@ -194,11 +194,23 @@ pub(crate) fn improve(
 ) -> Result<State> {
     const MAX_SWEEPS: usize = 50;
     let descend = |mut st: State| -> Result<State> {
+        let clock = std::time::Instant::now();
+        let mut sweeps = 0;
         for _ in 0..MAX_SWEEPS {
+            sweeps += 1;
             if !sweep(m, src, chunk_units, p, &mut st)? {
                 break;
             }
         }
+        probe::emit(
+            "descent",
+            &[
+                ("sweeps", f64::from(sweeps)),
+                ("seconds", clock.elapsed().as_secs_f64()),
+                ("violation", st.score().0),
+                ("objective", st.score().1),
+            ],
+        );
         Ok(st)
     };
     let mut best = descend(st)?;

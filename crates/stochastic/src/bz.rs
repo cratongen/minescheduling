@@ -24,14 +24,16 @@
 //! rounding residual of its reduced cost.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use mineplanning_solver::pseudoflow::run_workspace;
+use mineplanning_solver::stats::{self, Counter};
 use mineplanning_solver::{
     LpModel, LpStatus, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
 };
 use minescheduling_core::bz::{BzSettings, TimeExpandedGraph};
 use minescheduling_core::memory::ensure_budget;
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::{Result, SchedulingError, probe};
 use rayon::prelude::*;
 
 use crate::model::Model;
@@ -482,6 +484,8 @@ pub(crate) fn solve(
     let mut converged = false;
     loop {
         iterations += 1;
+        probe::phase("bz_master_aggregate");
+        let clock = Instant::now();
         let ncells = cell_t.len();
         ensure_budget(
             (ncells * (s * (1 + 2 * nr) + nks) * 8 + ncells * 64) as u64,
@@ -526,6 +530,8 @@ pub(crate) fn solve(
             }
             Ok(())
         })?;
+        let aggregate_s = clock.elapsed().as_secs_f64();
+        let clock = Instant::now();
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         for u in 0..nv {
             for &v in te.graph.predecessors(u as u32) {
@@ -537,6 +543,10 @@ pub(crate) fn solve(
         }
         pairs.sort_unstable();
         pairs.dedup();
+        let pairs_s = clock.elapsed().as_secs_f64();
+        probe::phase("bz_master_simplex");
+        let before = [Counter::LpNs, Counter::LpIterations].map(stats::get);
+        let clock = Instant::now();
         let (master, idx) = solve_master(
             m,
             &pairs,
@@ -548,6 +558,10 @@ pub(crate) fn solve(
             rel.map(|r| (r, ce.as_slice())),
         )?;
         drop((cv, ca, cb, ce));
+        let master_s = clock.elapsed().as_secs_f64();
+        let simplex = [Counter::LpNs, Counter::LpIterations].map(stats::get);
+        probe::phase("bz_pricing");
+        let clock = Instant::now();
         lb = if master.feasible {
             master.objective
         } else {
@@ -647,10 +661,12 @@ pub(crate) fn solve(
                 }
             }
         }
+        let weights_s = clock.elapsed().as_secs_f64();
+        let clock = Instant::now();
         let mut ws = PseudoflowWorkspace::new(&te.graph, &wn)?;
         // A tighter tie threshold than the solver default keeps the bound certified.
         ws.tie_threshold = 1e-12 * max_abs;
-        run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+        let record = run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
         let mask = ws.closure_mask(&te.graph);
         if forced > 0 {
             let inside = te
@@ -669,6 +685,26 @@ pub(crate) fn solve(
         // Every excluded strong root holds at most the tie threshold of excess.
         bound += nv as f64 * ws.tie_threshold;
         ub = ub.min(bound);
+        probe::emit(
+            "bz_iteration",
+            &[
+                ("iteration", iterations as f64),
+                ("cells", ncells as f64),
+                ("master_pair_rows", pairs.len() as f64),
+                ("master_aggregate_s", aggregate_s),
+                ("master_pairs_s", pairs_s),
+                ("master_build_and_simplex_s", master_s),
+                ("master_simplex_s", (simplex[0] - before[0]) as f64 * 1e-9),
+                ("master_simplex_iterations", (simplex[1] - before[1]) as f64),
+                ("pricing_weights_s", weights_s),
+                ("pricing_pseudoflow_s", clock.elapsed().as_secs_f64()),
+                ("pseudoflow_run_s", record.solve_time_s),
+                ("pseudoflow_mergers", record.mergers as f64),
+                ("lower_bound", lb),
+                ("pricing_bound", bound),
+                ("upper_bound", ub),
+            ],
+        );
         let gap = (ub - lb) / ub.abs().max(1.0);
         if gap <= settings.rel_tol {
             converged = true;

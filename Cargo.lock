@@ -266,6 +266,7 @@ name = "minescheduling-bench"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "mineplanning-solver",
  "minescheduling-core",
  "minescheduling-openpit",
  "minescheduling-shortterm",

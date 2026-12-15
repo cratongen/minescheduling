@@ -14,13 +14,16 @@
 //! bounds meet.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use mineplanning_solver::pseudoflow::run_workspace;
+use mineplanning_solver::stats::{self, Counter};
 use mineplanning_solver::{
     LpModel, LpStatus, PrecedenceGraph, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
 };
 
 use crate::error::{Result, SchedulingError, invalid};
+use crate::probe;
 use crate::problem::Problem;
 
 const NONE: u32 = u32::MAX;
@@ -81,6 +84,8 @@ pub fn time_expanded_size(p: &Problem) -> (u64, u64) {
 
 impl TimeExpandedGraph {
     pub fn build(p: &Problem) -> Result<Self> {
+        probe::phase("time_expanded_graph");
+        let clock = Instant::now();
         let (n, tt) = (p.n(), p.t());
         if n * tt > u32::MAX as usize - 1 {
             return Err(invalid(format!(
@@ -108,7 +113,17 @@ impl TimeExpandedGraph {
                 }
             }
         }
+        let arcs_s = clock.elapsed().as_secs_f64();
         let graph = PrecedenceGraph::from_arcs(gid.len() as u32, arcs)?;
+        probe::emit(
+            "time_expanded_graph",
+            &[
+                ("seconds", clock.elapsed().as_secs_f64()),
+                ("arc_list_s", arcs_s),
+                ("nodes", gid.len() as f64),
+                ("arcs", graph.n_arcs() as f64),
+            ],
+        );
         Ok(Self {
             num_blocks: n,
             num_periods: tt,
@@ -131,6 +146,9 @@ struct Master {
     objective: f64,
     mu: Vec<f64>,
     nu: Vec<f64>,
+    /// Probe readings: seconds of the pair scan, of the rest of the build and of the simplex,
+    /// pairs before and after the dedup, then the size of the LP and its pivots.
+    timing: [f64; 10],
 }
 
 struct Rows {
@@ -187,6 +205,7 @@ fn solve_master(
     cell: &[u32],
     ncells: usize,
 ) -> Result<Master> {
+    let clock = Instant::now();
     let tt = p.t();
     let nr = p.rows.len();
     let nv = te.gid.len();
@@ -199,8 +218,10 @@ fn solve_master(
             }
         }
     }
+    let raw_pairs = pairs.len();
     pairs.sort_unstable();
     pairs.dedup();
+    let pairs_s = clock.elapsed().as_secs_f64();
     let nup = rows.upper.len();
     let nside = nup + rows.lower.len();
     let mut obj = vec![0.0; ncells];
@@ -261,7 +282,25 @@ fn solve_master(
     for (s, low) in rows.lower.iter().enumerate() {
         lp.add_col_with(low.penalty, 0.0, low.bound, &[(np + nup + s, 1.0)])?;
     }
+    let build_s = clock.elapsed().as_secs_f64() - pairs_s;
+    probe::phase("bz_master_simplex");
+    let refactorizations = stats::get(Counter::LpRefactorizations);
+    let clock = Instant::now();
     let sol = SimplexSolver::default().solve(&lp)?;
+    let timing = [
+        pairs_s,
+        build_s,
+        clock.elapsed().as_secs_f64(),
+        raw_pairs as f64,
+        np as f64,
+        lp.num_rows() as f64,
+        lp.num_cols() as f64,
+        (0..lp.num_cols())
+            .map(|j| lp.column(j).len())
+            .sum::<usize>() as f64,
+        sol.iterations as f64,
+        (stats::get(Counter::LpRefactorizations) - refactorizations) as f64,
+    ];
     if sol.status != LpStatus::Optimal {
         return Err(SchedulingError::SolverError(format!(
             "the Bienstock-Zuckerberg master LP ended {}",
@@ -282,6 +321,7 @@ fn solve_master(
         objective: sol.objective - penalty_const,
         mu,
         nu,
+        timing,
     })
 }
 
@@ -330,6 +370,7 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
     let mut y_nodes = vec![0.0; nv];
     let mut iterations = 0;
     let mut w = vec![0.0; nv];
+    let mut split_s = 0.0;
     loop {
         iterations += 1;
         let master = if nv == 0 {
@@ -338,10 +379,14 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
                 objective: 0.0,
                 mu: vec![0.0; nr * tt],
                 nu: vec![0.0; nr * tt],
+                timing: [0.0; 10],
             }
         } else {
+            probe::phase("bz_master_build");
             solve_master(p, te, &rows, &c, &cell, ncells)?
         };
+        probe::phase("bz_pricing");
+        let clock = Instant::now();
         lb = master.objective;
         for u in 0..nv {
             y_nodes[u] = master.alpha[cell[u] as usize];
@@ -378,14 +423,22 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             let nu = master.nu[low.r * tt + low.t];
             bound += (low.penalty - nu).max(0.0) * low.bound - low.penalty * low.bound;
         }
+        let weights_s = clock.elapsed().as_secs_f64();
+        let clock = Instant::now();
+        let mut pseudoflow = [0.0; 4];
         let mask = if nv == 0 {
             Vec::new()
         } else {
             let mut ws = PseudoflowWorkspace::new(&te.graph, &w)?;
             // A tighter tie threshold than the solver default keeps the bound certified.
             ws.tie_threshold = 1e-12 * max_abs;
-            run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+            pseudoflow[0] = clock.elapsed().as_secs_f64();
+            let record = run_workspace(&te.graph, &mut ws, SelectionRule::LowestLabel, false)?;
+            pseudoflow[1] = record.solve_time_s;
+            pseudoflow[2] = record.mergers as f64;
+            let clock = Instant::now();
             let mask = ws.closure_mask(&te.graph);
+            pseudoflow[3] = clock.elapsed().as_secs_f64();
             bound += ws.closure_weight(&mask);
             // Every excluded strong root holds at most the tie threshold of excess.
             bound += nv as f64 * ws.tie_threshold;
@@ -395,11 +448,52 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             ub = bound;
             best_mu.clone_from(&master.mu);
         }
+        let [
+            pairs_s,
+            build_s,
+            simplex_s,
+            raw_pairs,
+            pair_rows,
+            lp_rows,
+            lp_cols,
+            lp_nonzeros,
+            pivots,
+            refactorizations,
+        ] = master.timing;
+        probe::emit(
+            "bz_iteration",
+            &[
+                ("iteration", iterations as f64),
+                ("cells", ncells as f64),
+                ("previous_split_s", split_s),
+                ("master_pairs_scanned", raw_pairs),
+                ("master_pair_rows", pair_rows),
+                ("master_rows", lp_rows),
+                ("master_cols", lp_cols),
+                ("master_nonzeros", lp_nonzeros),
+                ("master_pairs_s", pairs_s),
+                ("master_build_s", build_s),
+                ("master_simplex_s", simplex_s),
+                ("master_simplex_iterations", pivots),
+                ("master_refactorizations", refactorizations),
+                ("pricing_weights_s", weights_s),
+                ("pricing_pseudoflow_s", clock.elapsed().as_secs_f64()),
+                ("pseudoflow_init_s", pseudoflow[0]),
+                ("pseudoflow_run_s", pseudoflow[1]),
+                ("pseudoflow_mergers", pseudoflow[2]),
+                ("closure_mask_s", pseudoflow[3]),
+                ("closure_nodes", mask.iter().filter(|&&k| k).count() as f64),
+                ("lower_bound", lb),
+                ("pricing_bound", bound),
+                ("upper_bound", ub),
+            ],
+        );
         let gap = (ub - lb) / ub.abs().max(1.0);
         if gap <= settings.rel_tol || iterations >= settings.max_iters {
             break;
         }
         // Split every cell the closure cuts.
+        let clock = Instant::now();
         let mut inside = vec![0u32; ncells];
         let mut size = vec![0u32; ncells];
         for u in 0..nv {
@@ -426,6 +520,7 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
             }
         }
         ncells += split;
+        split_s = clock.elapsed().as_secs_f64();
     }
     let mut y_lp = vec![0.0; n * tt];
     for u in 0..nv {

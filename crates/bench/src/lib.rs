@@ -176,7 +176,7 @@ fn pit_dataset(m: &PitModel) -> String {
 }
 
 /// The PCPSP the DBS engine solves, built from the same inputs.
-fn pit_problem(m: &PitModel) -> Result<Problem> {
+pub fn pit_problem(m: &PitModel) -> Result<Problem> {
     let n = m.blocks.tonnes.len();
     let econ = evaluate_blocks(&m.dests, &m.blocks.tonnes, &m.blocks.attributes)?;
     let rows = capacity_rows(
@@ -187,9 +187,13 @@ fn pit_problem(m: &PitModel) -> Result<Problem> {
         &m.blocks.attributes,
         m.horizon.num_periods(),
     )?;
-    let nz = m.count[2];
-    let bench = (0..n)
-        .map(|i| (nz - 1 - i / (m.count[0] * m.count[1])) as i64)
+    // Benches count down from the top; block centres sit at 10 iz + 5.
+    let nz = m.count[2] as i64;
+    let bench = m
+        .blocks
+        .coords
+        .iter()
+        .map(|c| nz - 1 - (c[2] / 10.0) as i64)
         .collect();
     Problem::new(
         PrecedenceGraph::from_arcs(n as u32, m.arcs.clone())?,

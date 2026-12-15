@@ -15,6 +15,7 @@ pub mod economics;
 pub mod error;
 pub mod horizon;
 pub mod memory;
+pub mod probe;
 pub mod problem;
 pub mod schedule;
 pub mod search;

@@ -2,6 +2,7 @@
 //! exact MIP or the move search, and the per-period, per-scenario report.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use mineplanning_core::NeumaierSum;
 use mineplanning_solver::MipStatus;
@@ -10,7 +11,7 @@ use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::better;
 use minescheduling_core::toposort::{clean_fractions, threshold_round};
 use minescheduling_core::{
-    DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, UNMINED,
+    DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, UNMINED, probe,
 };
 use serde::{Deserialize, Serialize};
 
@@ -801,6 +802,8 @@ pub(crate) fn schedule_with(
         Some(sub) => sub,
         None => source,
     };
+    probe::phase("prepare");
+    let clock = Instant::now();
     let Prepared {
         m,
         ev,
@@ -847,7 +850,9 @@ pub(crate) fn schedule_with(
         stockpile::widen_eta(&m, &rel, &mut eta.lo, &mut eta.hi);
         Some(rel)
     };
+    probe::emit("prepare", &[("seconds", clock.elapsed().as_secs_f64())]);
     let te = TimeExpandedGraph::build(&p)?;
+    let clock = Instant::now();
     let bz = bz::solve(
         &m,
         source,
@@ -861,6 +866,9 @@ pub(crate) fn schedule_with(
     )?;
     drop(rel);
     drop(te);
+    probe::emit("bz", &[("seconds", clock.elapsed().as_secs_f64())]);
+    probe::phase("toposort_rounding");
+    let clock = Instant::now();
     let mut y = bz.y_lp.clone();
     if m.mine_all {
         // The master holds these at 1; remove the simplex round-off before rounding.
@@ -908,6 +916,12 @@ pub(crate) fn schedule_with(
         }
     }
     let (mut state, beta) = best.expect("alpha_points is not empty");
+    probe::emit(
+        "toposort_rounding",
+        &[("seconds", clock.elapsed().as_secs_f64())],
+    );
+    probe::phase("improve");
+    let clock = Instant::now();
 
     let mut method = "heuristic".to_string();
     let mut mip_status = None;
@@ -964,6 +978,8 @@ pub(crate) fn schedule_with(
             settings.seed,
         )?;
     }
+    probe::emit("improve", &[("seconds", clock.elapsed().as_secs_f64())]);
+    probe::phase("report");
     if !p.precedence_feasible(&state.period) {
         return Err(SchedulingError::SolverError(
             "the integer schedule breaks precedence".into(),
