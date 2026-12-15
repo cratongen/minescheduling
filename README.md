@@ -282,7 +282,7 @@ worked example, and the runnable acceptance check below.
   decomposition, started activities must finish inside the horizon and mined
   stopes must be filled inside it, `backfill_cost` is a total per stope, and
   the function adds `node_limit`, `alpha_points`, and `max_memory_bytes`.
-  Performance not measured.
+  Performance: the `underground_activities` row of the Performance section.
 
 ### M3: Open-pit dynamic cut-off policy, grade-binned stockpiles, and blending
 
@@ -312,7 +312,8 @@ worked example, and the runnable acceptance check below.
   cut-off outputs are per reserve step, `cutoff_grid` is dropped because the
   candidate cut-offs are exact, `routing_fractions` has shape (N, S), and the
   function adds `period`, `alpha_points`, `max_memory_bytes`, and
-  `v_mix_upper_bound`. Performance not measured.
+  `v_mix_upper_bound`. Performance: the `stockpile_blending` row of the Performance
+  section.
 
 ### M4: Underground strategic period scheduling of stopes and levels
 
@@ -341,7 +342,8 @@ worked example, and the runnable acceptance check below.
   `stope_period` and `fill_period` replace the start and finish periods, routing
   fractions have shape (M, S), the brute-force instance has 6 stopes over 4 periods,
   and the function adds `destination_limits`, `alpha_points`, `node_limit`, and
-  `max_memory_bytes`. Performance not measured.
+  `max_memory_bytes`. Performance: the `underground_strategic` row of the Performance
+  section.
 
 ### M5: Two-stage stochastic production scheduling (open pit and underground)
 
@@ -376,7 +378,8 @@ worked example, and the runnable acceptance check below.
   section 9: explicit second-stage columns in the master, elastic CVaR floors in the
   master, move search with seeded kicks instead of window MIPs, no `hard` rows, no
   stockpiles or lagged underground precedence, and the added `domain_destinations`,
-  `node_limit`, `perturbations`, and `bz_max_iters`. Performance not measured.
+  `node_limit`, `perturbations`, and `bz_max_iters`. Performance: the `stochastic` row of
+  the Performance section.
 
 ### M6: Short-term scheduling, period reports, and matplotlib plots
 
@@ -412,7 +415,8 @@ worked example, and the runnable acceptance check below.
   bit-identical results across thread counts. Departures recorded in design section 9:
   one exact LP or MIP instead of BZ with window repair, no short-term stockpiles or
   bench pacing, added `arc_lag_buckets`, `node_limit`, and `max_memory_bytes`, and
-  examples built on hand-made protocol objects. Performance not measured.
+  examples built on hand-made protocol objects. Performance: the `shortterm` row of the
+  Performance section.
 
 ## Decisions
 
@@ -465,19 +469,51 @@ sub-blocks. Implementation may start from M1 once the solver crates exist in
 
 ## Performance
 
-Performance is not measured. The workloads below are design targets; every number
-reported for `minescheduling` will come from a benchmark run on the same machine and in
-the same session using `criterion` (Rust) and interleaved rounds reporting medians and
-machine load (Python).
+`mise run bench` runs the `criterion` benches in `crates/bench` on seeded synthetic models,
+one per row below. Each workload is built and checked once (precedence, capacities, mass
+and metal balance, the LP bound), then timed in flat sampling mode, 10 samples per round.
+Rounds interleave the workloads, and `MS_BENCH_ROUNDS` sets their count (default 3). An
+argument keeps the workloads whose name contains it: `mise run bench stochastic`. The
+harness prints the machine and the CPU load before each round and after the last. The
+`minescheduling` column gives the median of the round medians and, in brackets, the lowest
+and highest round median.
 
-| Workload (design target) | Dataset | `minescheduling` | Baseline |
-|---|---|---|---|
-| Strategic open-pit DBS LP relaxation (BZ) | 200k blocks, 15 periods, 3 capacities | not measured | not measured |
-| TopoSort rounding + 2-period window repair | 200k blocks, 15 periods | not measured | not measured |
-| Underground activity & stope schedule | 2,500 activities, 500 stopes, 24 periods | not measured | not measured |
-| Grade-binned stockpile & blending LP | 100k blocks, 4 bins, 10 periods | not measured | not measured |
-| Two-stage stochastic schedule | 100k blocks, 50 realizations, 10 periods | not measured | not measured |
-| Short-term polygon schedule | 2,000 polygons, 12 weekly periods | not measured | not measured |
+Test machine and run (2026-12-14): Intel Core Ultra 9 275HX (24 cores), 128 GB RAM,
+Windows 11 Business 10.0.26200, Rust 1.97.1 (`x86_64-pc-windows-gnullvm`), `cargo bench`
+release profile, 3 rounds, `RAYON_NUM_THREADS` unset. CPU load
+(`Win32_Processor.LoadPercentage`), sampled every 60 s from the fifth minute of the run to
+its end, had a median of 8 % and ranged from 1 to 71 %; other processes on the
+machine were not stopped. Every workload ran 1.6 to 2.3 times as long in round 1 as in
+rounds 2 and 3 (the BZ relaxation took 14.1 s, then 8.5 s and 6.8 s); the cause of that
+spread is not measured. No external baseline was run.
+
+| Workload | Design target | Benchmarked dataset | `minescheduling` | Baseline |
+|---|---|---|---|---|
+| Strategic open-pit DBS LP relaxation (BZ), `openpit_bz_lp` | 200k blocks, 15 periods, 3 capacities | $30 \times 30 \times 15$ blocks (13,500), 108,416 cone arcs, 15 periods, 3 capacities; 6 BZ iterations | 8.35 s [6.52 s to 14.09 s] | not measured |
+| DBS end to end: BZ, TopoSort rounding, 2-period window repair, `openpit_dbs_window_repair` | 200k blocks, 15 periods | $6 \times 6 \times 5$ blocks (180), 1,024 arcs, 10 periods, 3 capacities; gap 12.7 % | 6.36 s [6.17 s to 13.18 s] | not measured |
+| Underground activity & stope schedule, `underground_activities` | 2,500 activities, 500 stopes, 24 periods | 5 levels, 50 stopes, 240 activities, 324 arcs, 12 monthly periods | 5.89 s [5.64 s to 13.04 s] | not measured |
+| Underground strategic stope schedule, `underground_strategic` | 500 stopes, 24 periods | 2 levels, 20 stopes, 24 monthly periods (exact MIP) | 3.21 s [3.13 s to 7.18 s] | not measured |
+| Grade-binned stockpile & blending LP, `stockpile_blending` | 100k blocks, 4 bins, 10 periods | $20 \times 20 \times 10$ blocks (4,000) on a fixed bench-by-bench sequence, 10 periods, 4 bins, soft mill head-grade floor | 5.59 s [5.54 s to 12.64 s] | not measured |
+| Two-stage stochastic schedule, `stochastic` | 100k blocks, 50 realizations, 10 periods | $40 \times 40 \times 10$ blocks (16,000), 125,316 arcs, 50 realizations, 10 periods | 6.94 s [6.87 s to 11.28 s] | not measured |
+| Short-term polygon schedule, `shortterm` | 2,000 polygons, 12 weekly periods | 2,000 polygons on 4 benches, 12 weekly buckets in 4 months, LP | 10.02 s [9.68 s to 17.56 s] | not measured |
+
+Only the short-term row runs at its design target; the other design targets are not
+measured. Single probe runs made while sizing the benches show how far they are. Each was
+one run of a release build with several probes running at once, so read them as rough
+lower bounds, not benchmark results:
+
+- BZ relaxation on $100 \times 100 \times 20$ blocks (200k) over 15 periods: not finished
+  after 48 min.
+- DBS window repair: 600 blocks over 10 periods took 238 s; 1,800 blocks over 10 periods
+  did not finish in 7 min.
+- Underground activities: 96 activities over 24 periods took 185 s; 2,500 activities and
+  500 stopes over 24 periods did not finish in 15 min.
+- Underground strategic: 30 stopes over 24 periods took 78 s; 500 stopes over 24 periods
+  did not finish in 15 min.
+- Stockpile LP on a fixed sequence: 9,000 blocks over 10 periods took 131 s; 25,000 and
+  100,000 blocks did not finish in 15 min.
+- Two-stage stochastic schedule at its full target (100k blocks, 50 realizations, 10
+  periods): 358 s.
 
 ## License
 

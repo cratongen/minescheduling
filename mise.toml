@@ -38,6 +38,10 @@ run = [
   "uv run --no-sync ruff format --check python examples",
 ]
 
+[tasks.bench]
+description = "criterion scale benches on seeded synthetic models (crates/bench), one per row of the README performance table; a plain argument keeps the workloads whose name contains it, and MS_BENCH_ROUNDS sets the interleaved rounds (default 3)"
+run = "cargo bench -p minescheduling-bench --bench scale"
+
 [tasks.verify]
 # Sequential, so lint and test never compile at the same time.
 run = ["mise run lint", "mise run test"]
