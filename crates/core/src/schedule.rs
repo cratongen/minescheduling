@@ -11,7 +11,7 @@ use crate::problem::Problem;
 use crate::search::{
     SearchSettings, WindowRepair, better, cone_moves, exact_schedule, local_search,
 };
-use crate::toposort::{clean_fractions, expected_extraction_time, toposort_round};
+use crate::toposort::{candidate_bytes, clean_fractions, expected_extraction_time, toposort_round};
 use mineplanning_solver::MipStatus;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,11 +58,13 @@ pub struct UnitSchedule {
     pub toposort_threshold: f64,
 }
 
-/// Peak working set of one schedule, in bytes: time-expanded pseudoflow nodes and arcs,
-/// master cells, and the fraction arrays.
-pub fn estimate_bytes(p: &Problem) -> u64 {
+/// Peak working set of one schedule rounded at `thresholds` thresholds, in bytes: the fraction
+/// arrays, and the larger of the relaxation (time-expanded pseudoflow nodes and arcs, master
+/// cells), which is freed before rounding, and the candidate schedules of the integer phase.
+pub fn estimate_bytes(p: &Problem, thresholds: usize) -> u64 {
     let (nodes, arcs) = time_expanded_size(p);
-    nodes * 160 + arcs * 48 + (p.n() * p.t()) as u64 * 24
+    let relaxation = nodes * 160 + arcs * 48;
+    relaxation.max(candidate_bytes(p, thresholds)) + (p.n() * p.t()) as u64 * 24
 }
 
 pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
@@ -84,7 +86,7 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
         ));
     }
     ensure_budget(
-        estimate_bytes(p),
+        estimate_bytes(p, s.alpha_points.len()),
         s.max_memory_bytes,
         "the time-expanded schedule",
     )?;

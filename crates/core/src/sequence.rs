@@ -339,11 +339,13 @@ impl<'a> Slab<'a> {
     }
 
     /// List scheduling (Chicoisne et al. 2012, Algorithm 3): in `order`, each unit takes the
-    /// first period from its predecessors' on with room under every upper limit. Then, in
-    /// reverse, units that cost money move to the last period their successors and the limits
-    /// allow, or out of the schedule when nothing needs them. None when a unit of a slab that
-    /// is not the last finds no period.
-    pub fn schedule(&self, order: &[u32]) -> Option<Vec<i32>> {
+    /// first period from its predecessors' on with room. A row with a lower limit has room up
+    /// to the lower limit plus `fill` times the distance to the upper one, so a low `fill`
+    /// leaves more for the later periods. Then, in reverse, units that cost money move to the
+    /// last period their successors and the limits allow, or out of the schedule when nothing
+    /// needs them, unless the period they leave needs them for a lower limit. None when a unit
+    /// of a slab that is not the last finds no period.
+    pub fn schedule(&self, order: &[u32], fill: f64) -> Option<Vec<i32>> {
         let (p, t0, k) = (self.p, self.t0, self.k);
         let nr = p.rows.len();
         let mut used = vec![0.0; nr * k];
@@ -351,6 +353,26 @@ impl<'a> Slab<'a> {
             p.rows.iter().enumerate().all(|(r, row)| {
                 let u = row.upper[t0 + t];
                 row.q[i] == 0.0 || used[r * k + t] + row.q[i] <= u + 0.5 * CAP_TOL * u.max(1.0)
+            })
+        };
+        // Room below `fill`: a unit may still overshoot it to reach the lower limit.
+        let paced = |used: &[f64], i: usize, t: usize| {
+            fits(used, i, t)
+                && p.rows.iter().enumerate().all(|(r, row)| {
+                    let (l, u, q) = (row.lower[t0 + t], row.upper[t0 + t], row.q[i]);
+                    let now = used[r * k + t];
+                    q == 0.0
+                        || l <= 0.0
+                        || !u.is_finite()
+                        || now < l
+                        || now + q <= l + fill * (u - l) + 0.5 * CAP_TOL * u.max(1.0)
+                })
+        };
+        // The lower limits of period `t` hold without unit `i`.
+        let spares = |used: &[f64], i: usize, t: usize| {
+            p.rows.iter().enumerate().all(|(r, row)| {
+                let l = row.lower[t0 + t];
+                l <= 0.0 || row.q[i] == 0.0 || used[r * k + t] - row.q[i] >= l
             })
         };
         let shift = |used: &mut [f64], i: usize, t: usize, sign: f64| {
@@ -368,7 +390,7 @@ impl<'a> Slab<'a> {
                     q => t.max(q as usize),
                 };
             }
-            while t < k && !fits(&used, i, t) {
+            while t < k && !paced(&used, i, t) {
                 t += 1;
             }
             if t < k {
@@ -380,7 +402,7 @@ impl<'a> Slab<'a> {
         }
         for &x in order.iter().rev() {
             let (i, now) = (self.units[x as usize] as usize, period[x as usize]);
-            if now == UNMINED || p.value[i] > 0.0 {
+            if now == UNMINED || p.value[i] > 0.0 || !spares(&used, i, now as usize) {
                 continue;
             }
             let until = self

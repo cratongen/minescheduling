@@ -277,6 +277,12 @@ impl Problem {
         sums.into_iter().map(NeumaierSum::total).collect()
     }
 
+    pub fn has_lower_limits(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.lower.iter().any(|&l| l > 0.0))
+    }
+
     /// Violation of row `r` in period `t` at usage `used`, relative to the bound.
     pub fn row_violation(&self, r: usize, t: usize, used: f64) -> f64 {
         let row = &self.rows[r];

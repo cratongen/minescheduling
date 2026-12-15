@@ -8,9 +8,10 @@ use minescheduling_core::toposort::{
     expected_extraction_time, repair_upper, reverse_topological, threshold_round, toposort_round,
 };
 use minescheduling_core::{
-    BzSettings, PrecedenceGraph, Problem, SideRow, UnitSettings, Xoshiro256PlusPlus,
-    schedule_units, solve_bz,
+    BzSettings, PrecedenceGraph, Problem, SchedulingError, SideRow, UnitSettings,
+    Xoshiro256PlusPlus, schedule_units, solve_bz,
 };
+use rayon::prelude::*;
 
 /// A seeded 2D section, `nx` wide and `nz` deep, with one-bench 45 degree precedence.
 fn section(nx: usize, nz: usize, seed: u64, t: usize) -> Problem {
@@ -347,19 +348,25 @@ fn exact_and_heuristic_paths_against_enumeration() {
 
 #[test]
 fn schedules_repeat_bit_for_bit() {
-    let p = section(7, 4, 9, 4);
+    // The second one only gets a schedule from the seeded restarts.
+    for p in [section(7, 4, 9, 4), limited_section(10, 5, 3, 4, 0.8)] {
+        repeats_bit_for_bit(&p);
+    }
+}
+
+fn repeats_bit_for_bit(p: &Problem) {
     let s = UnitSettings {
         exact_threshold: 0,
         ..UnitSettings::default()
     };
-    let a = schedule_units(&p, &s).unwrap();
+    let a = schedule_units(p, &s).unwrap();
     let one_thread = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
     for b in [
-        schedule_units(&p, &s).unwrap(),
-        one_thread.install(|| schedule_units(&p, &s)).unwrap(),
+        schedule_units(p, &s).unwrap(),
+        one_thread.install(|| schedule_units(p, &s)).unwrap(),
     ] {
         assert_eq!(a.period, b.period);
         assert_eq!(a.npv.to_bits(), b.npv.to_bits());
@@ -440,4 +447,122 @@ fn memory_budget_is_checked_before_allocating() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("max_memory_bytes"), "{err}");
+}
+
+/// A section whose two rows hold 90% of the tonnes and of the ore, spread evenly over the
+/// periods, with lower limits at `lo` of the upper ones.
+fn limited_section(nx: usize, nz: usize, seed: u64, t: usize, lo: f64) -> Problem {
+    let mut p = section(nx, nz, seed, t);
+    for row in &mut p.rows {
+        let cap = row.q.iter().sum::<f64>() / t as f64 * 0.9;
+        row.upper = vec![cap; t];
+        row.lower = vec![lo * cap; t];
+    }
+    p
+}
+
+/// Whether any integer schedule of a section meets every limit. A closed pit is a depth per
+/// column, neighbours at most one bench apart, so a schedule is a chain of nested pits.
+fn schedule_exists(p: &Problem, nx: usize, nz: usize) -> bool {
+    fn pits(nx: usize, nz: usize, depth: &mut Vec<usize>, out: &mut Vec<u128>) {
+        if depth.len() == nx {
+            let units = (0..nx).flat_map(|x| (0..depth[x]).map(move |z| z * nx + x));
+            out.push(units.fold(0, |pit, i| pit | 1 << i));
+            return;
+        }
+        let (a, b) = depth
+            .last()
+            .map_or((0, nz), |&d| (d.saturating_sub(1), (d + 1).min(nz)));
+        for d in a..=b {
+            depth.push(d);
+            pits(nx, nz, depth, out);
+            depth.pop();
+        }
+    }
+    let mut all = Vec::new();
+    pits(nx, nz, &mut Vec::new(), &mut all);
+    let mut all: Vec<(Vec<f64>, u128)> = all
+        .into_iter()
+        .map(|pit| {
+            let used = |row: &SideRow| {
+                let mined = (0..p.n()).filter(|&i| pit >> i & 1 == 1);
+                mined.map(|i| row.q[i]).sum()
+            };
+            (p.rows.iter().map(used).collect(), pit)
+        })
+        .collect();
+    all.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    let mut reached = vec![0];
+    for t in 0..p.t() {
+        let most = p.rows[0].upper[t] * (1.0 + 1e-6);
+        reached = (0..all.len())
+            .filter(|&b| {
+                let (after, pit) = &all[b];
+                let from = reached.partition_point(|&a: &usize| all[a].0[0] < after[0] - most);
+                reached[from..]
+                    .iter()
+                    .map(|&a| &all[a])
+                    .take_while(|(before, _)| before[0] <= after[0])
+                    .any(|(before, inner)| {
+                        inner & !pit == 0
+                            && (0..after.len())
+                                .all(|r| p.row_violation(r, t, after[r] - before[r]) == 0.0)
+                    })
+            })
+            .collect();
+    }
+    !reached.is_empty()
+}
+
+/// Two hundred sections with lower limits at 60 to 90% of the upper ones: the heuristic path
+/// finds a schedule wherever enumeration finds one, and the moves that raise the NPV keep it
+/// within the limits.
+#[test]
+fn heuristic_meets_lower_limits_wherever_a_schedule_exists() {
+    let sizes = [(6, 4, 3), (7, 4, 3), (8, 4, 4), (9, 5, 4), (10, 5, 4)];
+    let cases: Vec<_> = sizes
+        .into_iter()
+        .flat_map(|size| [0.6, 0.7, 0.8, 0.9].map(|lo| (size, lo)))
+        .flat_map(|(size, lo)| (0..10).map(move |seed| (size, lo, seed)))
+        .collect();
+    let heuristic = UnitSettings {
+        exact_threshold: 0,
+        ..UnitSettings::default()
+    };
+    let solved: Vec<bool> = cases
+        .par_iter()
+        .map(|&((nx, nz, t), lo, seed)| {
+            let case = format!("{nx}x{nz}x{t} at {lo}, seed {seed}");
+            let p = limited_section(nx, nz, seed, t, lo);
+            let s = match schedule_units(&p, &heuristic) {
+                Ok(s) => s,
+                Err(SchedulingError::InfeasibleSchedule { .. }) => {
+                    assert!(!schedule_exists(&p, nx, nz), "{case}: a schedule exists");
+                    return false;
+                }
+                Err(e) => panic!("{case}: {e}"),
+            };
+            assert!(p.precedence_feasible(&s.period), "{case}");
+            assert!(s.npv <= s.lp_upper_bound * (1.0 + 1e-9), "{case}");
+            let (mut period, mut usage) = (s.period.clone(), p.usage(&s.period));
+            assert_eq!(p.violation(&usage), 0.0, "{case}");
+            cone_moves(&p, &mut period, &mut usage);
+            resequence(
+                &p,
+                &mut period,
+                &mut usage,
+                &vec![true; p.n()],
+                &s.tbar,
+                seed,
+            );
+            assert_eq!(p.violation(&p.usage(&period)), 0.0, "{case}");
+            assert!(p.npv(&period) >= s.npv - 1e-9 * s.npv.abs(), "{case}");
+            true
+        })
+        .collect();
+    let (feasible, all) = (solved.iter().filter(|&&s| s).count(), solved.len());
+    assert!(all == 200 && feasible > 100 && feasible < all, "{feasible}");
+    // Solved before the cone orders, lost by the first version of them.
+    let lost = cases.iter().position(|&c| c == ((10, 5, 4), 0.8, 3));
+    assert!(solved[lost.unwrap()]);
 }

@@ -34,7 +34,9 @@ with `y_it <= y_jt` on every arc `(i, j)`, `y_i,t-1 <= y_it`, and
    often mines one large group of blocks in equal shares, and its fractions
    then say nothing about the order inside the group.
 4. A local search moves blocks with the cones they need and digs short runs
-   of periods again in seeded orders. It keeps what raises the NPV.
+   of periods again in seeded orders. It keeps what raises the NPV. When the
+   schedule still misses a limit, seeded restarts look for one that meets
+   them all before the search goes on.
 5. When `N * T <= exact_threshold_block_periods`, branch and bound solves the
    full binary problem from that schedule (`method == "exact"`). Otherwise
    sliding two-period window MIPs improve it (`method == "heuristic"`). Both

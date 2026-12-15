@@ -4,6 +4,7 @@
 use rayon::prelude::*;
 
 use crate::problem::{Problem, UNMINED};
+use crate::search::RESTARTS;
 use crate::sequence::{Slab, rank_of};
 
 /// Projects cumulative fractions onto `[0, 1]`, makes them non-decreasing in time, zeroes them
@@ -139,11 +140,42 @@ pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
 }
 
 /// Largest cones, in periods of capacity, of the cone orders tried.
-const CONE_PERIODS: [f64; 5] = [0.25, 0.5, 0.75, 1.0, 1.5];
+pub const CONE_PERIODS: [f64; 5] = [0.25, 0.5, 0.75, 1.0, 1.5];
 
 /// Units each of them walks per unit. They are few, so they refresh their scores more often
 /// than the noisy orders.
 const FIXED_ORDER_WORK: u64 = 100;
+
+/// Pacings of a list schedule between the lower and the upper limits (`Slab::schedule`). Only
+/// the first matters without lower limits.
+pub(crate) const FILLS: [f64; 4] = [1.0, 0.5, 0.25, 0.0];
+
+/// Fixed orders `cone_orders` returns.
+pub const FIXED_ORDERS: usize = 2 * CONE_PERIODS.len();
+
+/// Bytes per unit of the scratch of one cone order: flags, stamps, versions, and the heap.
+pub const ORDER_SCRATCH: usize = 64;
+
+/// Peak bytes of the candidate schedules, the orders, and their scratch in the rounding
+/// portfolio of `thresholds` thresholds and in the restarts that meet lower limits.
+pub fn candidate_bytes(p: &Problem, thresholds: usize) -> u64 {
+    const PERIOD: usize = size_of::<i32>();
+    let arcs: usize = (0..p.n() as u32)
+        .map(|i| p.graph.predecessors(i).len())
+        .sum();
+    let paced = p.has_lower_limits();
+    let orders = 1 + FIXED_ORDERS;
+    let lists = orders * if paced { FILLS.len() } else { 1 };
+    let portfolio = (thresholds + lists + orders) * PERIOD + CONE_PERIODS.len() * ORDER_SCRATCH;
+    // A restart holds an order, its slab schedule, its periods, and the stamps of the moves.
+    let restarts = if paced {
+        RESTARTS * (4 * PERIOD + ORDER_SCRATCH)
+    } else {
+        0
+    };
+    let slab = 3 * PERIOD + p.rows.len() * size_of::<f64>();
+    (p.n() * (portfolio.max(restarts) + slab) + 2 * arcs * PERIOD) as u64
+}
 
 /// LP fraction at the horizon above which a list schedule may mine a unit.
 const LP_MINED: f64 = 1e-6;
@@ -155,7 +187,7 @@ pub fn lp_mined(p: &Problem, y: &[f64]) -> Vec<bool> {
 }
 
 /// All periods as one slab of the units the LP mines.
-fn whole_slab<'a>(p: &'a Problem, y: &[f64]) -> Slab<'a> {
+pub(crate) fn whole_slab<'a>(p: &'a Problem, y: &[f64]) -> Slab<'a> {
     let mined = lp_mined(p, y);
     let mut local = vec![0u32; p.n()];
     let mut units = Vec::new();
@@ -213,9 +245,15 @@ fn list_schedules(p: &Problem, y: &[f64], tbar: &[f64], rank: &[u32]) -> Vec<Vec
     let mut orders = vec![(0..slab.units.len() as u32).collect::<Vec<u32>>()];
     orders[0].sort_unstable_by_key(|&u| rank[slab.units[u as usize] as usize]);
     orders.extend(slab_orders(&slab, tbar, rank));
+    let fills: &[f64] = if p.has_lower_limits() {
+        &FILLS
+    } else {
+        &FILLS[..1]
+    };
     orders
         .par_iter()
-        .filter_map(|order| slab.schedule(order))
+        .flat_map(|order| fills.par_iter().map(move |&fill| (order, fill)))
+        .filter_map(|(order, fill)| slab.schedule(order, fill))
         .map(|part| {
             let mut period = vec![UNMINED; p.n()];
             for (&u, t) in slab.units.iter().zip(part) {

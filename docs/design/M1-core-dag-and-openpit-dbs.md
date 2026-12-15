@@ -439,11 +439,21 @@ Status: done. What shipped, and where it departs from the sections above:
   - Local search replaces the single-block moves: a unit moves with the cone it
     needs anywhere in its feasible interval, and disjoint runs of 2, 3, 4, or 6
     periods are sequenced again in seeded cone orders. A run changes only when
-    violation, then NPV, improves.
-  - The exact MIP and the window MIPs share one rule: a node costs the square
-    of the row count, and the budget is proportional to `N * T`, ten times larger
-    for the windows while the schedule breaks a limit. A window is
-    solved again only after one of its periods changed. A window above
+    violation, then NPV, improves, so no stage reopens a limit that holds.
+  - Lower limits: a list schedule fills each period to the lower limit plus 1,
+    0.5, 0.25, or 0 of the distance to the upper one, and the pass that delays
+    waste leaves a period what its lower limit needs. When the best schedule
+    still breaks a limit, seeded restarts over the whole horizon run the same
+    list schedules, then cone moves, then pairs of cone moves scored together:
+    a period a few tonnes short needs one unit exchanged for another. The
+    restarts stop at the first schedule within the limits or at a work budget.
+    On 200 sections of up to 50 units the only failures are models that
+    enumeration of the nested pits proves infeasible
+    (`heuristic_meets_lower_limits_wherever_a_schedule_exists`).
+  - MIP budgets count work, never time. A window node costs the non-zeros of its
+    model, and all windows share a floor plus a rate per `N * T`. A node of the
+    exact MIP costs the square of the row count, with a rate per `N * T` alone.
+    A window is solved again only after one of its periods changed. A window above
     `max_window_free_vars` is truncated only when it holds a violated limit, and
     skipped otherwise. The exact MIP is skipped when its budget buys fewer than
     200 nodes; the schedule is then `"heuristic"`.

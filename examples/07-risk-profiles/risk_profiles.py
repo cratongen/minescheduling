@@ -42,16 +42,15 @@ targets = [
         "ore_tonnes:mill",
         lower=[8000.0] * T,
         upper=[10000.0] * T,
-        shortfall_penalty=5.0,
-        surplus_penalty=5.0,
+        shortfall_penalty=20.0,
+        surplus_penalty=20.0,
     ),
 ]
 
 
-def schedule(grades, threshold=0):
-    """A schedule on the realizations in the columns of `grades`. The default threshold 0 runs the
-    move search; 2000 solves these 200 unit-periods by branch and bound."""
-    return ms.schedule_stochastic(
+def schedule(grades):
+    """The optimal schedule on the realizations in the columns of `grades`, by branch and bound."""
+    res = ms.schedule_stochastic(
         n,
         grades.shape[1],
         arcs,
@@ -60,9 +59,10 @@ def schedule(grades, threshold=0):
         targets,
         tonnes=tonnes,
         realizations={"cu": grades},
-        exact_threshold_unit_periods=threshold,
         seed=42,
     )
+    assert res.method == "exact"
+    return res
 
 
 def evaluate(period):
@@ -92,22 +92,20 @@ for label, column, scale in (
         ]
         print(f"  period {t}: {cells[0]} | {cells[1]}")
 
-# The stochastic schedule comes from the move search, so its objective is a lower bound on the
-# stochastic optimum: the value of the stochastic solution is at least this difference.
+# Both schedules are optimal for their own model, so the difference is the value of the
+# stochastic solution and is never negative.
 vss = sip.objective - conventional.objective
 print(f"expected objective: stochastic {sip.objective:.0f}, mean-model {conventional.objective:.0f}")
-print(f"value of the stochastic solution: at least {vss:.0f}")
+print(f"value of the stochastic solution: {vss:.0f}")
+assert vss >= 0
 
 # Wait-and-see: the optimal schedule of each realization, replayed on every realization.
-perfect = [schedule(cu[:, [s]], threshold=2000) for s in range(S)]
-assert all(r.method == "exact" for r in perfect)
+perfect = [schedule(cu[:, [s]]) for s in range(S)]
 npv = np.array([evaluate(r.period).period_cash_flow_by_scenario.sum(axis=0) for r in perfect])
 wait_and_see = float(np.diag(npv).mean())
 print("cross-evaluation, k$ (row: schedule of realization m, column: realization s)")
 print(np.round(npv / 1e3).astype(int))
-print(
-    f"wait-and-see {wait_and_see:.0f}, value of perfect information at most {wait_and_see - sip.objective:.0f}"
-)
+print(f"wait-and-see {wait_and_see:.0f}, value of perfect information {wait_and_see - sip.objective:.0f}")
 # Each realization's own optimal schedule is the best one on it, so wait-and-see bounds every
 # schedule's expected objective.
 assert np.all(np.diag(npv) >= npv.max(axis=0) - 1e-6 * np.abs(npv).max())

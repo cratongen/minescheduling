@@ -10,7 +10,8 @@ use minescheduling_core::bz::{BzSettings, TimeExpandedGraph};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::better;
 use minescheduling_core::toposort::{
-    clean_fractions, cone_orders, expected_extraction_time, threshold_round,
+    CONE_PERIODS, FIXED_ORDERS, ORDER_SCRATCH, clean_fractions, cone_orders,
+    expected_extraction_time, threshold_round,
 };
 use minescheduling_core::{
     DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, SideRow, UNMINED,
@@ -377,16 +378,28 @@ fn resolve_penalties(
     Ok(out)
 }
 
-/// Peak working set in bytes: the time-expanded graph and per-node arrays when
-/// `time_expanded`, one chunk of coefficient records, and the per-unit outputs.
-fn estimate_bytes(m: &Model, arcs: usize, chunk: usize, time_expanded: bool) -> u64 {
+/// Peak working set in bytes: when `time_expanded`, the larger of the time-expanded graph with
+/// its per-node arrays and the candidate schedules of the rounding that follows it; one chunk
+/// of coefficient records, and the per-unit outputs.
+fn estimate_bytes(
+    m: &Model,
+    arcs: usize,
+    settings: &StochasticSettings,
+    time_expanded: bool,
+) -> u64 {
+    let chunk = settings.chunk_units;
     let (n, tt, s) = (m.n as u64, m.tt as u64, m.s as u64);
     let nodes = n * tt;
     let te_arcs = tt * arcs as u64 + n * tt.saturating_sub(1);
     let k = m.layout().k() as u64;
     let report = (m.dests.len() as u64 + 2 * m.nr as u64 + 2) * tt * s * 8;
     let graph = if time_expanded {
-        nodes * 160 + te_arcs * 48 + nodes * 48
+        // Fills of one threshold with their orders, and the seeded orders with their schedules,
+        // of 4 bytes per unit; the totals of each schedule scored in one pass.
+        let (fills, seeded) = (FIXED_ORDERS + 2, settings.perturbations);
+        let per_unit = 4 * 2 * (fills + seeded) + ORDER_SCRATCH * CONE_PERIODS.len().max(seeded);
+        let totals = fills.max(seeded) as u64 * (1 + 2 * m.nr as u64) * tt * s * 8;
+        (nodes * 160 + te_arcs * 48).max(n * per_unit as u64 + totals) + nodes * 48
     } else {
         0
     };
@@ -517,7 +530,7 @@ pub(crate) fn prepare(
     }
     let chunk = settings.chunk_units;
     ensure_budget(
-        estimate_bytes(&m, arcs.len(), chunk, time_expanded),
+        estimate_bytes(&m, arcs.len(), settings, time_expanded),
         settings.max_memory_bytes,
         "the stochastic schedule",
     )?;

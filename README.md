@@ -502,12 +502,10 @@ measured. Single probe runs made while sizing the benches show how far they are.
 one run of a release build with several probes running at once, so read them as rough
 lower bounds, not benchmark results:
 
-- BZ relaxation on $100 \times 100 \times 20$ blocks (200k) over 15 periods: not finished
-  after 48 min.
-- DBS end to end: the table row times the integer phase before list schedules, cone moves, and
-  budgeted window MIPs. Single runs on 2026-12-15, with other jobs on the machine, gave 180
-  blocks over 10 periods in 0.6 s (gap 7.2 %), 600 in 2.2 s (8.1 %), 1,800 in 2.6 s (6.7 %),
-  5,000 in 2.7 s (2.0 %), and 13,500 over 15 periods in 7.6 s (9.8 %).
+- DBS end to end: the table rows time older code. Single runs on 2026-12-15 of the current code
+  gave 180 blocks over 10 periods in 0.2 s (gap 7.2 %), 600 in 0.6 s (7.9 %), 1,800 in 1.5 s
+  (6.6 %), 5,000 in 3.3 s (1.9 %), and over 15 periods 13,500 in 1.8 s (9.8 %), 54,000 in 8.9 s
+  (1.8 %), and 200,000 in 56 s (1.1 %), 47 s of it in the BZ relaxation.
 - Underground activities: 96 activities over 24 periods took 185 s; 2,500 activities and
   500 stopes over 24 periods did not finish in 15 min.
 - Underground strategic: 30 stopes over 24 periods took 78 s; 500 stopes over 24 periods
@@ -515,7 +513,7 @@ lower bounds, not benchmark results:
 - Stockpile LP on a fixed sequence: 9,000 blocks over 10 periods took 131 s; 25,000 and
   100,000 blocks did not finish in 15 min.
 - Two-stage stochastic schedule at its full target (100k blocks, 50 realizations, 10
-  periods): 358 s.
+  periods): 27 s on 2026-12-15 (gap 0.15 %).
 
 ## License
 

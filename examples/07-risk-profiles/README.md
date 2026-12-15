@@ -9,13 +9,12 @@ NPV in each period.
 
 The script then computes two numbers from the same replays. The value of the stochastic solution
 is the expected objective of the stochastic schedule minus that of the mean-model schedule. The
-move search found the stochastic schedule, and its objective does not exceed the stochastic
-optimum, so the difference is a lower bound, and it can be negative. The wait-and-see value averages, over the
-realizations, the optimum of a schedule built for that realization alone (branch and bound, all
-10 runs exact). The cross-evaluation matrix replays each of those 10 schedules on every
-realization (Froyland et al. in AASMP ch. 10 build the same matrix). Each column peaks on the
-diagonal, and wait-and-see minus the stochastic objective bounds the value of perfect information
-from above.
+wait-and-see value averages, over the realizations, the optimum of a schedule built for that
+realization alone, and the value of perfect information is wait-and-see minus the stochastic
+objective. Branch and bound proves all 12 schedules optimal, so both values are exact. The
+cross-evaluation matrix replays each of the 10 single-realization schedules on every
+realization (Froyland et al. in AASMP ch. 10 build the same matrix), and each column peaks on
+the diagonal.
 
 All target rows carry explicit penalties. Automatic penalties scale with the realizations a
 schedule is built on, and the comparison needs one set of costs for every schedule.
@@ -31,42 +30,44 @@ mise exec -- uv run --no-sync python examples/07-risk-profiles/risk_profiles.py
 ```text
 risk profiles over 10 realizations: stochastic | mean-model, minimum / mean / maximum
 mill tonnes (kt)
-  period 0:    10.0 /    12.4 /    14.0 |    10.0 /    12.4 /    14.0
-  period 1:    12.0 /    13.1 /    14.0 |    12.0 /    13.1 /    14.0
-  period 2:    10.0 /    11.4 /    12.0 |    10.0 /    11.5 /    12.0
-  period 3:    10.0 /    10.0 /    10.0 |     9.0 /     9.9 /    10.0
+  period 0:     9.0 /    11.2 /    13.0 |     6.0 /     8.4 /    10.0
+  period 1:    10.0 /    10.6 /    11.0 |    10.0 /    11.4 /    12.0
+  period 2:    10.0 /    11.4 /    12.0 |    12.0 /    13.4 /    14.0
+  period 3:    13.0 /    13.7 /    14.0 |    13.0 /    13.7 /    14.0
 mill copper (t)
-  period 0:  5072.8 /  6380.8 /  8110.5 |  5072.8 /  6380.8 /  8110.5
-  period 1:  6631.3 /  7747.9 /  9124.0 |  6631.3 /  7747.9 /  9124.0
-  period 2:  4916.9 /  6367.8 /  7500.2 |  5195.3 /  6747.1 /  7733.2
-  period 3:  5982.3 /  7389.2 /  8878.3 |  5431.1 /  7009.9 /  8956.3
+  period 0:  4694.5 /  5597.4 /  7320.4 |  2672.4 /  4168.4 /  5382.1
+  period 1:  4513.6 /  6366.5 /  8459.8 |  4501.1 /  6397.8 /  8561.3
+  period 2:  4506.7 /  6833.4 /  8615.7 |  5464.6 /  8231.1 / 10518.9
+  period 3:  7748.7 /  9088.5 / 10972.1 |  7748.7 /  9088.5 / 10972.1
 cumulative NPV (k$)
-  period 0:    98.4 /   159.3 /   248.9 |    98.4 /   159.3 /   248.9
-  period 1:   250.7 /   361.2 /   525.8 |   250.7 /   361.2 /   525.8
-  period 2:   388.8 /   513.5 /   670.2 |   397.7 /   528.3 /   739.5
-  period 3:   534.6 /   712.1 /   900.7 |   535.1 /   712.9 /   899.5
-expected objective: stochastic 712059, mean-model 712855
-value of the stochastic solution: at least -796
+  period 0:    67.8 /   121.6 /   187.0 |    36.2 /   102.5 /   160.3
+  period 1:   186.1 /   290.6 /   449.1 |   170.2 /   252.1 /   328.8
+  period 2:   298.3 /   448.6 /   650.1 |   258.5 /   423.4 /   614.0
+  period 3:   429.8 /   637.5 /   820.2 |   409.3 /   612.3 /   798.1
+expected objective: stochastic 637529, mean-model 612269
+value of the stochastic solution: 25260
 cross-evaluation, k$ (row: schedule of realization m, column: realization s)
-[[875 654 676 706 899 711 535 712 550 800]
- [845 668 686 688 885 700 535 698 545 816]
- [822 656 703 694 892 711 535 712 547 810]
- [854 641 674 716 894 699 532 715 552 799]
- [853 645 675 710 905 700 532 721 551 803]
- [802 625 671 666 856 726 518 709 516 728]
- [831 656 693 694 894 702 541 717 545 807]
- [772 618 670 702 877 648 512 731 547 775]
- [839 639 673 700 887 696 526 708 558 811]
- [780 625 682 672 844 685 513 697 540 823]]
-wait-and-see 724617, value of perfect information at most 12558
+[[838 532 564 579 756 596 398 549 455 625]
+ [663 607 598 490 678 584 392 443 395 675]
+ [608 552 655 579 724 589 412 643 481 702]
+ [742 523 579 646 793 584 413 637 466 631]
+ [745 537 565 584 832 589 427 595 420 712]
+ [673 507 562 559 684 663 400 632 411 533]
+ [635 556 593 585 752 638 446 619 452 671]
+ [565 439 533 544 710 554 381 680 365 525]
+ [600 523 609 574 680 572 387 638 524 692]
+ [754 552 610 552 727 593 394 542 505 776]]
+wait-and-see 666518, value of perfect information 28989
 ```
 
-The two schedules agree in periods 0 and 1 and differ by 0.1% in expected objective. The move
-search stopped 796 below the mean-model schedule, so the lower bound says nothing here. Pass
-`threshold=2000` to both `schedule` calls and branch and bound proves the same optimum, 712 966, for
-the two models: on this section the stochastic solution adds no value. Along each row of the matrix, NPV spans more than 300 k$ across the
-realizations. Down each column, the 10 schedules differ by 103 k$ at most, so geology moves the
-NPV more than the choice of schedule. The guide page is [Two-stage stochastic scheduling](../../guide/stochastic.md).
+The stochastic schedule earns 25 260 more in expectation, 4% of its objective. The mean model
+sees one ore tonnage per block, so its plan feeds the mill 6000 t to 10 000 t in period 0 and
+12 000 t to 14 000 t in period 2, against a target of 8000 t to 10 000 t. The stochastic schedule
+moves ore from period 2 to period 0, and its worst, mean, and best cumulative NPV beat those of
+the mean model in every period. The gain depends on the penalties: with 5 instead of 20 per tonne
+missed at the mill, both models reach the same optimum and the value is 0. Along each row of the matrix, NPV spans at least 284 k$ across the
+realizations. Down each column, the 10 schedules differ by up to 273 k$, so a schedule tuned to
+one realization can lose much of its value on another. The guide page is [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
 ## The script
 

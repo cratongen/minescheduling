@@ -360,7 +360,7 @@ fn pricing(a: &Args, m: &PitModel) -> Result<Workload> {
             ("pseudoflow_mergers", record.mergers as f64),
             ("closure_mask_s", clock.elapsed().as_secs_f64()),
             ("closure_nodes", inside as f64),
-            ("estimate_bytes", estimate_bytes(&p) as f64),
+            ("estimate_bytes", estimate_bytes(&p, 9) as f64),
         ],
     );
     Ok(stage(
