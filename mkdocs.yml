@@ -116,6 +116,7 @@ nav:
       - Waste dump placement: examples/09-waste-dumps/README.md
       - Reblocked units over SMU detail: examples/10-reblocked-units/README.md
       - Mining direction inside the bench panels: examples/11-mining-direction/README.md
+      - TopoSort variants and the destination pass: examples/12-toposort-variants/README.md
   - API reference:
       - Core: api/core.md
       - Open pit: api/openpit.md

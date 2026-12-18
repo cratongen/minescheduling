@@ -32,7 +32,8 @@ with `y_it <= y_jt` on every arc `(i, j)`, `y_i,t-1 <= y_it`, and
    each in the first period with room: by expected extraction time, and by
    the cones that pay most per unit of capacity. They matter because the LP
    often mines one large group of blocks in equal shares, and its fractions
-   then say nothing about the order inside the group.
+   then say nothing about the order inside the group. `toposort_variants`
+   adds a third family, [described below](#toposort-variants).
 4. A local search moves blocks with the cones they need and digs short runs
    of periods again in seeded orders. It keeps what raises the NPV. When the
    schedule still misses a limit, seeded restarts look for one that meets
@@ -51,6 +52,60 @@ with `y_it <= y_jt` on every arc `(i, j)`, `y_i,t-1 <= y_it`, and
 of periods before `b // k`. The scheduler estimates its memory before it
 allocates and raises `InvalidInput` when the need exceeds
 `max_memory_bytes`, which defaults to 70% of the available RAM.
+
+## TopoSort variants
+
+`toposort_variants` adds list schedules to the rounding of step 3. They follow Rudge, Hill,
+Place and Poblete (Strategic Mine Planning 2026, pp. 485-488), who run 14 variants of
+TopoSort and keep the best. The list is empty by default, and the rounding is then the one
+of step 3.
+
+A variant takes the blocks the LP mines. A block waits until its predecessors have a period.
+The waiting block of least *weight* goes next, into the first period with room, counted from
+the period of its weight. Four settings make a variant:
+
+- **`weighting`** is the period the LP expects the block in. `"regular"` is the mean period
+  of its LP shares, with the unmined share counted at the horizon (`t_bar - 1`). `"first"`
+  is the first period with a share and `"max"` the period with the largest share.
+  `"middle"` lies half way from the first period to the one that completes the LP share.
+  `"zero"` orders the blocks as `"regular"` does and lets each start in period 0.
+- **`capacity`** is the room of a period. `"regular"` is the upper limits. `"lp_guided"` is
+  what the LP uses of each limit in that period. `"extraction"` counts the `total_tonnes`
+  limits and no others, and `"lp_guided_extraction"` counts what the LP uses of those. With
+  `guide=True` the LP usage closes a limit to further blocks, and the block that crosses it
+  has to fit under the upper limit.
+- **`ore_first`** orders the blocks of equal weight. Without it the block of higher value
+  goes first. With it the scheduler peels the pit from the bottom: it takes off, again and
+  again, the block of least value that no remaining block needs, and mines in the reverse
+  order. Waste then goes as late as precedence lets it.
+- **`allow_waste`** closes a period once a limit other than `total_tonnes` has refused a
+  block. Waste that would open ore for a full mill waits for the next period.
+
+An entry of `toposort_variants` is a mapping with those keys, or an integer from 1 to 14: a
+row of Table 3 of the source (p. 488), which `TABLE3` in `crates/core/src/toposort.rs`
+holds. `range(1, 15)` runs the 14.
+
+`schedule_openpit_dbs` fixes the destination of each block before the LP, and
+`lp_upper_bound` bounds the schedules with those destinations. A block sent elsewhere could
+earn more than that bound allows, so the variants keep the destinations:
+
+- The fifth setting of the source, `rearrange`, sends a block to another destination when a
+  limit keeps it out of a period. It does nothing here, so row 3 repeats row 2.
+- After a variant that counts the `total_tonnes` limits alone (rows 6, 7, 13 and 14), the
+  blocks over another limit move to later periods with the blocks that need them.
+
+[`schedule_openpit_stockpiles_blending`](stockpiles-blending.md) runs both with a destination
+pass.
+
+Three more rules hold for every variant. Its schedule leaves out the blocks that earn
+nothing and that no mined block needs, unless a capacity has a lower limit. It does not see
+lower limits, and a schedule that breaks one loses to any schedule that holds them. It only
+adds a candidate: the rounding keeps the best of thresholds, list schedules and variants, so
+its NPV with variants is at least its NPV without them. The local search and the MIPs then
+start from another schedule, and the final NPV can move either way. The time the variants
+add: not measured. Example
+[12-toposort-variants](../examples/12-toposort-variants/README.md) runs the 14 rows one by
+one and together.
 
 ## Phases from the schedule
 

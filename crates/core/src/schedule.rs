@@ -11,7 +11,10 @@ use crate::problem::Problem;
 use crate::search::{
     SearchSettings, WindowRepair, better, cone_moves, exact_schedule, local_search,
 };
-use crate::toposort::{candidate_bytes, clean_fractions, expected_extraction_time, toposort_round};
+use crate::toposort::{
+    TopoSortVariant, candidate_bytes, clean_fractions, expected_extraction_time,
+    toposort_portfolio, variant_bytes,
+};
 use mineplanning_solver::MipStatus;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +28,8 @@ pub struct UnitSettings {
     pub exact_threshold: usize,
     pub max_memory_bytes: Option<u64>,
     pub seed: u64,
+    /// TopoSort variants added to the rounding portfolio; none by default.
+    pub toposort_variants: Vec<TopoSortVariant>,
 }
 
 impl Default for UnitSettings {
@@ -37,6 +42,7 @@ impl Default for UnitSettings {
             exact_threshold: 2000,
             max_memory_bytes: None,
             seed: 42,
+            toposort_variants: Vec::new(),
         }
     }
 }
@@ -86,7 +92,7 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
         ));
     }
     ensure_budget(
-        estimate_bytes(p, s.alpha_points.len()),
+        estimate_bytes(p, s.alpha_points.len()) + variant_bytes(p, s.toposort_variants.len()),
         s.max_memory_bytes,
         "the time-expanded schedule",
     )?;
@@ -101,7 +107,8 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
     let mut y = bz.y_lp.clone();
     clean_fractions(p, &mut y);
     let tbar = expected_extraction_time(&y, tt);
-    let (mut period, beta) = toposort_round(p, &y, &tbar, &s.alpha_points);
+    let (mut period, beta) =
+        toposort_portfolio(p, &y, &tbar, &s.alpha_points, &s.toposort_variants);
     let mut usage = p.usage(&period);
     probe::emit(
         "toposort_rounding",

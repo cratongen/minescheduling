@@ -14,7 +14,7 @@ use numpy::{
 use pyo3::prelude::*;
 
 use crate::inputs::{PyCapacityLimit, PyDestinationRule, PyHorizon};
-use crate::openpit::{read_arcs, read_blocks};
+use crate::openpit::{VariantArg, read_arcs, read_blocks, read_variants};
 use crate::{frozen, invalid, to_py};
 
 pub(crate) fn frozen_nd<'py, T: numpy::Element>(
@@ -646,6 +646,10 @@ impl PyStockpileSchedule {
         self.inner.toposort_threshold
     }
     #[getter]
+    fn toposort_variant(&self) -> Option<usize> {
+        self.inner.toposort_variant
+    }
+    #[getter]
     fn slp_iterations(&self) -> usize {
         self.inner.slp_iterations
     }
@@ -679,7 +683,7 @@ impl PyStockpileSchedule {
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, stockpiles, capacities, blending, period, alpha_points, run_mixing_pass, slp_max_iters, slp_initial_trust_radius, slp_rel_tol, max_memory_bytes, seed))]
+#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, stockpiles, capacities, blending, period, alpha_points, run_mixing_pass, slp_max_iters, slp_initial_trust_radius, slp_rel_tol, max_memory_bytes, seed, toposort_variants))]
 fn _schedule_openpit_stockpiles_blending(
     py: Python,
     coords: PyReadonlyArray2<f64>,
@@ -699,6 +703,7 @@ fn _schedule_openpit_stockpiles_blending(
     slp_rel_tol: f64,
     max_memory_bytes: Option<u64>,
     seed: u64,
+    toposort_variants: Vec<VariantArg>,
 ) -> PyResult<PyStockpileSchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
@@ -723,6 +728,7 @@ fn _schedule_openpit_stockpiles_blending(
         engine: UnitSettings {
             max_memory_bytes,
             seed,
+            toposort_variants: read_variants(toposort_variants)?,
             ..UnitSettings::default()
         },
     };

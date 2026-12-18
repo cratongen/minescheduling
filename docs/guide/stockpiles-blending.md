@@ -41,6 +41,29 @@ periods come from the block scheduler of `schedule_openpit_dbs`
 have. With the edges swapped, the routing LP relaxes every mixed plan of the
 final periods and gives `v_mix_upper_bound`.
 
+`toposort_variants` adds the periods of
+[TopoSort variants](openpit-dbs.md#toposort-variants) to those roundings. A variant sees
+each block at its best destination. The routing LP of its periods is the destination pass,
+the Optimised-Destinations step of Rudge, Hill, Place and Poblete (Strategic Mine Planning
+2026, pp. 487-489): it sends blocks to other destinations and to the stockpiles where that
+pays or where a limit asks for it. Two settings do more here than in the block schedule:
+
+- A variant with an `"extraction"` capacity fills the `total_tonnes` limits and leaves
+  every other limit to the routing LP.
+- With `rearrange=True`, a block that only a destination or metal limit keeps out of a
+  period goes there anyway, and the LP finds it another sink. Such a block counts against
+  the `total_tonnes` limits alone, so the periods are those of the same variant with the
+  extraction form of its capacity: row 3 of the source's table gives the periods of row 6.
+
+When a variant's periods win, `method == "toposort_variant"` and `toposort_variant` is the
+variant's place in the list you passed. The candidates with variants hold the candidates
+without them, so `v_bin` does not fall. You may pass `alpha_points=()` to drop the
+thresholds and keep the variants. The variants do not see stockpile limits, lower limits or
+blending bounds. The routing LP holds those, and periods it cannot route drop out. Each
+variant costs one more routing LP; the time: not measured. Example
+[12-toposort-variants](../examples/12-toposort-variants/README.md) compares the thresholds
+with the 14 variants of the source.
+
 `run_mixing_pass=True` holds the periods and runs a successive-LP pass. Each
 LP linearizes the reclaimed attribute mass `(A / P) r` of perfect mixing around
 the current plan inside a trust region. An exact forward simulation keeps a

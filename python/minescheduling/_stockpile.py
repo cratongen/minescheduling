@@ -9,7 +9,7 @@ import numpy as np
 
 from minescheduling import _minescheduling as _ext
 from minescheduling._containers import Table
-from minescheduling._openpit import _check_inputs, _optional_count
+from minescheduling._openpit import _check_inputs, _optional_count, _toposort_variants
 from minescheduling._protocol import arcs_array, floats, needed_attributes, read_blocks
 from minescheduling.errors import InvalidInput
 
@@ -262,8 +262,11 @@ class StockpileScheduleResult(_TableView):
     (K, J, T), ``bin_reclaim_tonnes`` (K, J, D, T), and ``mixed_grade`` (K, J, T, Q), the
     perfectly mixed grade of the inventory before reclaim. The flows are those of the final
     plan, after the mixing pass when it ran; ``v_bin``, ``v_true_of_binned_plan``, and
-    ``delta_v_bound`` describe the binned plan before it. The object is protocol kind ``table``
-    with one row per period (see :meth:`table`).
+    ``delta_v_bound`` describe the binned plan before it. ``method`` tells where the periods
+    come from: ``"lp_toposort"`` with the winning ``toposort_threshold``,
+    ``"toposort_variant"`` with ``toposort_variant``, the place of the winning variant in the
+    ``toposort_variants`` passed, ``"dbs_fallback"``, or ``"fixed"``. The object is protocol
+    kind ``table`` with one row per period (see :meth:`table`).
     """
 
     __slots__ = ("_inner",)
@@ -369,6 +372,7 @@ def schedule_openpit_stockpiles_blending(
     slp_rel_tol: float = 1e-6,
     max_memory_bytes: int | None = None,
     seed: int = 42,
+    toposort_variants: Sequence[int | Mapping[str, Any]] = (),
 ) -> StockpileScheduleResult:
     """Route mined blocks across destinations and grade-binned stockpiles under blending limits.
 
@@ -392,6 +396,19 @@ def schedule_openpit_stockpiles_blending(
     from the block scheduler of :func:`schedule_openpit_dbs` on best-destination values
     (``method == "dbs_fallback"``). With the edges swapped, the routing LP of the final periods
     relaxes every mixed plan, which gives ``v_mix_upper_bound``.
+
+    ``toposort_variants`` adds the periods of TopoSort variants to the roundings (Notes of
+    :func:`schedule_openpit_dbs`). A variant sees each block at its best destination, and
+    the routing LP of its periods is the destination pass, the Optimised-Destinations step
+    of the source: it sends the blocks to other destinations and to the stockpiles where
+    that pays or where a limit asks for it. A variant with an ``"extraction"`` capacity
+    fills the ``total_tonnes`` limits and leaves the other limits to that LP. With
+    ``rearrange``, a block that only a destination or metal limit keeps out of a period goes
+    there anyway and counts against the ``total_tonnes`` limits alone, which gives the
+    periods of the extraction form of the same capacity (row 3 gives those of row 6). When a variant's periods win, ``method == "toposort_variant"`` and
+    ``toposort_variant`` is its place in the list. ``v_bin`` with variants is at least
+    ``v_bin`` without them. The variants do not see stockpile limits, lower limits, or
+    blending bounds; the routing LP holds those, and periods it cannot route drop out.
 
     The mixing pass holds the periods and alternates a trust-region LP, which linearizes the
     reclaimed attribute mass ``(A / P) r`` of perfect mixing around the current plan, with an
@@ -425,7 +442,7 @@ def schedule_openpit_stockpiles_blending(
         Fixed mining period of every block (-1 unmined), for example
         ``schedule_openpit_dbs(...).period``. ``lp_upper_bound`` is then NaN.
     alpha_points
-        TopoSort thresholds in (0, 1).
+        TopoSort thresholds in (0, 1). May be empty when ``toposort_variants`` is not.
     run_mixing_pass
         Run the successive-LP mixing pass.
     slp_max_iters, slp_initial_trust_radius, slp_rel_tol
@@ -435,6 +452,9 @@ def schedule_openpit_stockpiles_blending(
         Memory budget. None uses 70% of the available RAM.
     seed
         Seed of the fallback block scheduler.
+    toposort_variants
+        TopoSort variants whose periods join the roundings; none by default. Row numbers of
+        Table 3 of the source (1 to 14) or mappings, as in :func:`schedule_openpit_dbs`.
 
     Returns
     -------
@@ -513,5 +533,6 @@ def schedule_openpit_stockpiles_blending(
         float(slp_rel_tol),
         _optional_count(max_memory_bytes, "max_memory_bytes"),
         int(seed),
+        _toposort_variants(toposort_variants),
     )
     return StockpileScheduleResult(inner)

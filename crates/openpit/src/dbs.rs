@@ -4,7 +4,7 @@ use mineplanning_core::NeumaierSum;
 use minescheduling_core::balance::{
     PeriodSummary, summarize_periods, verify_mass_and_metal_balance,
 };
-use minescheduling_core::economics::{check_blocks, check_destinations};
+use minescheduling_core::economics::{CapacityTarget, check_blocks, check_destinations};
 use minescheduling_core::{
     BlockEconomics, CapacityLimit, DestinationRule, Horizon, PrecedenceGraph, Problem, Result,
     SchedulingError, SideRow, UNMINED, UnitSchedule, UnitSettings, capacity_rows, evaluate_blocks,
@@ -264,7 +264,17 @@ pub(crate) fn assemble(
     Ok(out)
 }
 
-/// Direct block scheduling: every block is a scheduling unit.
+/// The capacities that limit extraction: the `total_tonnes` ones.
+pub(crate) fn extraction_rows(caps: &[CapacityLimit]) -> Vec<bool> {
+    caps.iter()
+        .map(|c| c.parsed_target() == CapacityTarget::TotalTonnes)
+        .collect()
+}
+
+/// Direct block scheduling: every block is a scheduling unit. The TopoSort variants of
+/// `settings.engine` join the rounding portfolio with the best destination of each block
+/// fixed: `rearrange` does nothing, and the variants that fill the extraction rows alone get
+/// their other rows repaired by delay.
 pub fn schedule_openpit_dbs(
     mut blocks: BlockInput,
     arcs: Vec<(u32, u32)>,
@@ -283,7 +293,8 @@ pub fn schedule_openpit_dbs(
         earliest,
         prep.bench,
     )?
-    .restrict_to_ultimate_pit()?;
+    .restrict_to_ultimate_pit()?
+    .with_extraction_rows(extraction_rows(caps))?;
     let unit = schedule_units(&problem, &settings.engine)?;
     assemble(
         blocks,

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use minescheduling_core::toposort::{CapacityMode, TopoSortVariant, Weighting};
 use minescheduling_core::{BzSettings, UnitSettings};
 use minescheduling_openpit::{
     BlockInput, DbsSettings, GridShape, OpenPitSchedule, PhaseBenchmark, PhaseDesign,
@@ -538,11 +539,39 @@ pub(crate) fn engine(
         exact_threshold: exact_threshold_block_periods,
         max_memory_bytes,
         seed,
+        toposort_variants: Vec::new(),
     }
 }
 
+/// A TopoSort variant from Python: a row of Table 3 counted from 1, or
+/// `(weighting, capacity, guide, ore_first, allow_waste, rearrange)`.
+#[derive(FromPyObject)]
+pub(crate) enum VariantArg {
+    Row(usize),
+    Spec((String, String, bool, bool, bool, bool)),
+}
+
+pub(crate) fn read_variants(args: Vec<VariantArg>) -> PyResult<Vec<TopoSortVariant>> {
+    args.into_iter()
+        .map(|arg| match arg {
+            VariantArg::Row(row) => TopoSortVariant::table3(row),
+            VariantArg::Spec((weighting, capacity, guide, ore_first, allow_waste, rearrange)) => {
+                TopoSortVariant::new(
+                    Weighting::parse(&weighting)?,
+                    CapacityMode::parse(&capacity)?,
+                    guide,
+                    ore_first,
+                    allow_waste,
+                    rearrange,
+                )
+            }
+        })
+        .collect::<Result<_, _>>()
+        .map_err(to_py)
+}
+
 #[pyfunction]
-#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, capacities, sinking_rate, bz_rel_tol, bz_max_iters, alpha_points, window_periods, max_window_free_vars, exact_threshold_block_periods, max_memory_bytes, seed))]
+#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, capacities, sinking_rate, bz_rel_tol, bz_max_iters, alpha_points, window_periods, max_window_free_vars, exact_threshold_block_periods, max_memory_bytes, seed, toposort_variants))]
 fn _schedule_openpit_dbs(
     py: Python,
     coords: PyReadonlyArray2<f64>,
@@ -561,6 +590,7 @@ fn _schedule_openpit_dbs(
     exact_threshold_block_periods: usize,
     max_memory_bytes: Option<u64>,
     seed: u64,
+    toposort_variants: Vec<VariantArg>,
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
@@ -568,16 +598,19 @@ fn _schedule_openpit_dbs(
     let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
     let caps: Vec<_> = capacities.iter().map(|c| c.inner.clone()).collect();
     let settings = DbsSettings {
-        engine: engine(
-            bz_rel_tol,
-            bz_max_iters,
-            alpha_points,
-            window_periods,
-            max_window_free_vars,
-            exact_threshold_block_periods,
-            max_memory_bytes,
-            seed,
-        ),
+        engine: UnitSettings {
+            toposort_variants: read_variants(toposort_variants)?,
+            ..engine(
+                bz_rel_tol,
+                bz_max_iters,
+                alpha_points,
+                window_periods,
+                max_window_free_vars,
+                exact_threshold_block_periods,
+                max_memory_bytes,
+                seed,
+            )
+        },
         sinking_rate_benches_per_period: sinking_rate,
     };
     let inner = py

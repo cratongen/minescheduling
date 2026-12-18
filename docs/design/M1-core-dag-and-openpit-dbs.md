@@ -128,6 +128,7 @@ def schedule_openpit_dbs(
     exact_threshold_block_periods: int = 2000,
     max_memory_bytes: int | None = None,
     seed: int = 42,
+    toposort_variants: Sequence[int | Mapping[str, Any]] = (),  # L20: extra rounding candidates
 ) -> OpenPitScheduleResult: ...
 
 def generate_schedule_phases(
@@ -584,5 +585,65 @@ Status: done. What shipped, and where it departs from the sections above:
     1e-6 relative and the schedule against the binary MIP by `BranchAndBoundSolver`, with the
     prefix rule and the balance. `python/tests/test_l19_sequenced_bins.py`: the same through
     Python against an enumeration in NumPy.
+- **TopoSort variant portfolio (L20)**: `schedule_openpit_dbs(..., toposort_variants=...)`,
+  in Rust `TopoSortVariant`, `TABLE3`, `variant_schedules`, and `toposort_portfolio`
+  (`crates/core/src/toposort.rs`) behind `UnitSettings::toposort_variants`. Source: Rudge,
+  Hill, Place and Poblete, Strategic Mine Planning 2026, pp. 485-489. The routed schedule of
+  M3 takes the same keyword.
+  - Default. The list is empty, and the rounding portfolio and every schedule are the ones
+    from before the keyword.
+  - Variant. One pass over the units the LP mines (final fraction above 1e-6). A unit enters
+    a heap when its predecessors have a period. The unit of least weight leaves it and takes
+    the first period with room from `max(earliest, floor(weight))` on, or from `earliest`
+    with the Zero weighting, and no earlier than its predecessors. A unit goes whole: the
+    source splits a cluster between periods, and a block has no parts here.
+  - Weights (source Table 1), in periods from 0, with $x_{i,t} = y_{i,t} - y_{i,t-1}$.
+    Regular: $\sum_t (1 - y_{i,t}) = \bar t_i - 1$. First: the first $t$ with
+    $y_{i,t} > 10^{-6}$. Max: the first $t$ whose share $x_{i,t}$ no later share beats by
+    more than $10^{-6}$. Middle: the mean of First and the first $t$ with
+    $y_{i,t} \ge y_{i,T-1} - 10^{-6}$. Zero: the Regular weight. Units of equal weight go by
+    descending value, or by `ore_first_rank`: among the units no remaining unit needs, the
+    one of least value leaves, again and again, and the mining order is the reverse.
+  - Capacities (source Table 2 and p. 487). Regular: the upper limit of each row. LP Guided:
+    the smaller of the upper limit and the LP usage $\sum_i q_{r,i} x_{i,t}$. Extraction and
+    LP Guided Extraction: the same on the extraction rows, with no limit on the others.
+    `Problem::extraction` marks the rows; the block schedule marks the `total_tonnes`
+    capacities, and a problem without marks treats every row as an extraction row.
+  - Readings the source leaves open, chosen here. The start period is the floor of the
+    weight. A guide capacity keeps a row open while its usage is below the LP usage, and the
+    unit that crosses it has to fit under the upper limit. Table 3 has no guide column, so
+    its rows use the LP usage as a hard limit and `guide` is a setting of mapping variants.
+    Allow Waste closes a period when a row that is not an extraction row refuses a unit the
+    extraction rows admit. The owner has not reviewed these four readings.
+  - Fixed destinations. The LP of the block schedule holds each block at its best
+    destination, and its bound covers those schedules alone. By hand: block A (1 at the mill,
+    -1 at the dump) lies over block B (100 at the mill), the mill takes one block a period,
+    and the discount factors are 1 and 0.9. The LP optimum mines half of each block in the
+    first period and is worth 95.95. Sending A to the dump and B to the mill in the first
+    period is worth 99. So the block schedule does not reroute. `rearrange` does nothing and
+    row 3 repeats row 2; after rows 6, 7, 13, and 14, which fill the extraction rows alone,
+    `repair_upper` pushes the units over another row to later periods. This is the subset
+    the issue allows for single-destination DBS: 13 distinct settings from the 14 rows, four
+    of them with a repair in place of the destination pass.
+  - Departure. After each variant, `drop_idle_units` takes out the units that earn nothing
+    and that no mined unit needs, unless a row has a lower limit. The source has no such
+    step. Without it a variant keeps waste stripped for ore the horizon never reaches.
+  - Lower limits. The variants do not see them. The portfolio ranks by violation first, so a
+    variant that breaks one loses to a candidate that holds it.
+  - Selection. The variant schedules come after the thresholds and the list schedules, and a
+    tie keeps the earlier candidate. The rounding with variants is at least as good as
+    without. The local search, the exact MIP, and the window MIPs then run from the winner,
+    and the final NPV can move either way.
+  - Memory. `variant_bytes` adds the variant schedules and their scratch to the estimate
+    checked against `max_memory_bytes`.
+  - Tests. `crates/core/tests/toposort_variants.rs`: a seeded 40 x 10 section with three
+    waste benches over the ore and eight periods, three seeds. Each of the 14 variants is
+    precedence- and capacity-feasible and under the BZ bound, variant 1 stays more than 2%
+    below the bound, the portfolio is at least as good as every variant and as the portfolio
+    without variants, and the variant schedules and `schedule_units` are bit-identical on
+    1, 2, and 8 threads. Hand cases fix the five weightings, the peel, the four capacity
+    modes, the guide, Allow Waste, and the rearrangement.
+    `python/tests/test_l20_toposort_variants.py` runs the same checks through Python.
+  - Time and memory of the variants: not measured.
 - There is no `criterion` harness and no `mise run bench` task yet.
 - Benchmarks of section 7 are not measured.

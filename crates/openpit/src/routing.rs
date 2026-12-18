@@ -21,11 +21,12 @@ use mineplanning_solver::{LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
 use minescheduling_core::economics::{check_blocks, check_destinations};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::toposort::{
-    clean_fractions, expected_extraction_time, repair_upper, reverse_topological, threshold_round,
+    TopoSortVariant, clean_fractions, expected_extraction_time, repair_upper, reverse_topological,
+    threshold_round, variant_schedules,
 };
 use minescheduling_core::{
-    CapacityLimit, CapacityTarget, DestinationRule, Horizon, PrecedenceGraph, Problem, Result,
-    SchedulingError, SideRow, UnitSettings, evaluate_blocks, schedule_units,
+    BlockEconomics, CapacityLimit, CapacityTarget, DestinationRule, Horizon, PrecedenceGraph,
+    Problem, Result, SchedulingError, SideRow, UnitSettings, evaluate_blocks, schedule_units,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1129,6 +1130,10 @@ pub struct StockpileSchedule {
     pub method: String,
     #[serde(with = "crate::nonfinite")]
     pub toposort_threshold: Option<f64>,
+    /// Place in `StockpileSettings::engine.toposort_variants` of the variant whose periods
+    /// won, when one did.
+    #[serde(default)]
+    pub toposort_variant: Option<usize>,
     pub slp_iterations: usize,
     pub slp_accepted: usize,
 }
@@ -1239,14 +1244,65 @@ impl StockpileSchedule {
     }
 }
 
+/// Periods of the TopoSort variants for a model whose destinations a routing LP picks
+/// afterwards. The variants see each block at its best destination: `problem` (the mining
+/// rows) gains the destination and metal rows as rows that do not limit extraction. A
+/// stockpile row has no block at a best destination and is left to the routing LP, as are
+/// the lower limits and the blending rows.
+fn variant_periods(
+    m: &Model,
+    econ: &BlockEconomics,
+    problem: &Problem,
+    y: &[f64],
+    variants: &[TopoSortVariant],
+) -> Vec<Vec<i32>> {
+    if variants.is_empty() {
+        return Vec::new();
+    }
+    let processing = |i: usize| m.dests[econ.destination[i] as usize].kind.is_processing();
+    let mut rows = Vec::new();
+    for (r, cap) in m.caps.iter().enumerate() {
+        let q: Vec<f64> = match cap.kind {
+            CapKind::Total => m.tonnes.clone(),
+            CapKind::Dest(d) => (0..m.n())
+                .map(|i| f64::from(econ.destination[i] as usize == d) * m.tonnes[i])
+                .collect(),
+            CapKind::Metal(a) => (0..m.n())
+                .map(|i| f64::from(processing(i)) * m.tonnes[i] * m.attrs[a][i])
+                .collect(),
+            CapKind::Pile(_) => continue,
+        };
+        rows.push(SideRow {
+            name: format!("capacity {r}"),
+            q,
+            upper: cap.upper.clone(),
+            lower: vec![0.0; m.tt],
+        });
+    }
+    let extraction = m
+        .caps
+        .iter()
+        .filter(|c| !matches!(c.kind, CapKind::Pile(_)))
+        .map(|c| matches!(c.kind, CapKind::Total))
+        .collect();
+    let routed = Problem {
+        rows,
+        extraction,
+        ..problem.clone()
+    };
+    variant_schedules(&routed, y, variants, true)
+}
+
 /// Routes blocks across destinations and grade-binned stockpiles under capacity and
 /// head-grade blending limits.
 ///
 /// Without fixed periods, the joint LP over cumulative extraction and routing (conservative
 /// edges) gives `lp_upper_bound`; its extraction fractions are rounded by TopoSort at every
 /// threshold, upper mining limits are repaired, and the best fixed-extraction routing LP wins.
-/// When no rounding meets the mining limits, the block scheduler of `minescheduling-core`
-/// supplies the periods.
+/// The TopoSort variants of `settings.engine` add their periods to those candidates
+/// (`variant_periods`), and the same routing LP is their Optimised-Destinations pass.
+/// When no threshold meets the mining limits, the block scheduler of `minescheduling-core`
+/// supplies periods too.
 pub fn schedule_openpit_stockpiles_blending(
     mut blocks: BlockInput,
     arcs: Vec<(u32, u32)>,
@@ -1264,13 +1320,16 @@ pub fn schedule_openpit_stockpiles_blending(
             blocks.coords.len()
         )));
     }
-    if settings.alpha_points.is_empty()
+    let variants = &settings.engine.toposort_variants;
+    if (settings.alpha_points.is_empty() && variants.is_empty())
         || settings
             .alpha_points
             .iter()
             .any(|a| !(*a > 0.0 && *a < 1.0))
     {
-        return Err(bad("alpha_points must be non-empty values in (0, 1)"));
+        return Err(bad(
+            "alpha_points must be values in (0, 1), and non-empty without toposort_variants",
+        ));
     }
     settings.slp.validate()?;
     let graph = PrecedenceGraph::from_arcs(n as u32, arcs.clone())?;
@@ -1298,7 +1357,8 @@ pub fn schedule_openpit_stockpiles_blending(
         bench_ranks(&blocks.coords),
     )?;
 
-    let (mut candidates, lp_upper_bound, mut method): (Vec<(Vec<i32>, Option<f64>)>, f64, &str);
+    // Periods, with the threshold or the variant they come from.
+    let (mut candidates, lp_upper_bound): (Vec<(Vec<i32>, Option<f64>, Option<usize>)>, f64);
     match &settings.period {
         Some(period) => {
             if period.len() != n || period.iter().any(|&p| p < -1 || p >= tt as i32) {
@@ -1317,9 +1377,8 @@ pub fn schedule_openpit_stockpiles_blending(
                     violation: amount,
                 });
             }
-            candidates = vec![(period.clone(), None)];
+            candidates = vec![(period.clone(), None, None)];
             lp_upper_bound = f64::NAN;
-            method = "fixed";
         }
         None => {
             let ext = Extraction::Free(&arcs);
@@ -1339,21 +1398,33 @@ pub fn schedule_openpit_stockpiles_blending(
                     continue;
                 }
                 if !candidates.iter().any(|c| c.0 == period) {
-                    candidates.push((period, Some(alpha)));
+                    candidates.push((period, Some(alpha), None));
                 }
             }
-            method = "lp_toposort";
-            if candidates.is_empty() {
-                let unit = schedule_units(&problem, &settings.engine)?;
-                candidates.push((unit.period, None));
-                method = "dbs_fallback";
+            // The variants never replace the fallback of thresholds that all fail, so the
+            // candidates with variants hold the candidates without them.
+            let fallback = candidates.is_empty() && !settings.alpha_points.is_empty();
+            let periods = variant_periods(&m, &econ, &problem, &y, variants);
+            for (k, period) in periods.into_iter().enumerate() {
+                if problem.violation(&problem.usage(&period)) == 0.0
+                    && !candidates.iter().any(|c| c.0 == period)
+                {
+                    candidates.push((period, None, Some(k)));
+                }
+            }
+            if fallback || candidates.is_empty() {
+                match schedule_units(&problem, &settings.engine) {
+                    Ok(unit) => candidates.insert(0, (unit.period, None, None)),
+                    Err(e) if candidates.is_empty() => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
     }
 
-    let mut best: Option<(Plan, Evaluation, Option<f64>)> = None;
+    let mut best: Option<(Plan, Evaluation, Option<f64>, Option<usize>)> = None;
     let mut last_err = None;
-    for (period, alpha) in candidates.drain(..) {
+    for (period, alpha, variant) in candidates.drain(..) {
         let ext = Extraction::Fixed(&period);
         lp_budget(&m, &ext, settings.engine.max_memory_bytes)?;
         let (lp, vars) = build_lp(&m, &ext, Edges::Conservative, None)?;
@@ -1362,15 +1433,21 @@ pub fn schedule_openpit_stockpiles_blending(
                 let plan = plan_from(&m, &period, &vars, &x);
                 let ev = evaluate(&m, &plan);
                 if best.as_ref().is_none_or(|b| ev.v_bin > b.1.v_bin) {
-                    best = Some((plan, ev, alpha));
+                    best = Some((plan, ev, alpha, variant));
                 }
             }
             Err(e @ SchedulingError::InfeasibleSchedule { .. }) => last_err = Some(e),
             Err(e) => return Err(e),
         }
     }
-    let Some((plan0, ev0, alpha)) = best else {
+    let Some((plan0, ev0, alpha, variant)) = best else {
         return Err(last_err.expect("at least one candidate ran"));
+    };
+    let method = match (&settings.period, alpha, variant) {
+        (Some(_), ..) => "fixed",
+        (None, _, Some(_)) => "toposort_variant",
+        (None, Some(_), None) => "lp_toposort",
+        (None, None, None) => "dbs_fallback",
     };
     let (lp, _) = build_lp(
         &m,
@@ -1429,6 +1506,7 @@ pub fn schedule_openpit_stockpiles_blending(
         lp_upper_bound,
         method: method.into(),
         toposort_threshold: alpha,
+        toposort_variant: variant,
         slp_iterations: iters,
         slp_accepted: accepted,
     };

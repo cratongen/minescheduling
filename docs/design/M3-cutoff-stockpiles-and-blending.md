@@ -140,6 +140,7 @@ def schedule_openpit_stockpiles_blending(
     slp_rel_tol: float = 1e-6,
     max_window_free_vars: int = 2000,
     seed: int = 42,
+    toposort_variants: Sequence[int | Mapping[str, Any]] = (),  # L20: extra rounding candidates
 ) -> StockpileScheduleResult: ...
 ```
 
@@ -366,6 +367,32 @@ Validation instances (performance numbers not measured):
   the best wins (`method == "lp_toposort"`). When no rounding meets the mining
   limits, the M1 block engine schedules best-destination values
   (`method == "dbs_fallback"`). `max_window_free_vars` is dropped.
+- **TopoSort variants and the destination pass (L20)**: `toposort_variants` adds the
+  periods of TopoSort variants (M1, L20) to the roundings; `variant_periods` in
+  `crates/openpit/src/routing.rs` builds them. The variants run on a `Problem` that holds
+  each block at its best destination: the `total_tonnes` rows as extraction rows, and the
+  destination and metal rows with the consumption of that destination. The LP usage of the
+  guided capacities comes from the extraction fractions at those destinations, which is
+  exact for the `total_tonnes` rows and an approximation of the joint LP's routing for the
+  others. The routing LP with the periods fixed is the Optimised-Destinations pass of the
+  source (Rudge, Hill, Place and Poblete, Strategic Mine Planning 2026, pp. 487-489), so the
+  14 rows of its Table 3 run with their own meaning here: the extraction-only rows leave the
+  other rows to that LP, and row 3 rearranges. A rearranged block counts against the
+  extraction rows alone. The source charges it to the destination it moves to, which this
+  code does not model. The placement of a rearranging variant then depends on the extraction
+  rows alone, so `rearrange` gives the periods of the extraction form of the same capacity
+  and row 3 gives the periods of row 6: 13 distinct sets of periods from the 14 rows. The
+  variants see no stockpile row, lower limit, or blending bound. Periods that break a
+  mining limit are dropped before the LP, and periods the LP cannot route after it.
+  `lp_upper_bound` is the joint LP as before, which lets every block split between sinks, so
+  it bounds every candidate. A winning variant gives `method == "toposort_variant"` and
+  `toposort_variant`, its place in the list passed (absent from JSON written before L20,
+  read as None). `alpha_points` may be empty when variants are given. When no threshold
+  meets the mining limits, the fallback block schedule joins the candidates as before, so the
+  candidates with variants hold the candidates without them and `v_bin` does not fall. The
+  routing LPs of the candidates run one after another, each under the memory budget. Tests:
+  `python/tests/test_l20_toposort_variants.py` (each variant alone with `alpha_points=()`,
+  the portfolio, a stockpile case, 1, 2, and 8 threads). Time: not measured.
 - **Fixed periods**: the extra keyword `period` routes a given schedule (for
   example `schedule_openpit_dbs(...).period`, `method == "fixed"`);
   `lp_upper_bound` is then NaN.

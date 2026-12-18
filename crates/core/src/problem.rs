@@ -48,6 +48,10 @@ pub struct Problem {
     /// Most the LP optimum can lose to `restrict_to_ultimate_pit`: the numerical slack of its
     /// closure, 0 without the restriction. `solve_bz` adds it to the upper bound.
     pub pit_slack: f64,
+    /// Rows that limit what is mined, as opposed to what a destination takes. Empty when the
+    /// rows are not told apart: each then counts as an extraction row. Only the TopoSort
+    /// variants read it. Set by `with_extraction_rows`.
+    pub extraction: Vec<bool>,
 }
 
 /// Kahn's topological order (predecessors first, ties by node id) and the depth of each node.
@@ -131,6 +135,7 @@ impl Problem {
             depth,
             offset: Vec::new(),
             pit_slack: 0.0,
+            extraction: Vec::new(),
         })
     }
 
@@ -200,6 +205,23 @@ impl Problem {
             self.earliest[u] = e;
         }
         Ok(self)
+    }
+
+    /// Marks the rows that limit extraction, one flag per row.
+    pub fn with_extraction_rows(mut self, extraction: Vec<bool>) -> Result<Self> {
+        if extraction.len() != self.rows.len() {
+            return Err(invalid(format!(
+                "{} extraction flags for {} rows",
+                extraction.len(),
+                self.rows.len()
+            )));
+        }
+        self.extraction = extraction;
+        Ok(self)
+    }
+
+    pub fn is_extraction(&self, r: usize) -> bool {
+        self.extraction.get(r).copied().unwrap_or(true)
     }
 
     /// Predecessors `(j, offset)` of unit `i`.

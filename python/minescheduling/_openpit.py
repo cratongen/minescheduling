@@ -41,6 +41,30 @@ def _optional_count(value: int | None, what: str) -> int | None:
     return int(value)
 
 
+_VARIANT_KEYS = ("weighting", "capacity", "guide", "ore_first", "allow_waste", "rearrange")
+
+
+def _toposort_variants(variants: Any) -> list[Any]:
+    """Each variant as a Table 3 row number or the tuple the extension reads."""
+    if isinstance(variants, (str, Mapping)) or not isinstance(variants, Sequence | range | np.ndarray):
+        raise InvalidInput(f"toposort_variants must be a sequence of variants; got {variants!r}")
+    out: list[Any] = []
+    for v in variants:
+        if isinstance(v, Mapping):
+            unknown = sorted(set(v) - set(_VARIANT_KEYS))
+            if unknown:
+                raise InvalidInput(
+                    f"toposort_variants: unknown keys {unknown}; a variant takes {_VARIANT_KEYS}"
+                )
+            flags = (_flag(v.get(k, False), f"toposort_variants {k}") for k in _VARIANT_KEYS[2:])
+            out.append((str(v.get("weighting", "regular")), str(v.get("capacity", "regular")), *flags))
+        elif isinstance(v, (int, np.integer)) and not isinstance(v, bool) and v >= 1:
+            out.append(int(v))
+        else:
+            raise InvalidInput(f"toposort_variants takes row numbers from 1 or mappings; got {v!r}")
+    return out
+
+
 def schedule_openpit_dbs(
     precedence_arcs: Any,
     horizon: _ext.Horizon,
@@ -61,6 +85,7 @@ def schedule_openpit_dbs(
     exact_threshold_block_periods: int = 2000,
     max_memory_bytes: int | None = None,
     seed: int = 42,
+    toposort_variants: Sequence[int | Mapping[str, Any]] = (),
 ) -> OpenPitScheduleResult:
     """Schedule every block of an open pit into periods to maximize discounted value.
 
@@ -68,7 +93,8 @@ def schedule_openpit_dbs(
     decomposition with maximum-closure pricing, which gives a certified upper bound. The
     fractional schedule is rounded by TopoSort thresholds and by list schedules that dig the
     best paying cones first, and the best one is improved by moves of blocks with their cones
-    and by seeded re-sequencing of short runs of periods. When
+    and by seeded re-sequencing of short runs of periods. ``toposort_variants`` adds more list
+    schedules to that rounding (see Notes). When
     ``N * T <= exact_threshold_block_periods`` branch and bound then solves the full binary
     problem; otherwise sliding window MIPs improve the schedule. Both spend a work budget
     proportional to ``N * T`` and are skipped where it cannot pay for a useful search.
@@ -113,6 +139,14 @@ def schedule_openpit_dbs(
         Memory budget. None uses 70% of the available RAM.
     seed
         Seed of the randomized steps. The same seed gives bit-identical schedules.
+    toposort_variants
+        TopoSort variants added to the rounding; none by default. An entry is a row number
+        of Table 3 of the source in Notes (1 to 14, so ``range(1, 15)`` takes them all), or a
+        mapping with the keys ``weighting`` (``"regular"``, ``"first"``, ``"middle"``,
+        ``"max"``, or ``"zero"``), ``capacity`` (``"regular"``, ``"lp_guided"``,
+        ``"extraction"``, or ``"lp_guided_extraction"``), and the flags ``guide``,
+        ``ore_first``, ``allow_waste``, and ``rearrange``. A key left out is ``"regular"`` or
+        False.
 
     Returns
     -------
@@ -128,6 +162,41 @@ def schedule_openpit_dbs(
         A destination or capacity names an attribute that is not given.
     InfeasibleSchedule
         No schedule meets the hard capacity limits.
+
+    Notes
+    -----
+    A TopoSort variant (Rudge, Hill, Place and Poblete, Strategic Mine Planning 2026,
+    pp. 485-488) is a list schedule of the blocks the LP mines. A block waits until its
+    predecessors have a period. The waiting block of least weight goes next, into the first
+    period with room, counted from the period of its weight.
+
+    ``weighting`` is the period the LP expects the block in: ``"regular"`` the mean period
+    of its LP shares with the unmined share at the horizon, ``"first"`` the first period with
+    a share, ``"max"`` the period with the largest share, and ``"middle"`` half way from the
+    first period to the one that completes the LP share. ``"zero"`` orders the blocks as
+    ``"regular"`` and lets each start in period 0. Blocks of equal weight go by descending
+    value. With ``ore_first`` they go in the reverse of a peel from the bottom of the pit
+    that takes off, again and again, the block of least value no remaining block needs, so
+    waste goes as late as precedence lets it.
+
+    ``capacity`` is the room of a period: ``"regular"`` the upper limits, ``"lp_guided"``
+    what the LP uses of each limit in that period, ``"extraction"`` the ``total_tonnes``
+    limits alone, and ``"lp_guided_extraction"`` what the LP uses of those. With ``guide``
+    the LP usage closes a limit to further blocks, and the block that crosses it has to fit
+    under the upper limit. With ``allow_waste`` a period takes no more blocks once a limit
+    other than ``total_tonnes`` has refused one.
+
+    Each block keeps its best destination here, and ``lp_upper_bound`` bounds the schedules
+    with those destinations. So ``rearrange`` does nothing (row 3 repeats row 2), and after
+    a variant that fills the ``total_tonnes`` limits alone, the blocks over another limit
+    move to later periods with the blocks that need them.
+    :func:`schedule_openpit_stockpiles_blending` runs the same variants with a destination
+    pass. A variant's schedule leaves out the blocks that earn nothing and that no mined block
+    needs, unless a capacity has a lower limit. The variants do not see lower limits.
+
+    The rounding keeps the best of its thresholds, list schedules, and variants, so its NPV
+    with variants is at least its NPV without them. The local search and the MIPs then
+    start from another schedule, and the final NPV can move either way.
 
     Examples
     --------
@@ -172,6 +241,7 @@ def schedule_openpit_dbs(
         int(exact_threshold_block_periods),
         _optional_count(max_memory_bytes, "max_memory_bytes"),
         int(seed),
+        _toposort_variants(toposort_variants),
     )
     return OpenPitScheduleResult(inner)
 

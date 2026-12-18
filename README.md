@@ -146,6 +146,11 @@ The Python package follows the family conventions:
      pricing on the time-expanded precedence graph, TopoSort threshold rounding,
      and multi-period window local-search repair, always reporting the LP upper
      bound and optimality gap.
+   - TopoSort variant portfolio (`toposort_variants` on `schedule_openpit_dbs` and
+     `schedule_openpit_stockpiles_blending`, off by default): the weightings, capacity
+     modes, Ore First order and Allow Waste rule of Rudge et al. (2026) as extra rounding
+     candidates, and the routing LP as the destination pass of the multi-destination
+     schedule.
    - Mining direction inside a bench panel (`schedule_phase_benches` with `bin_sequence`):
      the bins of a panel go in sequence over one period or two consecutive ones, and the
      BZ relaxation prices on two nodes per panel and period.

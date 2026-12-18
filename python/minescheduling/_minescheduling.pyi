@@ -793,6 +793,8 @@ class _StockpileSchedule:
     @property
     def toposort_threshold(self) -> float | None: ...
     @property
+    def toposort_variant(self) -> int | None: ...
+    @property
     def slp_iterations(self) -> int: ...
     @property
     def slp_accepted(self) -> int: ...
@@ -958,6 +960,7 @@ def _schedule_openpit_dbs(
     exact_threshold_block_periods: int,
     max_memory_bytes: int | None,
     seed: int,
+    toposort_variants: Sequence[int | tuple[str, str, bool, bool, bool, bool]],
 ) -> _OpenPitSchedule: ...
 def _generate_schedule_phases(
     schedules: Sequence[_OpenPitSchedule],
@@ -1057,6 +1060,7 @@ def _schedule_openpit_stockpiles_blending(
     slp_rel_tol: float,
     max_memory_bytes: int | None,
     seed: int,
+    toposort_variants: Sequence[int | tuple[str, str, bool, bool, bool, bool]],
 ) -> _StockpileSchedule: ...
 def _schedule_underground_strategic(
     horizon: Horizon,
