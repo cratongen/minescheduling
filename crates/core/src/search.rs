@@ -1026,6 +1026,17 @@ pub fn exact_schedule(
     start: &[i32],
     s: &SearchSettings,
 ) -> Result<Option<(Option<Vec<i32>>, MipStatus)>> {
+    exact_schedule_spanned(p, &[], start, s)
+}
+
+/// As `exact_schedule`, with the rows `y_{first,t} <= y_{last,t+1}` of the pairs of `spans`
+/// (`TimeExpandedGraph::build_spanned`).
+pub fn exact_schedule_spanned(
+    p: &Problem,
+    spans: &[(u32, u32)],
+    start: &[i32],
+    s: &SearchSettings,
+) -> Result<Option<(Option<Vec<i32>>, MipStatus)>> {
     let (n, tt) = (p.n(), p.t());
     let mut idx = vec![usize::MAX; n * tt];
     let mut mip = MipModel::new(Sense::Maximize);
@@ -1057,6 +1068,16 @@ pub fn exact_schedule(
                     &[(a, 1.0), (idx[j as usize * tt + t], -1.0)],
                 )?;
             }
+        }
+    }
+    for &(first, last) in spans {
+        let (first, last) = (first as usize, last as usize);
+        for t in p.earliest[first]..tt.saturating_sub(1) {
+            mip.add_row(
+                f64::NEG_INFINITY,
+                0.0,
+                &[(idx[first * tt + t], 1.0), (idx[last * tt + t + 1], -1.0)],
+            )?;
         }
     }
     for row in &p.rows {

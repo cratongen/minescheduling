@@ -14,7 +14,8 @@
 //! bounds meet. A partition that outgrows `consolidate_above` is merged along the basis of the
 //! master (`consolidate`) before the split. Pricing starts from the flow of the iteration
 //! before; the bound is read from the flow itself (`PseudoflowWorkspace::flow_bound`), so it
-//! holds whatever the warm starts did to the rounding.
+//! holds whatever the warm starts did to the rounding. `solve_bz_contracted` prices on a
+//! smaller graph with the same maximum closure (`sequenced::SplitContraction`).
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -30,6 +31,7 @@ use rayon::prelude::*;
 use crate::error::{Result, SchedulingError, invalid};
 use crate::probe;
 use crate::problem::Problem;
+use crate::sequenced::SplitContraction;
 
 const NONE: u32 = u32::MAX;
 
@@ -94,6 +96,12 @@ pub fn time_expanded_size(p: &Problem) -> (u64, u64) {
 
 impl TimeExpandedGraph {
     pub fn build(p: &Problem) -> Result<Self> {
+        Self::build_spanned(p, &[])
+    }
+
+    /// As `build`, with an arc from `(first, t)` to `(last, t + 1)` for every pair of `spans`:
+    /// a unit `first` mined by period `t` needs the unit `last` mined by `t + 1`.
+    pub fn build_spanned(p: &Problem, spans: &[(u32, u32)]) -> Result<Self> {
         probe::phase("time_expanded_graph");
         let clock = Instant::now();
         let (n, tt) = (p.n(), p.t());
@@ -121,6 +129,17 @@ impl TimeExpandedGraph {
                 if t + 1 < tt {
                     arcs.push((u, node_of[i * tt + t + 1]));
                 }
+            }
+        }
+        for &(first, last) in spans {
+            let (first, last) = (first as usize, last as usize);
+            if p.earliest[last] > p.earliest[first] {
+                return Err(invalid(format!(
+                    "unit {last} opens after unit {first}, which it must follow within a period"
+                )));
+            }
+            for t in p.earliest[first]..tt.saturating_sub(1) {
+                arcs.push((node_of[first * tt + t], node_of[last * tt + t + 1]));
             }
         }
         let arcs_s = clock.elapsed().as_secs_f64();
@@ -446,6 +465,18 @@ fn solve_master(
 
 /// Solves the LP relaxation of `p` by Bienstock-Zuckerberg decomposition.
 pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> Result<BzResult> {
+    solve_bz_contracted(p, te, settings, None)
+}
+
+/// As `solve_bz`, pricing on the contracted graph of `contraction` when there is one. Its
+/// maximum closure has the weight of the maximum closure of `te` and lifts to it, so the master,
+/// the partition and both bounds are those of the uncontracted run.
+pub fn solve_bz_contracted(
+    p: &Problem,
+    te: &TimeExpandedGraph,
+    settings: &BzSettings,
+    mut contraction: Option<&mut SplitContraction>,
+) -> Result<BzResult> {
     if !(settings.rel_tol.is_finite() && settings.rel_tol > 0.0) {
         return Err(invalid(format!(
             "bz_rel_tol must be finite and > 0; got {}",
@@ -563,26 +594,39 @@ pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> R
         let mask = if nv == 0 {
             Vec::new()
         } else {
+            if let Some(c) = contraction.as_deref_mut() {
+                c.price(te, &w);
+                max_abs = c.weights.iter().fold(1.0, |m, v| m.max(v.abs()));
+            }
+            let (graph, weights) = match contraction.as_deref() {
+                Some(c) => (&c.graph, &c.weights[..]),
+                None => (&te.graph, &w[..]),
+            };
             // A tighter tie threshold than the solver default keeps the bound tight: every weak
             // root may hold that much excess.
             let tie = 1e-12 * max_abs;
             let warm = forest.is_some();
             if let Some(ws) = &mut forest {
-                ws.warm_update_with(&te.graph, &w, tie)?;
+                ws.warm_update_with(graph, weights, tie)?;
             }
             let ws = match &mut forest {
                 Some(ws) => ws,
-                none => none.insert(PseudoflowWorkspace::with_tie_threshold(&te.graph, &w, tie)?),
+                none => none.insert(PseudoflowWorkspace::with_tie_threshold(
+                    graph, weights, tie,
+                )?),
             };
             pseudoflow[0] = clock.elapsed().as_secs_f64();
-            let record = run_workspace(&te.graph, ws, SelectionRule::LowestLabel, warm)?;
+            let record = run_workspace(graph, ws, SelectionRule::LowestLabel, warm)?;
             pseudoflow[1] = record.solve_time_s;
             pseudoflow[2] = record.mergers as f64;
             let clock = Instant::now();
-            let mask = ws.closure_mask(&te.graph);
-            bound += ws.flow_bound(&te.graph);
+            let mask = ws.closure_mask(graph);
+            bound += ws.flow_bound(graph);
             pseudoflow[3] = clock.elapsed().as_secs_f64();
-            mask
+            match contraction.as_deref() {
+                Some(c) => c.lift(te, &mask),
+                None => mask,
+            }
         };
         if bound < ub {
             ub = bound;

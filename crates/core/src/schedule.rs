@@ -193,7 +193,7 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
 }
 
 /// `InfeasibleSchedule` for the most violated row, if any row is violated.
-fn infeasible(p: &Problem, usage: &[f64]) -> Option<SchedulingError> {
+pub(crate) fn infeasible(p: &Problem, usage: &[f64]) -> Option<SchedulingError> {
     p.worst_violation(usage)
         .map(|(r, t, amount)| SchedulingError::InfeasibleSchedule {
             period: t,

@@ -999,6 +999,7 @@ def _schedule_phase_benches(
     exact_threshold_block_periods: int,
     max_memory_bytes: int | None,
     seed: int,
+    bin_sequence: NDArray[np.int32] | None = None,
 ) -> _OpenPitSchedule: ...
 def _colour_primary_secondary_stopes(
     num_stopes: int, shared_faces: NDArray[np.int64], strike_order: NDArray[np.float64] | None

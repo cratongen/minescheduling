@@ -146,6 +146,9 @@ The Python package follows the family conventions:
      pricing on the time-expanded precedence graph, TopoSort threshold rounding,
      and multi-period window local-search repair, always reporting the LP upper
      bound and optimality gap.
+   - Mining direction inside a bench panel (`schedule_phase_benches` with `bin_sequence`):
+     the bins of a panel go in sequence over one period or two consecutive ones, and the
+     BZ relaxation prices on two nodes per panel and period.
    - Scheduling units reblocked from the SMUs of a pit (`reblock_smus`,
      `schedule_reblocked_units`): each SMU keeps its own destination inside the unit, on
      the deterministic grades and on realizations that cover part of the SMUs

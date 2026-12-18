@@ -21,10 +21,11 @@ pub mod problem;
 pub mod schedule;
 pub mod search;
 mod sequence;
+pub mod sequenced;
 pub mod toposort;
 
 pub use balance::{PeriodSummary, summarize_periods, verify_mass_and_metal_balance};
-pub use bz::{BzResult, BzSettings, solve_bz};
+pub use bz::{BzResult, BzSettings, solve_bz, solve_bz_contracted};
 pub use economics::{
     BlockEconomics, CapacityLimit, CapacityTarget, DestinationKind, DestinationRule, capacity_rows,
     evaluate_blocks,
@@ -35,3 +36,4 @@ pub use mineplanning_core::rng::Xoshiro256PlusPlus;
 pub use mineplanning_solver::PrecedenceGraph;
 pub use problem::{Problem, SideRow, UNMINED, topo_order};
 pub use schedule::{UnitSchedule, UnitSettings, schedule_units};
+pub use sequenced::{SequencedBins, SplitContraction, schedule_sequenced_bins};

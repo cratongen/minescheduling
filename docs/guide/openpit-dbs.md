@@ -115,6 +115,58 @@ needs bench `b + bench_lag` of phase `k - 1` (or its deepest bench above
 that). A panel goes into one period, so a capacity smaller than the largest
 panel leaves that panel unmined.
 
+## Mining direction inside a panel
+
+`schedule_phase_benches` mines a panel in one period, so a panel larger than the capacity of
+a period stays in the ground. Pass `bin_sequence` and each panel becomes a cluster of bins
+that the schedule mines one after another. This is the Sequenced Bins model of Rudge, Hill,
+Place and Poblete (Strategic Mine Planning 2026, pp. 482-485).
+
+You give one integer per block: the place of its bin in the mining order of its panel. The
+blocks of a panel with the same integer form one bin, and the bins go in ascending order.
+
+- **Parallel advance.** Project the centroids on the advance direction and floor the
+  distance over the strip width.
+- **Radial advance.** Floor the distance from the centre over the ring width.
+
+Four rules tie the bins:
+
+- Inside a panel, a bin needs the bin before it.
+- A panel starts in the period that finishes every panel it needs, or later.
+- A panel started by period `t` is finished by `t + 1`. It takes one period, or its first
+  bins in one period and the rest in the next.
+- Nothing follows the last period, so a panel started there may stop after any bin.
+
+With `y_bt` the cumulative variable of bin `b`, a panel `c` that needs `c'` has
+`y_first(c),t <= y_last(c'),t`, and the two-period rule reads `y_first,t <= y_last,t+1`.
+Each block keeps the destination of best value, as in the block schedule.
+
+Bienstock-Zuckerberg decomposition solves this LP too, with a smaller pricing problem. In a
+closure of the time-expanded graph a panel is not started, started, or finished in each
+period. A started panel was not started the period before and is finished the period after,
+so the bins between its first and its last are free in that period, and the closure takes
+the prefix of them with the most weight. The scheduler finds that split for every panel and
+period from the duals, then prices on a graph with two nodes per panel and period, *started*
+and *finished*, in place of one node per bin and period. Both graphs have the same maximum
+closure, so `lp_upper_bound` and the LP fractions are those of the LP over the bins. The
+time this saves: not measured.
+
+The integer schedule comes from list schedules. They take the panels in the orders the LP
+gives: by expected extraction time of the first bin, and by the first period in which its LP
+fraction reaches each threshold from 0.1 to 0.9. A panel goes in the first period with
+room, whole, or with as many bins as fit and the rest in the next period. When
+`bins * T <= exact_threshold_block_periods`, branch and bound solves the binary problem from
+the best list schedule. Above the threshold you get the list schedule
+(`method == "heuristic"`); the local search and the window MIPs of the block schedule do not
+run on sequenced panels.
+
+Three limits apply. A capacity with a lower limit raises `InvalidInput`. A panel that needs
+more than two periods of some capacity stays unmined with every panel that needs it, so size
+the phases or the limits for two periods a panel. An arc between two blocks of one panel
+must agree with the sequence. Example
+[11-mining-direction](../examples/11-mining-direction/README.md) runs a parallel and a radial
+advance on two nested phases.
+
 ## Designed phases against nested shells
 
 A pit design changes the phases: it adds and removes blocks, and a block on the

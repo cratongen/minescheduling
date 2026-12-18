@@ -158,6 +158,7 @@ def schedule_phase_benches(
     tonnes: NDArray[np.float64] | None = None,
     attributes: Mapping[str, NDArray[np.float64]] | ProtocolObject | None = None,  # arrays, or kind "table"
     bench_lag: int = 2,
+    bin_sequence: NDArray[np.integer] | None = None,  # L19: mining order of the bins of a panel
     sinking_rate_benches_per_period: int | None = None,
     seed: int = 42,
 ) -> OpenPitScheduleResult: ...
@@ -424,7 +425,8 @@ Status: done. What shipped, and where it departs from the sections above:
   none raise `InvalidInput`.
 - `schedule_phase_benches` schedules each (phase, bench) panel as one
   indivisible unit and also takes `exact_threshold_block_periods` and
-  `max_memory_bytes`.
+  `max_memory_bytes`. Its `bin_sequence` keyword (L19, below) turns a panel into a
+  cluster of bins mined in sequence.
 - The branch and bound runs on node limits rather than a clock, so results
   repeat bit for bit. The window MIPs run in two phases: first the capacity
   slack, then NPV.
@@ -529,5 +531,58 @@ Status: done. What shipped, and where it departs from the sections above:
   M5. Tests: `crates/openpit/src/reblock.rs`, `python/tests/test_l17_reblocked_units.py`, and
   the chain with `mineplanning` in `python/tests/test_chain_mineplanning.py`. Scale run:
   `mise run bench:reblock`, recorded in the README.
+- **Sequenced bins along a mining direction (L19)**: `schedule_phase_benches(...,
+  bin_sequence=...)`, in Rust `schedule_sequenced_phase_benches`
+  (`crates/openpit/src/panels.rs`) over `SequencedBins`, `SplitContraction`, and
+  `schedule_sequenced_bins` (`crates/core/src/sequenced.rs`). Source: Rudge, Hill, Place and
+  Poblete, Strategic Mine Planning 2026, pp. 482-485.
+  - Input. One integer per block, the place of its bin in the mining order of its panel.
+    Blocks of a panel with the same integer are one bin. The library takes the sequence and
+    does not build it: a parallel advance is the floored projection of the centroid on the
+    advance direction, a radial one the floored distance from a centre (example 11).
+  - Formulation. The units of the `Problem` are the bins, numbered panel by panel in mining
+    order, with $y_{k+1,t} \le y_{k,t}$ inside a panel and
+    $y_{\mathrm{first}(c),t} \le y_{\mathrm{last}(c'),t}$ for a panel $c$ that needs $c'$ (the
+    panel arcs of the Same Rate path, bench lag included). The two-period rule is
+    $y_{\mathrm{first}(c),t} \le y_{\mathrm{last}(c),t+1}$ for $t < T - 1$
+    (`TimeExpandedGraph::build_spanned`). The Same Rate arc from the first bin to the last
+    in the same period is absent. The issue leaves the last period open: no arc leaves it, so
+    a panel started in period $T - 1$ may stop after any bin and the rest stays unmined.
+  - Destinations. Each block keeps the best destination fixed before the LP, as in the rest
+    of the DBS and panel paths (audit L18, item 6), so the pricing graph has no destination
+    layer and the destination grouping of the source (its Fig 4) is the identity here. The
+    uncontracted graph has $|B| \cdot |T|$ nodes, the contracted one at most $2 |C| |T|$.
+  - Path contraction. A closure of the time-expanded graph leaves a panel not started,
+    started, or finished in each period. A started panel was not started in $t - 1$ and is
+    finished in $t + 1$, so with node weights $w_{k,t}$ of its bins $0..m-1$ the closure gains
+    $w_{0,t} + M_t$, $M_t = \max_{1 \le j \le m-1} \sum_{k=1}^{j-1} w_{k,t}$. The contracted
+    graph has the nodes $S_{c,t}$ of weight $w_{0,t} + M_t$ and $F_{c,t}$ of weight
+    $\sum_k w_{k,t} - w_{0,t} - M_t$, and the arcs $F_t \to S_t$, $F_t \to F_{t+1}$,
+    $S_t \to F_{t+1}$, and $S_{c,t} \to F_{c',t}$. A panel of one bin keeps one node.
+    `solve_bz_contracted` runs pseudoflow on that graph, lifts the closure to the bins with
+    the split index $j$ of each panel and period, and leaves the master, the partition, and
+    both bounds as in `solve_bz`. Pricing time against the uncontracted graph: not measured.
+  - Integer schedule. List schedules take the panels in the orders of the LP (expected
+    extraction time of the first bin, and its alpha points) and put each in the first period
+    with room: whole, or the bins that fit and the rest in the next period. From the last
+    panel back, a panel nothing mined needs is cut to its most valuable prefix (last period)
+    or dropped when it loses value. When bins times periods is within the exact threshold,
+    `exact_schedule_spanned` solves the binary problem with the two-period rows from the
+    best list schedule. The cone moves, the re-sequencing, and the window MIPs of
+    `schedule_units` assume plain precedence and do not run here, so above the threshold the
+    list schedule is the result.
+  - Departures. `restrict_to_ultimate_pit` does not run: the maximum closure of the bins can
+    hold part of a panel, which the two-period rule forbids before the last period. Rows
+    with a lower limit raise `InvalidInput`, because the list schedules cannot meet them. An
+    arc between two blocks of one panel must agree with the sequence. The result has no
+    field for the sequence; the scheduler checks it before it returns (`SequencedBins::feasible`).
+  - Tests. `crates/core/tests/sequenced.rs`: the contracted closure against pseudoflow on
+    the uncontracted graph, the contracted bound against the uncontracted run and the full LP
+    by simplex, the exact schedule against enumeration.
+    `crates/openpit/src/panels.rs`: two phases, three benches, four bins a panel, eight
+    periods (192 bin-periods), the bound against the uncontracted LP by `SimplexSolver` to
+    1e-6 relative and the schedule against the binary MIP by `BranchAndBoundSolver`, with the
+    prefix rule and the balance. `python/tests/test_l19_sequenced_bins.py`: the same through
+    Python against an enumeration in NumPy.
 - There is no `criterion` harness and no `mise run bench` task yet.
 - Benchmarks of section 7 are not measured.

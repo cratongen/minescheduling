@@ -78,7 +78,7 @@ every period close on the mined blocks.
 
 | Area | Functions | Guide | Example |
 | --- | --- | --- | --- |
-| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches`, `benchmark_designed_phases` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md) |
+| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches`, `benchmark_designed_phases` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md), [11](examples/11-mining-direction/README.md) |
 | Waste dump placement | `schedule_waste_dumps` | [guide](guide/openpit-dbs.md) | [09](examples/09-waste-dumps/README.md) |
 | Reblocked units over SMU detail | `reblock_smus`, `schedule_reblocked_units`, `aggregate_smu_realizations`, `schedule_reblocked_stochastic` | [open pit](guide/openpit-dbs.md), [stochastic](guide/stochastic.md) | [10](examples/10-reblocked-units/README.md) |
 | Underground activity scheduling | `schedule_underground_activities`, `colour_primary_secondary_stopes` | [guide](guide/underground-activity.md) | [02](examples/02-underground-activity/README.md) |

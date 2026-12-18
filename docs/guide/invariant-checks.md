@@ -8,7 +8,7 @@ cannot meet raises `InfeasibleSchedule` and names the row.
 
 | Result | Method | What it rechecks |
 | --- | --- | --- |
-| `OpenPitScheduleResult` | `verify_balance()` | Mined tonnes and metal of each period against the destination totals, to 1e-9 relative. The scheduler also checks precedence and every capacity row before it returns. |
+| `OpenPitScheduleResult` | `verify_balance()` | Mined tonnes and metal of each period against the destination totals, to 1e-9 relative. The scheduler also checks precedence and every capacity row before it returns, and with `bin_sequence` that every panel mines a prefix of its bins in one period or two consecutive ones. |
 | `DumpScheduleResult` | `verify()` | Volume balance per source and period, flows only on open pairs, dump capacities, stockpile inventories that end empty, `full_by` deadlines, the lift order, and the haulage work. It returns the worst violation relative to the largest volume or capacity and raises above 1e-6. |
 | `ReblockedUnits` | `verify_balance()` | Tonnes, value, and tonnes and attribute mass at each destination of every unit against its SMUs, to 1e-9 relative, and every SMU inside the lattice cell of its unit |
 | `UnitRealizations` | `verify_balance()` | In every realization, tonnes and attribute mass at each destination and the value summed over the units against the sums over the SMUs, to 1e-9 relative |

@@ -6,7 +6,7 @@ use minescheduling_core::{BzSettings, UnitSettings};
 use minescheduling_openpit::{
     BlockInput, DbsSettings, GridShape, OpenPitSchedule, PhaseBenchmark, PhaseDesign,
     PhaseSettings, PhaseSource, benchmark_designed_phases, generate_schedule_phases,
-    schedule_openpit_dbs, schedule_phase_benches,
+    schedule_openpit_dbs, schedule_phase_benches, schedule_sequenced_phase_benches,
 };
 use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
@@ -657,7 +657,7 @@ fn _generate_schedule_phases(
 }
 
 #[pyfunction]
-#[pyo3(signature = (phase_id, coords, tonnes, attributes, arcs, horizon, destinations, capacities, bench_lag, sinking_rate, exact_threshold_block_periods, max_memory_bytes, seed))]
+#[pyo3(signature = (phase_id, coords, tonnes, attributes, arcs, horizon, destinations, capacities, bench_lag, sinking_rate, exact_threshold_block_periods, max_memory_bytes, seed, bin_sequence=None))]
 fn _schedule_phase_benches(
     py: Python,
     phase_id: PyReadonlyArray1<i32>,
@@ -673,10 +673,15 @@ fn _schedule_phase_benches(
     exact_threshold_block_periods: usize,
     max_memory_bytes: Option<u64>,
     seed: u64,
+    bin_sequence: Option<PyReadonlyArray1<i32>>,
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
     let phase_id = phase_id.as_slice()?.to_vec();
+    let bin_sequence = match &bin_sequence {
+        Some(b) => Some(b.as_slice()?.to_vec()),
+        None => None,
+    };
     let horizon = horizon.inner.clone();
     let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
     let caps: Vec<_> = capacities.iter().map(|c| c.inner.clone()).collect();
@@ -691,10 +696,13 @@ fn _schedule_phase_benches(
         sinking_rate_benches_per_period: sinking_rate,
     };
     let inner = py
-        .detach(|| {
-            schedule_phase_benches(
+        .detach(|| match &bin_sequence {
+            Some(bins) => schedule_sequenced_phase_benches(
+                blocks, &phase_id, bins, arcs, &horizon, &dests, &caps, bench_lag, &settings,
+            ),
+            None => schedule_phase_benches(
                 blocks, &phase_id, arcs, &horizon, &dests, &caps, bench_lag, &settings,
-            )
+            ),
         })
         .map_err(to_py)?;
     Ok(PySchedule { inner })

@@ -360,6 +360,7 @@ def schedule_phase_benches(
     tonnes: Any = None,
     attributes: Mapping[str, Any] | Any = None,
     bench_lag: int = 2,
+    bin_sequence: Any = None,
     sinking_rate_benches_per_period: int | None = None,
     exact_threshold_block_periods: int = 2000,
     max_memory_bytes: int | None = None,
@@ -370,6 +371,15 @@ def schedule_phase_benches(
     A panel needs the panels its blocks' arcs reach, and panel ``(k, b)`` also needs the
     deepest bench no deeper than ``b + bench_lag`` of phase ``k - 1``, so each pushback
     leads the next by ``bench_lag`` benches. Every block takes its panel's period.
+
+    With ``bin_sequence`` a panel is a cluster of bins mined in sequence (Rudge et al.,
+    Strategic Mine Planning 2026, pp. 482-485). The blocks of a panel that share a value
+    form one bin, and the bins go in ascending value: the mining direction. A panel starts
+    in the period that finishes the panels it needs, or later. It takes one period, or two
+    consecutive ones with its first bins in the first and the rest in the second. A panel
+    started in the last period may stop after any bin. The LP relaxation has one variable
+    per bin and period and prices on a contracted graph of two nodes per panel and
+    period; ``lp_upper_bound`` is its optimum within the relative tolerance 1e-6.
 
     Parameters
     ----------
@@ -382,10 +392,18 @@ def schedule_phase_benches(
         As in :func:`schedule_openpit_dbs`.
     bench_lag
         Benches by which an earlier phase leads the next.
+    bin_sequence
+        Integer per block, shape (N,): the place of the block's bin in the mining order of
+        its panel, read only for blocks in a phase. For a parallel advance, floor the
+        distance of the centroid along the advance direction over the bin width. For a
+        radial advance, do the same with the distance from the centre. None schedules
+        every panel as one unit.
     sinking_rate_benches_per_period
         At most this many new benches per period.
     exact_threshold_block_periods
-        Solve the full binary panel problem when ``panels * T`` is at most this.
+        Solve the full binary panel problem when ``panels * T`` is at most this, or
+        ``bins * T`` with ``bin_sequence``. Above it a sequenced schedule is the best
+        list schedule in the orders of the LP (``method == "heuristic"``).
     max_memory_bytes
         Memory budget. None uses 70% of the available RAM.
     seed
@@ -394,12 +412,15 @@ def schedule_phase_benches(
     Returns
     -------
     OpenPitScheduleResult
-        Block periods and destinations; LP fractions are those of each block's panel.
+        Block periods and destinations; LP fractions are those of each block's panel, or
+        of its bin with ``bin_sequence``.
 
     Raises
     ------
     InvalidInput
         A phase block that needs a block outside every phase, or cyclic panel precedence.
+        With ``bin_sequence``: a capacity with a lower limit, or a block sequenced before
+        a block of its own panel that it needs.
     InfeasibleSchedule
         No panel schedule meets the hard capacity limits.
     """
@@ -419,6 +440,16 @@ def schedule_phase_benches(
             f"phase_id must be an integer array of shape ({n},); got {phase.shape} {phase.dtype}"
         )
     lag = _optional_count(bench_lag, "bench_lag")
+    bins = None
+    if bin_sequence is not None:
+        bins = np.asarray(bin_sequence)
+        if bins.shape != (n,) or bins.dtype.kind not in "iu":
+            raise InvalidInput(
+                f"bin_sequence must be an integer array of shape ({n},); got {bins.shape} {bins.dtype}"
+            )
+        if bins.size and (bins.min() < -(2**31) or bins.max() >= 2**31):
+            raise InvalidInput("bin_sequence must fit in 32-bit integers")
+        bins = np.ascontiguousarray(bins, dtype=np.int32)
     inner = _ext._schedule_phase_benches(
         np.ascontiguousarray(phase, dtype=np.int32),
         blocks.coords,
@@ -433,6 +464,7 @@ def schedule_phase_benches(
         int(exact_threshold_block_periods),
         _optional_count(max_memory_bytes, "max_memory_bytes"),
         int(seed),
+        bins,
     )
     return OpenPitScheduleResult(inner)
 

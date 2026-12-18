@@ -22,7 +22,7 @@ pub use blending::BlendingConstraint;
 pub use dbs::{BlockInput, DbsSettings, OpenPitSchedule, schedule_openpit_dbs};
 pub use dumps::{DumpInputs, DumpObjective, DumpSchedule, DumpSettings, schedule_waste_dumps};
 pub use lane::{LaneConfig, LaneCutoffSchedule, optimize_lane_cutoffs};
-pub use panels::schedule_phase_benches;
+pub use panels::{schedule_phase_benches, schedule_sequenced_phase_benches};
 pub use phases::{
     GridShape, PhaseDesign, PhaseSettings, PhaseSource, cluster_1d, generate_schedule_phases,
 };
