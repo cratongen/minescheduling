@@ -146,6 +146,10 @@ The Python package follows the family conventions:
      pricing on the time-expanded precedence graph, TopoSort threshold rounding,
      and multi-period window local-search repair, always reporting the LP upper
      bound and optimality gap.
+   - Scheduling units reblocked from the SMUs of a pit (`reblock_smus`,
+     `schedule_reblocked_units`): each SMU keeps its own destination inside the unit, on
+     the deterministic grades and on realizations that cover part of the SMUs
+     (`aggregate_smu_realizations`, `schedule_reblocked_stochastic`).
 2. **Cut-off grade policy**:
    - Dynamic life-of-mine cut-off grade optimization balancing mining, milling,
      and refining capacities via backward dynamic programming over remaining
@@ -523,6 +527,31 @@ larger gap.
 The pseudoflow pricing of the BZ relaxation limits the large runs. In one run each it took
 49 s of 59 s for the open pit at 200,000 blocks, 277 s of 331 s at 1,000,000, and 14 s of
 27 s for the stochastic schedule. MineLib instances are not measured.
+
+`mise run bench:reblock` runs the reblock chain once from a cold process on a seeded
+synthetic model of 2 m SMUs: a thin dipping copper lens, seven slope domains at 57 and 35
+degrees, and air above an uneven surface. `mineplanning-pit` builds the slope precedence and
+solves the ultimate pit on the SMUs. The SMUs of the pit become units of 5 x 5 x 5 SMUs with
+precedence from the same slope table on the unit lattice, and the units are scheduled over 10
+periods on the deterministic grades and on 20 seeded realizations that cover the SMUs within
+2.5 cells of the lens. The binary checks the balance between SMUs and units (per realization
+in the stochastic step), the unit precedence, the limits, and the LP bound. One run on
+2026-12-17 on the machine above, CPU load 9 % before the run. Another build may have run
+beside it, and the run was not repeated, so the spread is not measured.
+
+| Step | Result | Time |
+|---|---|---|
+| Slope precedence and ultimate pit on the SMUs | $800 \times 500 \times 65$ cells (26,000,000), 337,056,837 arcs, 5,467,248 SMUs in the pit | 124.4 s |
+| Reblock | 51,672 units, 15,357 of them cut by the pit shell or the surface; balance residual 7.1e-15 | 0.9 s |
+| Unit slope precedence | 709,140 arcs | 0.1 s |
+| Deterministic schedule | 48,717 units mined, mining and mill limits, gap 0.49 % | 28.5 s |
+| Realizations into units | 451,278 SMUs, 20 realizations, chunks of 65,536 SMUs; balance residual 2.1e-15 | 1.5 s |
+| Stochastic schedule | 48,782 units mined, mining and mill target rows, gap 0.21 % | 32.2 s |
+| Whole chain | | 189.3 s |
+
+The peak working set of the process was 15.25 GB, reached in the pit step. The working set
+read at the end of the later steps was 1.09 GB after the deterministic schedule and 0.39 GB
+after the stochastic schedule; the peak inside those steps was not measured on its own.
 
 ## License
 

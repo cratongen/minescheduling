@@ -516,7 +516,7 @@ fn _benchmark_designed_phases(
     Ok(PyPhaseBenchmark { inner })
 }
 
-fn engine(
+pub(crate) fn engine(
     bz_rel_tol: f64,
     bz_max_iters: usize,
     alpha_points: Vec<f64>,

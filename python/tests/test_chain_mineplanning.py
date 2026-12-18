@@ -1,7 +1,8 @@
 """Cross-library chain: a seeded block model goes through mineplanning slope precedence,
 ultimate pit, and pushbacks into minescheduling open-pit schedules. Rock tonnes, ore tonnes,
 and contained metal close between the block model inside the pit, the mineplanning reserve
-tables, and the sum over schedule periods. Run ``mise run py:mineplanning`` to install the
+tables, and the sum over schedule periods. A second chain takes a pit solved on 2 m SMUs into
+10 m units with slope precedence built on the unit lattice. Run ``mise run py:mineplanning`` to install the
 sibling checkout; without it the module skips."""
 
 from __future__ import annotations
@@ -157,3 +158,94 @@ def test_block_model_to_pit_to_openpit_schedule_balance():
     sums = _check_schedule(dbs, sub_arcs, tonnes[idx], grade[idx], ore[idx], np.ones(idx.size, bool))
     for got, want in zip(sums, bm, strict=True):
         _close(got, want)
+
+
+def test_smu_pit_to_reblocked_units_with_slope_precedence_on_the_unit_lattice():
+    nx, ny, nz, smu, f = 40, 30, 20, 2.0, 5
+    rng = np.random.default_rng(11)
+    z, y, x = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+    core = np.exp(-(((x - 19.5) / 9.0) ** 2) - ((y - 14.5) / 7.0) ** 2)
+    cu = core * (1.3 - 0.04 * z) * rng.lognormal(0.0, 0.5, size=core.shape)
+    density = 2.6 + 0.2 * rng.random(core.shape)
+    model = {
+        "origin": (0.0, 0.0, 0.0),
+        "size": (smu, smu, smu),
+        "count": (nx, ny, nz),
+        "columns": {"density": density, "cu": cu, "domain": np.zeros(core.shape, dtype=np.int32)},
+    }
+    tonnes, grade = density.ravel() * smu**3, cu.ravel()
+    slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(0, 0.0, 70.0, 10.0, 5.0, 4.0)])
+    econ = mp.EconomicModel(
+        [
+            mp.Destination("waste", kind="waste", mining_cost_per_t=MINE),
+            mp.Destination(
+                "mill",
+                kind="process",
+                grade_attr="cu",
+                price=PRICE,
+                recovery=RECOVERY,
+                mining_cost_per_t=MINE,
+                processing_cost_per_t=PROC,
+            ),
+        ]
+    )
+    pit = mp.solve_ultimate_pit(model, mp.build_slope_precedence(model, slopes), econ)
+    mask = np.asarray(pit.mask)
+    ore = np.asarray(pit.destination_idx) == 1
+    assert 0 < mask.sum() < mask.size and (ore & mask).any() and (~ore & mask).any()
+
+    dests = [
+        ms.DestinationRule(
+            "mill",
+            "mill",
+            metal_attribute="cu",
+            recovery=RECOVERY,
+            net_price=PRICE,
+            processing_cost_per_t=PROC,
+            mining_cost_per_t=MINE,
+        ),
+        ms.DestinationRule("waste", "waste", mining_cost_per_t=MINE),
+    ]
+    units = ms.reblock_smus(model, dests, factor=(f, f, f), in_pit=mask)
+    # The SMUs of the units are the pit, routed as mineplanning routes them.
+    assert np.array_equal(units.smu_cell, np.flatnonzero(mask))
+    assert np.array_equal(units.smu_destination == 0, ore[mask])
+    bm = (tonnes[mask].sum(), tonnes[mask & ore].sum(), (tonnes * grade)[mask & ore].sum())
+    _close(pit.total_tonnes, bm[0])
+    _close(units.tonnes.sum(), bm[0])
+    _close(units.destination_tonnes[:, 0].sum(), bm[1])
+    _close(units.destination_metal("cu")[:, 0].sum(), bm[2])
+    assert units.verify_balance() <= REL
+    assert np.bincount(units.smu_unit).min() < f**3, "the pit shell cuts no unit"
+
+    # The same slope table on the unit lattice; cells without a unit are air.
+    lattice = units.unit_model()
+    lattice["columns"]["domain"] = np.zeros(lattice["columns"]["density"].shape, dtype=np.int32)
+    arcs = np.asarray(mp.build_slope_precedence(lattice, slopes, max_bench_span=3).arcs, dtype=np.int64)
+    unit_arcs = units.unit_arcs(arcs)
+    centres = units.unit_centres
+    assert unit_arcs.size and np.all(centres[unit_arcs[:, 1], 2] > centres[unit_arcs[:, 0], 2])
+
+    horizon = ms.Horizon([1.0] * T, discount_rate=0.10)
+    caps = [
+        ms.CapacityLimit("mining", "total_tonnes", upper=[1.3 * bm[0] / T] * T),
+        ms.CapacityLimit("milling", "destination_tonnes:mill", upper=[1.3 * bm[1] / T] * T),
+    ]
+    res = ms.schedule_reblocked_units(units, arcs, horizon, caps, seed=3)
+    period = np.asarray(res.period)
+    unit_period = period[np.unique(units.smu_unit, return_index=True)[1]]
+    assert np.array_equal(period, units.to_smus(unit_period)) and np.any(period >= 0)
+    i, j = unit_arcs[:, 0], unit_arcs[:, 1]
+    sel = unit_period[i] >= 0
+    assert np.all((unit_period[j][sel] >= 0) & (unit_period[j][sel] <= unit_period[i][sel]))
+
+    smu_t, smu_g, smu_ore = tonnes[mask], grade[mask], ore[mask]
+    table = res.period_table()
+    for t in range(T):
+        s = period == t
+        _close(table["mined_tonnes"][t], smu_t[s].sum())
+        _close(table["mill_tonnes"][t], smu_t[s & smu_ore].sum())
+        _close(table["mill_cu_metal"][t], (smu_t * smu_g)[s & smu_ore].sum())
+        assert table["mill_tonnes"][t] <= 1.3 * bm[1] / T * (1 + REL)
+    assert res.verify_balance() <= REL
+    assert res.npv <= res.lp_upper_bound * (1 + 1e-7) + 1e-6

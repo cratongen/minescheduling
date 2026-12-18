@@ -27,12 +27,14 @@ from minescheduling._minescheduling import (
     _OpenPitSchedule,
     _PeriodReport,
     _PhaseBenchmark,
+    _ReblockedUnits,
     _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
     _TransitionStudy,
     _UndergroundSchedule,
     _UndergroundStrategicSchedule,
+    _UnitRealizations,
 )
 from minescheduling._openpit import (
     PhaseBenchmarkResult,
@@ -40,6 +42,14 @@ from minescheduling._openpit import (
     generate_schedule_phases,
     schedule_openpit_dbs,
     schedule_phase_benches,
+)
+from minescheduling._reblock import (
+    ReblockedUnits,
+    UnitRealizations,
+    aggregate_smu_realizations,
+    reblock_smus,
+    schedule_reblocked_stochastic,
+    schedule_reblocked_units,
 )
 from minescheduling._report import PeriodReport, activity_gantt_table, summarize_period_schedule
 from minescheduling._shortterm import ShortTermScheduleResult, schedule_shortterm
@@ -92,12 +102,14 @@ for _cls in (
     _OpenPitSchedule,
     _PeriodReport,
     _PhaseBenchmark,
+    _ReblockedUnits,
     _ShortTermSchedule,
     _StochasticSchedule,
     _StockpileSchedule,
     _TransitionStudy,
     _UndergroundSchedule,
     _UndergroundStrategicSchedule,
+    _UnitRealizations,
 ):
     copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
 del _cls
@@ -125,6 +137,7 @@ __all__ = [
     "PhaseDesignResult",
     "RateEntry",
     "RealizationChunk",
+    "ReblockedUnits",
     "ShortTermScheduleResult",
     "SolverError",
     "StochasticScheduleResult",
@@ -136,8 +149,10 @@ __all__ = [
     "UndergroundActivityScheduleResult",
     "UndergroundCapacity",
     "UndergroundStrategicScheduleResult",
+    "UnitRealizations",
     "__version__",
     "activity_gantt_table",
+    "aggregate_smu_realizations",
     "benchmark_designed_phases",
     "colour_primary_secondary_stopes",
     "datasets",
@@ -145,9 +160,12 @@ __all__ = [
     "generate_schedule_phases",
     "optimize_lane_cutoffs",
     "optimize_transition_depth",
+    "reblock_smus",
     "schedule_openpit_dbs",
     "schedule_openpit_stockpiles_blending",
     "schedule_phase_benches",
+    "schedule_reblocked_stochastic",
+    "schedule_reblocked_units",
     "schedule_shortterm",
     "schedule_stochastic",
     "schedule_underground_activities",

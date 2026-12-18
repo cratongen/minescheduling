@@ -18,3 +18,9 @@ Two-stage stochastic scheduling over equally probable realizations. The
 ::: minescheduling.TargetDeviationRow
 
 ::: minescheduling.PeriodCvarConfig
+
+::: minescheduling.aggregate_smu_realizations
+
+::: minescheduling.UnitRealizations
+
+::: minescheduling.schedule_reblocked_stochastic

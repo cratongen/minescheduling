@@ -8,7 +8,7 @@ use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError};
 use serde::{Deserialize, Serialize};
 
 use crate::stockpile::Pile;
-use crate::store::RealizationChunkView;
+use crate::store::{RealizationChunkView, RoutedView};
 
 pub(crate) fn invalid(m: impl Into<String>) -> SchedulingError {
     SchedulingError::InvalidInput(m.into())
@@ -616,6 +616,36 @@ impl Model {
     /// is the one reported.
     pub fn validate_chunk(&self, view: &RealizationChunkView<'_>, names: &[String]) -> Result<()> {
         let s = self.s;
+        if let Some(r) = &view.routed {
+            if self.stage != DestinationStage::Recourse
+                || !self.piles.is_empty()
+                || !self.allowed.is_empty()
+            {
+                return Err(invalid(
+                    "reblocked units are routed per SMU and realization: they take destination_stage \"recourse\", no stockpiles, and no domain destinations",
+                ));
+            }
+            let cells = view.num_units * s * self.dests.len();
+            if r.tonnes.len() != cells
+                || r.metal.len() != cells * self.nq
+                || r.value.len() != view.num_units * s
+            {
+                return Err(invalid(format!(
+                    "the routed chunk at unit {} has arrays of the wrong length",
+                    view.first_unit
+                )));
+            }
+            let bad = |v: &&f64| !(v.is_finite() && **v >= 0.0);
+            if r.tonnes.iter().any(|v| bad(&v))
+                || r.metal.iter().any(|v| bad(&v))
+                || r.value.iter().any(|v| !v.is_finite())
+            {
+                return Err(invalid(format!(
+                    "the routed chunk at unit {} holds a negative or non-finite tonnage, attribute mass, or value",
+                    view.first_unit
+                )));
+            }
+        }
         for u in 0..view.num_units {
             let unit = view.first_unit + u;
             for sc in 0..s {
@@ -682,6 +712,9 @@ impl Model {
         out: &mut [f64],
         dest: &mut [u32],
     ) {
+        if let Some(r) = &view.routed {
+            return self.routed_unit(r, view.first_unit + u, u, out, dest);
+        }
         let s = self.s;
         let lay = self.layout();
         let fs = self.first_stage_dest(view, u);
@@ -763,6 +796,78 @@ impl Model {
         out[lay.ev()] = ev.total();
         out[lay.ev() + 1] = ev_rec.total();
         out[lay.ev() + 2] = fs.map_or(f64::NAN, |(_, v)| v - cost);
+    }
+
+    /// Tonnes and metal (the mass of the destination's metal attribute, 0 at waste) that
+    /// routed local unit `u` sends to destination `d` in scenario `sc`.
+    pub(crate) fn routed_to(
+        &self,
+        r: &RoutedView<'_>,
+        u: usize,
+        sc: usize,
+        d: usize,
+    ) -> (f64, f64) {
+        let k = (u * self.s + sc) * self.dests.len() + d;
+        let metal = match self.dest_attr[d] {
+            Some(a) if self.dests[d].kind.is_processing() => r.metal[k * self.nq + a],
+            _ => 0.0,
+        };
+        (r.tonnes[k], metal)
+    }
+
+    /// The record of a unit whose SMUs were routed one by one: every entry is a sum over the
+    /// destinations the unit feeds. `dest` gets the destination that takes most of its tonnes.
+    fn routed_unit(
+        &self,
+        r: &RoutedView<'_>,
+        unit: usize,
+        u: usize,
+        out: &mut [f64],
+        dest: &mut [u32],
+    ) {
+        let (s, nd, na) = (self.s, self.dests.len(), self.nq);
+        let lay = self.layout();
+        let cost = self.unit_cost.get(unit).copied().unwrap_or(0.0);
+        let mut ev = NeumaierSum::new();
+        for sc in 0..s {
+            let k = (u * s + sc) * nd;
+            let ton = &r.tonnes[k..k + nd];
+            let mass = |d: usize, a: usize| r.metal[(k + d) * na + a];
+            // Attribute mass over the processing destinations.
+            let processed = |a: usize| -> f64 {
+                (0..nd)
+                    .filter(|&d| self.dests[d].kind.is_processing())
+                    .map(|d| mass(d, a))
+                    .sum()
+            };
+            let v = r.value[u * s + sc] - cost;
+            ev.add(self.probs[sc] * v);
+            let mut major = 0;
+            for d in 1..nd {
+                if ton[d] > ton[major] {
+                    major = d;
+                }
+            }
+            dest[sc] = major as u32;
+            out[lay.v() + sc] = v;
+            out[lay.ton() + sc] = ton.iter().sum();
+            out[lay.met() + sc] = (0..nd).map(|d| self.routed_to(r, u, sc, d).1).sum();
+            for (row, m) in self.measure.iter().enumerate() {
+                let (a, b) = match *m {
+                    Measure::Tonnes => (ton.iter().sum(), 0.0),
+                    Measure::Dest(d0) => (ton[d0], 0.0),
+                    Measure::Metal(at) => (processed(at), 0.0),
+                    Measure::Grade(d0, at) => (mass(d0, at), ton[d0]),
+                    Measure::Attr(at, Some(d0)) => (mass(d0, at), 0.0),
+                    Measure::Attr(at, None) => ((0..nd).map(|d| mass(d, at)).sum(), 0.0),
+                };
+                out[lay.a(row) + sc] = a;
+                out[lay.b(row) + sc] = b;
+            }
+        }
+        out[lay.ev()] = ev.total();
+        out[lay.ev() + 1] = ev.total();
+        out[lay.ev() + 2] = f64::NAN;
     }
 
     /// Coefficient records and destinations of every unit of a chunk, computed in parallel

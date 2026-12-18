@@ -12,6 +12,7 @@ pub mod cvar;
 mod eval;
 mod exact;
 pub mod model;
+pub mod reblock;
 pub mod schedule;
 mod search;
 mod stockpile;
@@ -19,11 +20,15 @@ pub mod store;
 pub mod transition;
 
 pub use model::{DestinationStage, PeriodCvar, TargetKind, TargetRow};
+pub use reblock::{
+    RealizationAggregator, SmuChunkView, UnitRealizations, schedule_reblocked_stochastic,
+};
 pub use schedule::{
     Provenance, StochasticSchedule, StochasticSettings, evaluate_fixed_schedule,
     schedule_stochastic,
 };
 pub use store::{
-    ChunkedRealizationSource, DenseRealizations, RealizationChunkView, ScenarioSubset, stream,
+    ChunkedRealizationSource, DenseRealizations, RealizationChunkView, RoutedView, ScenarioSubset,
+    stream,
 };
 pub use transition::{TransitionInputs, TransitionStudy, optimize_transition_depth};

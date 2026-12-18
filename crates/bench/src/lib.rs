@@ -5,6 +5,8 @@
 //! capacities, mass and metal balance, the LP bound), and returns the timed work as a
 //! closure. The tests below run every builder on a small model.
 
+pub mod reblock;
+
 use std::collections::BTreeMap;
 
 use minescheduling_core::bz::TimeExpandedGraph;

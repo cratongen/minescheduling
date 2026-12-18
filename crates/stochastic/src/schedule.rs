@@ -75,7 +75,8 @@ pub struct StochasticSchedule {
     pub destination_stage: DestinationStage,
     pub period_cvar_config: Option<PeriodCvar>,
     pub period: Vec<i32>,
-    /// Destination of each mined unit in each scenario, -1 when unmined.
+    /// Destination of each mined unit in each scenario, -1 when unmined. A reblocked unit can
+    /// feed several destinations; it reports the one that takes most of its tonnes.
     pub destination: Vec<i32>,
     /// Expected undiscounted value at the scheduling stage, with recourse, and first-stage.
     pub expected_value: Vec<f64>,
@@ -1227,6 +1228,14 @@ fn report(
                     destination[i * s + sc] = d as i32;
                     let ton = rec[lay.ton() + sc];
                     mined_tonnes[t * s + sc] += ton;
+                    if let Some(r) = &view.routed {
+                        for d in 0..nd {
+                            let (ton, metal) = m.routed_to(r, u, sc, d);
+                            destination_tonnes[(d * tt + t) * s + sc] += ton;
+                            destination_metal[(d * tt + t) * s + sc] += metal;
+                        }
+                        continue;
+                    }
                     destination_tonnes[(d * tt + t) * s + sc] += ton;
                     destination_metal[(d * tt + t) * s + sc] += rec[lay.met() + sc];
                     if piles && let Some((pk, j)) = m.bin(&view, u, sc) {

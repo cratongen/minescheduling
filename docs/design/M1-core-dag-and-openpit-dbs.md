@@ -514,5 +514,20 @@ Status: done. What shipped, and where it departs from the sections above:
   and timed exits are NaN distances. Solve time at the source's size: not measured. Test:
   `python/tests/test_l12_waste_dumps.py`, matched against mining-kb
   `scheduling-extensions/py/test_landform_dump_mip.py` to 1e-12.
+- **Reblocked units over SMU detail (L17)**: `reblock_smus` and `schedule_reblocked_units`
+  (`crates/openpit/src/reblock.rs`). SMUs on a regular lattice, given by their cell, are routed
+  one by one (the destination rules, or the argmax of caller values with ties to waste first)
+  and summed into the cells of a lattice `factor` times coarser. Units are numbered by
+  ascending lattice cell, so `factor = (1, 1, 1)` on SMUs in lattice order builds the same
+  `Problem` as `schedule_openpit_dbs` and the schedules are equal. The capacity rows are the
+  SMU-level rows summed per unit. The result is an `OpenPitSchedule` over the SMUs (period of
+  the unit, destination of the SMU), which keeps the period tables, the balance check, and the
+  JSON form. Precedence arrives as arcs between cells of the unit lattice; the slope builder
+  lives in `mineplanning-pit`, which the library crates do not depend on, so the caller builds
+  the arcs (`ReblockedUnits.unit_model()` gives the lattice with air where no unit exists) and
+  `unit_arcs` renumbers them and follows chains through empty cells. The stochastic side is in
+  M5. Tests: `crates/openpit/src/reblock.rs`, `python/tests/test_l17_reblocked_units.py`, and
+  the chain with `mineplanning` in `python/tests/test_chain_mineplanning.py`. Scale run:
+  `mise run bench:reblock`, recorded in the README.
 - There is no `criterion` harness and no `mise run bench` task yet.
 - Benchmarks of section 7 are not measured.

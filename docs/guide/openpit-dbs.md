@@ -165,6 +165,45 @@ source reach the optima of that check. The solve time at the size of the source 
 [09-waste-dumps](../examples/09-waste-dumps/README.md) places the waste of two pits in a
 tailings wall, two dumps, and a growth-medium stockpile.
 
+## Reblocked units over SMU detail
+
+A pit solved on 2 m SMUs holds millions of blocks, too many to schedule one by one. A 10 m
+block model of the same pit is small enough, but a 10 m block goes whole to the mill or to
+the dump on its mean grade, and the selectivity of the SMUs is gone. `reblock_smus` keeps
+both. It sends each SMU to its own best destination, then adds its tonnes, attribute mass,
+and value to the cell of a coarser lattice that holds it, `factor` SMUs along each axis.
+`schedule_reblocked_units` moves a unit as one piece, and each capacity row counts the SMU
+sums: the mill takes the ore SMUs of the unit and the dump takes the rest in the same period.
+
+- **Clipped units.** Pass the pit as `in_pit`. Only the SMUs of the pit that hold tonnes enter
+  a unit, so a unit cut by the pit shell or by the topography keeps part of the tonnes of a
+  full one.
+- **Your own values.** When the recovery depends on the grade, compute the value of each SMU
+  at each destination yourself and pass `values`, shape (N, D). The SMU goes to the column
+  of highest value. The destination rules then give the names, the kinds, and the metal
+  attributes.
+- **Precedence.** You give arcs between cells of the unit lattice, numbered
+  `ix + nx * (iy + ny * iz)` with `(nx, ny, nz) = units.unit_count`.
+  `units.unit_model()` returns that lattice as a block model mapping with zero density where
+  no unit exists; add the geotechnical domain column and build the arcs from the same slope
+  table as the pit, for example with `mineplanning.build_slope_precedence`. An arc through an
+  empty cell carries on to the units that cell needs, so a reduced arc list loses no
+  constraint.
+- **Result.** An `OpenPitScheduleResult` with one row per SMU, in the order of
+  `units.smu_cell`: each SMU takes the period of its unit and keeps its own destination, and
+  the period table, the NPV, and `verify_balance` sum the SMUs. `units.to_smus` maps any
+  per-unit array to the SMUs.
+- **Unit size one.** With `factor=(1, 1, 1)` every SMU is a unit and the result equals the
+  block schedule of `schedule_openpit_dbs`.
+
+`units.verify_balance()` recomputes every unit sum from the SMUs. The sinking rate counts
+benches of the unit lattice. A unit is mined whole in one period, so a hard limit below the
+sum of one unit keeps that unit in the ground: size the limits for the unit, or use a
+smaller `factor`. Example
+[10-reblocked-units](../examples/10-reblocked-units/README.md) runs the chain on a small pit,
+and the Performance section of the README records a run from 26 million SMU cells.
+[Two-stage stochastic scheduling](stochastic.md) covers the same units against realizations.
+
 ## Try it
 
 ```python

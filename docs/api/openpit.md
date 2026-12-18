@@ -1,7 +1,7 @@
 # Open pit
 
-Strategic direct block scheduling, phases from the schedule, phase-bench scheduling, and waste
-dump placement. The
+Strategic direct block scheduling, phases from the schedule, phase-bench scheduling, waste
+dump placement, and scheduling units reblocked from SMUs. The
 [guide page](../guide/openpit-dbs.md) explains the model and the solver.
 
 ::: minescheduling.schedule_openpit_dbs
@@ -21,3 +21,9 @@ dump placement. The
 ::: minescheduling.schedule_waste_dumps
 
 ::: minescheduling.DumpScheduleResult
+
+::: minescheduling.reblock_smus
+
+::: minescheduling.ReblockedUnits
+
+::: minescheduling.schedule_reblocked_units

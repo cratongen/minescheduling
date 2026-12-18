@@ -10,6 +10,8 @@ cannot meet raises `InfeasibleSchedule` and names the row.
 | --- | --- | --- |
 | `OpenPitScheduleResult` | `verify_balance()` | Mined tonnes and metal of each period against the destination totals, to 1e-9 relative. The scheduler also checks precedence and every capacity row before it returns. |
 | `DumpScheduleResult` | `verify()` | Volume balance per source and period, flows only on open pairs, dump capacities, stockpile inventories that end empty, `full_by` deadlines, the lift order, and the haulage work. It returns the worst violation relative to the largest volume or capacity and raises above 1e-6. |
+| `ReblockedUnits` | `verify_balance()` | Tonnes, value, and tonnes and attribute mass at each destination of every unit against its SMUs, to 1e-9 relative, and every SMU inside the lattice cell of its unit |
+| `UnitRealizations` | `verify_balance()` | In every realization, tonnes and attribute mass at each destination and the value summed over the units against the sums over the SMUs, to 1e-9 relative |
 | `StockpileScheduleResult` | `verify_balance()` | Bin mass and metal balances and the routing fractions, to 1e-9 relative |
 | `UndergroundActivityScheduleResult` | `verify()` | Precedence and lags, rates, capacities, backfill and the NPV. It returns the largest `abs(sum_t progress - 1)` over scheduled activities. |
 | `UndergroundStrategicScheduleResult` | `verify()` | Level order and access, fill after mining and inside the horizon, stope arcs with cure lags, development, hoisting and backfill limits, active levels and stopes, the routing balances, the NPV from its parts, and `npv <= lp_upper_bound` |

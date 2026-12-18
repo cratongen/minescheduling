@@ -617,6 +617,7 @@ impl ChunkedRealizationSource for CallbackSource {
                 tonnes: &c.tonnes,
                 attributes: &slices,
                 domains: c.domains.as_deref(),
+                routed: None,
             })?;
         }
         Ok(())

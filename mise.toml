@@ -42,6 +42,10 @@ run = [
 description = "criterion scale benches on seeded synthetic models (crates/bench), one per row of the README performance table; a plain argument keeps the workloads whose name contains it, and MS_BENCH_ROUNDS sets the interleaved rounds (default 3)"
 run = "cargo bench -p minescheduling-bench --bench scale"
 
+[tasks."bench:reblock"]
+description = "One reblock chain on a synthetic model of 2 m SMUs: ultimate pit, 10 m units, a deterministic and a stochastic schedule, with step times and memory; pass nx ny nz [scenarios [periods]] (default 800 500 65 20 10)"
+run = "cargo run --release -p minescheduling-bench --bin reblock --"
+
 [tasks.verify]
 # Sequential, so lint and test never compile at the same time.
 run = ["mise run lint", "mise run test"]

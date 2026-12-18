@@ -267,6 +267,41 @@ The open pit must end before the underground starts, as in the source. The KB ch
 adjacent stopes in one period and caps backfill exposure; here you declare a stope sequence with
 `stope_precedence_arcs` and lags that implies those rules, as the blueprint prescribes.
 
+## Reblocked units
+
+`schedule_reblocked_stochastic` schedules the units of `reblock_smus` (see
+[Open-pit direct block scheduling and phases](openpit-dbs.md)) against realizations of their
+SMUs. The period of a unit is the first stage. In the second stage each SMU goes to its own
+best destination in each realization, so the tonnes a unit sends to the mill change with the
+realization.
+
+`aggregate_smu_realizations` prepares that. You hand it chunks of SMU realizations, each a
+tuple `(smu, attributes)` with K SMU indices and one (K, S) array per realized attribute. It
+routes each SMU in each realization, adds tonnes, attribute mass, and value to the unit, and
+drops the chunk. Only the unit sums stay in memory: U x S x D tonnes, the same per attribute,
+and U x S values.
+
+- **Partial coverage.** Realizations can cover part of the SMUs, for example the ore zone. An
+  SMU without realizations keeps its deterministic grade, destination, and value in every
+  realization. An SMU may appear in one chunk only.
+- **Your own values.** Units reblocked with `values` need a third entry in every chunk: the
+  value of each SMU at each destination in each realization, shape (K, S, D).
+- **Balance.** `UnitRealizations.verify_balance()` compares, in every realization, the tonnes
+  and the attribute mass at each destination and the value summed over the units with the
+  sums over the SMUs. The aggregation runs the check before it returns.
+- **Rows.** The target rows measure SMU sums. `ore_tonnes:mill` counts the tonnes of the SMUs
+  routed to the mill in that realization, and a grade row divides their metal by their tonnes.
+- **Result.** A `StochasticScheduleResult` with one entry per unit; `units.to_smus(res.period)`
+  gives the period of each SMU. `destination_by_scenario` holds the destination that takes
+  most of the tonnes of the unit, and `first_stage_value` is NaN, because a unit has no
+  single destination.
+
+Reblocked units take recourse routing only. Stockpiles, `domain_destinations`, first-stage
+destinations, scenario subsets, and `evaluate_fixed_schedule` do not read them. With
+`factor=(1, 1, 1)` and realizations on every SMU the schedule equals the one of
+`schedule_stochastic`. Example [10-reblocked-units](../examples/10-reblocked-units/README.md)
+streams realizations for half of the SMUs of a small pit.
+
 ## Limits
 
 - The LP fractions see the stockpiles, but rounding, branch and bound, and the move search

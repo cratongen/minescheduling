@@ -15,6 +15,22 @@ pub struct RealizationChunkView<'a> {
     pub attributes: &'a [&'a [f64]],
     /// Categorical domain codes, length `num_units * S`; -1 is missing.
     pub domains: Option<&'a [i32]>,
+    /// Set when the material of each unit was routed below the unit (reblocked SMUs). The
+    /// scheduler then reads tonnes, attribute mass and value from here, and `tonnes` and
+    /// `attributes` hold the unit totals and mean grades.
+    pub routed: Option<RoutedView<'a>>,
+}
+
+/// Units already routed per SMU and scenario: one unit can feed several destinations.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedView<'a> {
+    /// Tonnes to destination `d`, at `(u * S + s) * D + d`.
+    pub tonnes: &'a [f64],
+    /// Tonnes times attribute `a` (in the source's attribute order) to destination `d`, at
+    /// `((u * S + s) * D + d) * A + a`.
+    pub metal: &'a [f64],
+    /// Undiscounted value, at `u * S + s`.
+    pub value: &'a [f64],
 }
 
 impl RealizationChunkView<'_> {
@@ -136,6 +152,7 @@ impl ChunkedRealizationSource for DenseRealizations<'_> {
                 tonnes,
                 attributes: &slices,
                 domains: self.domains.map(|d| &d[first * s..end * s]),
+                routed: None,
             })?;
             first = end;
         }
@@ -199,6 +216,11 @@ impl ChunkedRealizationSource for ScenarioSubset<'_> {
         let mut domains = Vec::new();
         // `stream` checks the lengths of the inner chunks before they are indexed here.
         stream(self.inner, chunk_units, &mut |view| {
+            if view.routed.is_some() {
+                return Err(SchedulingError::InvalidInput(
+                    "scenario subsets of reblocked units are not supported".into(),
+                ));
+            }
             let n = view.num_units;
             fn pick<T: Copy>(src: &[T], n: usize, s_in: usize, keep: &[usize], out: &mut Vec<T>) {
                 out.clear();
@@ -224,6 +246,7 @@ impl ChunkedRealizationSource for ScenarioSubset<'_> {
                 tonnes: if per_scenario { &tonnes } else { view.tonnes },
                 attributes: &slices,
                 domains: view.domains.map(|_| domains.as_slice()),
+                routed: None,
             })
         })
     }

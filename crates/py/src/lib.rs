@@ -6,6 +6,7 @@ use pyo3::types::PyType;
 mod dumps;
 mod inputs;
 mod openpit;
+mod reblock;
 mod report;
 mod shortterm;
 mod stochastic;
@@ -94,6 +95,7 @@ fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     inputs::register(m)?;
     openpit::register(m)?;
     dumps::register(m)?;
+    reblock::register(m)?;
     stockpile::register(m)?;
     underground::register(m)?;
     strategic::register(m)?;

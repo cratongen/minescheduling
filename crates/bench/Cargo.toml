@@ -8,6 +8,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+mineplanning-core.workspace = true
+# Slope-cone precedence for the reblock chain; only this unpublished crate needs it.
+mineplanning-pit = { version = "0.1.0", path = "../../../mineplanning/crates/pit" }
 mineplanning-solver.workspace = true
 minescheduling-core.workspace = true
 minescheduling-openpit.workspace = true
