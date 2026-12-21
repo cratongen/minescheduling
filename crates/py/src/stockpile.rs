@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use minescheduling_core::UnitSettings;
 use minescheduling_openpit::{
-    BlendingConstraint, EdgeMethod, LaneConfig, LaneCutoffSchedule, SlpSettings, StockpileSchedule,
-    StockpileSettings, StockpileSpec, bin_edges, optimize_lane_cutoffs,
+    BlendingConstraint, EdgeMethod, LaneConfig, LaneCutoffSchedule, RestrictedMilp, SlpSettings,
+    StockpileSchedule, StockpileSettings, StockpileSpec, bin_edges, optimize_lane_cutoffs,
     schedule_openpit_stockpiles_blending,
 };
 use numpy::{
@@ -650,6 +650,10 @@ impl PyStockpileSchedule {
         self.inner.toposort_variant
     }
     #[getter]
+    fn milp_status(&self) -> Option<String> {
+        self.inner.milp_status.clone()
+    }
+    #[getter]
     fn slp_iterations(&self) -> usize {
         self.inner.slp_iterations
     }
@@ -683,7 +687,7 @@ impl PyStockpileSchedule {
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, stockpiles, capacities, blending, period, alpha_points, run_mixing_pass, slp_max_iters, slp_initial_trust_radius, slp_rel_tol, max_memory_bytes, seed, toposort_variants))]
+#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, stockpiles, capacities, blending, period, alpha_points, run_mixing_pass, slp_max_iters, slp_initial_trust_radius, slp_rel_tol, max_memory_bytes, seed, toposort_variants, restricted_milp=None, milp_node_limit=None))]
 fn _schedule_openpit_stockpiles_blending(
     py: Python,
     coords: PyReadonlyArray2<f64>,
@@ -704,6 +708,8 @@ fn _schedule_openpit_stockpiles_blending(
     max_memory_bytes: Option<u64>,
     seed: u64,
     toposort_variants: Vec<VariantArg>,
+    restricted_milp: Option<&str>,
+    milp_node_limit: Option<u64>,
 ) -> PyResult<PyStockpileSchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
@@ -731,6 +737,11 @@ fn _schedule_openpit_stockpiles_blending(
             toposort_variants: read_variants(toposort_variants)?,
             ..UnitSettings::default()
         },
+        restricted_milp: restricted_milp
+            .map(RestrictedMilp::parse)
+            .transpose()
+            .map_err(to_py)?,
+        milp_node_limit,
     };
     let inner = py
         .detach(|| {

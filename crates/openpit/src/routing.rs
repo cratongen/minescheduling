@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blending::BlendingConstraint;
 use crate::dbs::{BlockInput, bench_ranks};
+use crate::restricted::{RestrictedMilp, solve_restricted};
 use crate::slp_mixing::{SlpSettings, mixing_pass};
 use crate::stockpile::{StockpileSpec, bin_edges, bin_of};
 
@@ -1079,6 +1080,10 @@ pub struct StockpileSettings {
     pub slp: SlpSettings,
     /// Fallback block scheduler, memory budget, and seed.
     pub engine: UnitSettings,
+    /// Restricted MILP whose periods join the candidates; None runs none.
+    pub restricted_milp: Option<RestrictedMilp>,
+    /// Node limit of the restricted MILP; None gives it the work budget of the exact MIP.
+    pub milp_node_limit: Option<u64>,
 }
 
 /// A routed schedule with stockpile flows and the binned, true, and bound values.
@@ -1134,6 +1139,9 @@ pub struct StockpileSchedule {
     /// won, when one did.
     #[serde(default)]
     pub toposort_variant: Option<usize>,
+    /// How the restricted MILP ended, when one ran.
+    #[serde(default)]
+    pub milp_status: Option<String>,
     pub slp_iterations: usize,
     pub slp_accepted: usize,
 }
@@ -1302,7 +1310,8 @@ fn variant_periods(
 /// The TopoSort variants of `settings.engine` add their periods to those candidates
 /// (`variant_periods`), and the same routing LP is their Optimised-Destinations pass.
 /// When no threshold meets the mining limits, the block scheduler of `minescheduling-core`
-/// supplies periods too.
+/// supplies periods too. With `settings.restricted_milp` the periods of that model
+/// (`restricted::solve_restricted`) join the candidates, and win a tie.
 pub fn schedule_openpit_stockpiles_blending(
     mut blocks: BlockInput,
     arcs: Vec<(u32, u32)>,
@@ -1332,6 +1341,11 @@ pub fn schedule_openpit_stockpiles_blending(
         ));
     }
     settings.slp.validate()?;
+    if settings.restricted_milp.is_some() && settings.period.is_some() {
+        return Err(bad(
+            "restricted_milp schedules the periods; pass it without period",
+        ));
+    }
     let graph = PrecedenceGraph::from_arcs(n as u32, arcs.clone())?;
     let m = prepare_model(&mut blocks, horizon, dests, specs, caps, blending)?;
     let tt = m.tt;
@@ -1359,6 +1373,8 @@ pub fn schedule_openpit_stockpiles_blending(
 
     // Periods, with the threshold or the variant they come from.
     let (mut candidates, lp_upper_bound): (Vec<(Vec<i32>, Option<f64>, Option<usize>)>, f64);
+    let mut milp_status = None;
+    let mut milp_period = None;
     match &settings.period {
         Some(period) => {
             if period.len() != n || period.iter().any(|&p| p < -1 || p >= tt as i32) {
@@ -1388,6 +1404,22 @@ pub fn schedule_openpit_stockpiles_blending(
             lp_upper_bound = obj;
             let mut y: Vec<f64> = vars.y.iter().map(|&c| x[c]).collect();
             clean_fractions(&problem, &mut y);
+            if let Some(mode) = settings.restricted_milp {
+                let out = solve_restricted(
+                    &m,
+                    &lp,
+                    &vars,
+                    &x,
+                    &y,
+                    &econ,
+                    mode,
+                    settings.milp_node_limit,
+                    settings.engine.seed,
+                    settings.engine.max_memory_bytes,
+                )?;
+                milp_status = Some(out.status.as_str().to_string());
+                milp_period = out.period;
+            }
             let tbar = expected_extraction_time(&y, tt);
             let reverse = reverse_topological(&problem, &tbar);
             candidates = Vec::new();
@@ -1415,9 +1447,14 @@ pub fn schedule_openpit_stockpiles_blending(
             if fallback || candidates.is_empty() {
                 match schedule_units(&problem, &settings.engine) {
                     Ok(unit) => candidates.insert(0, (unit.period, None, None)),
-                    Err(e) if candidates.is_empty() => return Err(e),
+                    Err(e) if candidates.is_empty() && milp_period.is_none() => return Err(e),
                     Err(_) => {}
                 }
+            }
+            // First, so the restricted MILP wins a tie, and once.
+            if let Some(period) = &milp_period {
+                candidates.retain(|c| &c.0 != period);
+                candidates.insert(0, (period.clone(), None, None));
             }
         }
     }
@@ -1443,8 +1480,12 @@ pub fn schedule_openpit_stockpiles_blending(
     let Some((plan0, ev0, alpha, variant)) = best else {
         return Err(last_err.expect("at least one candidate ran"));
     };
+    let milp = settings
+        .restricted_milp
+        .filter(|_| milp_period.as_ref() == Some(&plan0.period));
     let method = match (&settings.period, alpha, variant) {
         (Some(_), ..) => "fixed",
+        _ if milp.is_some() => milp.expect("checked").method(),
         (None, _, Some(_)) => "toposort_variant",
         (None, Some(_), None) => "lp_toposort",
         (None, None, None) => "dbs_fallback",
@@ -1507,6 +1548,7 @@ pub fn schedule_openpit_stockpiles_blending(
         method: method.into(),
         toposort_threshold: alpha,
         toposort_variant: variant,
+        milp_status,
         slp_iterations: iters,
         slp_accepted: accepted,
     };

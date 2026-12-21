@@ -86,6 +86,8 @@ def schedule_openpit_dbs(
     max_memory_bytes: int | None = None,
     seed: int = 42,
     toposort_variants: Sequence[int | Mapping[str, Any]] = (),
+    capacity_probing: bool = False,
+    diamond_cuts: bool = False,
 ) -> OpenPitScheduleResult:
     """Schedule every block of an open pit into periods to maximize discounted value.
 
@@ -147,6 +149,11 @@ def schedule_openpit_dbs(
         ``"extraction"``, or ``"lp_guided_extraction"``), and the flags ``guide``,
         ``ore_first``, ``allow_waste``, and ``rearrange``. A key left out is ``"regular"`` or
         False.
+    capacity_probing
+        Close to each block the first periods whose upper limits cannot take the block and
+        every block it needs (see Notes). Off by default.
+    diamond_cuts
+        Add the Diamond cuts to the LP relaxation (see Notes). Off by default.
 
     Returns
     -------
@@ -198,6 +205,21 @@ def schedule_openpit_dbs(
     with variants is at least its NPV without them. The local search and the MIPs then
     start from another schedule, and the final NPV can move either way.
 
+    ``capacity_probing`` and ``diamond_cuts`` tighten the LP relaxation with conditions that
+    every schedule within the upper limits meets, so ``lp_upper_bound`` falls or stays and
+    is still a bound. Probing: a block mined by period ``t`` has its cone (the block and
+    every block it needs) mined by ``t``, so the block cannot go in a period by which the
+    limits cannot take the cone. A Diamond cut takes a block ``b``, a block ``a`` it needs,
+    and the blocks between them, which need ``a`` and which ``b`` needs. When the limits
+    of periods ``s`` to ``t`` cannot take that set, ``b`` mined by ``t`` needs ``a`` mined
+    before ``s``. With a sinking rate the set also waits for its benches to open. The
+    source adds probing and Diamond cuts to bench-based models (p. 491) and does not state
+    their form; this is the form used here. Each cut is an arc of the pricing graph. The
+    work grows with the blocks times the square of the cone size and a table of blocks by
+    blocks bits is held in memory, so the cuts suit the panels of
+    :func:`schedule_phase_benches` more than a block model. The schedule found can change
+    with either option, because the rounding starts from another LP solution.
+
     Examples
     --------
     >>> import minescheduling as ms
@@ -242,6 +264,8 @@ def schedule_openpit_dbs(
         _optional_count(max_memory_bytes, "max_memory_bytes"),
         int(seed),
         _toposort_variants(toposort_variants),
+        _flag(capacity_probing, "capacity_probing"),
+        _flag(diamond_cuts, "diamond_cuts"),
     )
     return OpenPitScheduleResult(inner)
 
@@ -435,6 +459,8 @@ def schedule_phase_benches(
     exact_threshold_block_periods: int = 2000,
     max_memory_bytes: int | None = None,
     seed: int = 42,
+    capacity_probing: bool = False,
+    diamond_cuts: bool = False,
 ) -> OpenPitScheduleResult:
     """Schedule the (phase, bench) panels of a phase design, each panel as one unit.
 
@@ -478,6 +504,11 @@ def schedule_phase_benches(
         Memory budget. None uses 70% of the available RAM.
     seed
         Seed of the randomized steps.
+    capacity_probing, diamond_cuts
+        Capacity probing and Diamond cuts on the panels, as in the Notes of
+        :func:`schedule_openpit_dbs`: the panels between two panels of a chain need the
+        room of the periods between them. Off by default, and not built for
+        ``bin_sequence``.
 
     Returns
     -------
@@ -489,8 +520,9 @@ def schedule_phase_benches(
     ------
     InvalidInput
         A phase block that needs a block outside every phase, or cyclic panel precedence.
-        With ``bin_sequence``: a capacity with a lower limit, or a block sequenced before
-        a block of its own panel that it needs.
+        With ``bin_sequence``: a capacity with a lower limit, a block sequenced before
+        a block of its own panel that it needs, or ``capacity_probing`` or
+        ``diamond_cuts``.
     InfeasibleSchedule
         No panel schedule meets the hard capacity limits.
     """
@@ -535,6 +567,8 @@ def schedule_phase_benches(
         _optional_count(max_memory_bytes, "max_memory_bytes"),
         int(seed),
         bins,
+        _flag(capacity_probing, "capacity_probing"),
+        _flag(diamond_cuts, "diamond_cuts"),
     )
     return OpenPitScheduleResult(inner)
 

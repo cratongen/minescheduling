@@ -2345,6 +2345,8 @@ fn schedule(
                 seed: settings.seed,
                 ..UnitSettings::default()
             },
+            restricted_milp: None,
+            milp_node_limit: None,
         },
     )?;
     let npv = routing.v_bin

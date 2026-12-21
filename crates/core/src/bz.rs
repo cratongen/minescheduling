@@ -91,7 +91,7 @@ pub fn time_expanded_size(p: &Problem) -> (u64, u64) {
         nodes += live;
         arcs += live * p.graph.predecessors(i as u32).len() as u64 + live.saturating_sub(1);
     }
-    (nodes, arcs)
+    (nodes, arcs + p.cuts.len() as u64)
 }
 
 impl TimeExpandedGraph {
@@ -141,6 +141,12 @@ impl TimeExpandedGraph {
             for t in p.earliest[first]..tt.saturating_sub(1) {
                 arcs.push((node_of[first * tt + t], node_of[last * tt + t + 1]));
             }
+        }
+        for c in &p.cuts {
+            arcs.push((
+                node_of[c.unit as usize * tt + c.period as usize],
+                node_of[c.needs as usize * tt + c.by as usize],
+            ));
         }
         let arcs_s = clock.elapsed().as_secs_f64();
         let graph = PrecedenceGraph::from_arcs(gid.len() as u32, arcs)?;

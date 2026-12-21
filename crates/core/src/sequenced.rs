@@ -409,6 +409,11 @@ pub fn schedule_sequenced_bins(sb: &SequencedBins, s: &UnitSettings) -> Result<U
     if let Some(a) = s.alpha_points.iter().find(|a| !(**a > 0.0 && **a <= 1.0)) {
         return Err(invalid(format!("alpha_points must lie in (0, 1]; got {a}")));
     }
+    if s.capacity_probing || s.diamond_cuts {
+        return Err(invalid(
+            "capacity probing and Diamond cuts are not built for sequenced bins",
+        ));
+    }
     let p = &sb.problem;
     let (n, tt) = (p.n(), p.t());
     let slots = (sb.num_clusters() * tt) as u64;

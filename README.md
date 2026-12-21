@@ -151,6 +151,14 @@ The Python package follows the family conventions:
      modes, Ore First order and Allow Waste rule of Rudge et al. (2026) as extra rounding
      candidates, and the routing LP as the destination pass of the multi-destination
      schedule.
+   - Restricted MILPs for schedules with blending (`restricted_milp` on
+     `schedule_openpit_stockpiles_blending`, off by default): LP time windowing and the
+     1-Dest, Waste-dest and Stockpile-dest models of Rudge et al. (2026) on the joint LP,
+     solved by the in-house branch and bound as one more candidate of periods.
+   - Capacity probing and Diamond cuts (`capacity_probing` and `diamond_cuts` on
+     `schedule_openpit_dbs` and `schedule_phase_benches`, off by default): earliest periods
+     raised where the limits cannot take a block's cone, and arcs of the time-expanded graph
+     that tighten the LP bound without cutting off a schedule.
    - Mining direction inside a bench panel (`schedule_phase_benches` with `bin_sequence`):
      the bins of a panel go in sequence over one period or two consecutive ones, and the
      BZ relaxation prices on two nodes per panel and period.

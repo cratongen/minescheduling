@@ -78,12 +78,12 @@ every period close on the mined blocks.
 
 | Area | Functions | Guide | Example |
 | --- | --- | --- | --- |
-| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches`, `benchmark_designed_phases` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md), [11](examples/11-mining-direction/README.md), [12](examples/12-toposort-variants/README.md) |
+| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches`, `benchmark_designed_phases` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md), [11](examples/11-mining-direction/README.md), [12](examples/12-toposort-variants/README.md), [13](examples/13-restricted-milp/README.md) |
 | Waste dump placement | `schedule_waste_dumps` | [guide](guide/openpit-dbs.md) | [09](examples/09-waste-dumps/README.md) |
 | Reblocked units over SMU detail | `reblock_smus`, `schedule_reblocked_units`, `aggregate_smu_realizations`, `schedule_reblocked_stochastic` | [open pit](guide/openpit-dbs.md), [stochastic](guide/stochastic.md) | [10](examples/10-reblocked-units/README.md) |
 | Underground activity scheduling | `schedule_underground_activities`, `colour_primary_secondary_stopes` | [guide](guide/underground-activity.md) | [02](examples/02-underground-activity/README.md) |
 | Cut-off policy | `optimize_lane_cutoffs` | [guide](guide/cutoff-policy.md) | [03](examples/03-stockpiles-blending/README.md) |
-| Stockpiles and blending | `stockpile_bin_edges`, `schedule_openpit_stockpiles_blending` | [guide](guide/stockpiles-blending.md) | [03](examples/03-stockpiles-blending/README.md), [12](examples/12-toposort-variants/README.md) |
+| Stockpiles and blending | `stockpile_bin_edges`, `schedule_openpit_stockpiles_blending` | [guide](guide/stockpiles-blending.md) | [03](examples/03-stockpiles-blending/README.md), [12](examples/12-toposort-variants/README.md), [13](examples/13-restricted-milp/README.md) |
 | Underground strategic scheduling | `schedule_underground_strategic` | [guide](guide/underground-strategic.md) | [04](examples/04-underground-strategic/README.md) |
 | Two-stage stochastic scheduling | `schedule_stochastic`, `evaluate_fixed_schedule` | [guide](guide/stochastic.md) | [05](examples/05-stochastic/README.md), [07](examples/07-risk-profiles/README.md) |
 | Short-term scheduling | `schedule_shortterm` | [guide](guide/shortterm.md) | [06](examples/06-shortterm-reports/README.md) |

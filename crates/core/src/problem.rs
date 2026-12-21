@@ -4,6 +4,7 @@ use mineplanning_core::NeumaierSum;
 use mineplanning_solver::pseudoflow::run_workspace;
 use mineplanning_solver::{PrecedenceGraph, PseudoflowWorkspace, SelectionRule};
 
+use crate::cuts::TimeCut;
 use crate::error::{Result, invalid};
 
 /// Period value of a unit that is never mined.
@@ -52,6 +53,9 @@ pub struct Problem {
     /// rows are not told apart: each then counts as an extraction row. Only the TopoSort
     /// variants read it. Set by `with_extraction_rows`.
     pub extraction: Vec<bool>,
+    /// Arcs of the time-expanded graph that every integer schedule within the upper limits
+    /// meets. Only the LP relaxation reads them. Set by `cuts::tighten`.
+    pub cuts: Vec<TimeCut>,
 }
 
 /// Kahn's topological order (predecessors first, ties by node id) and the depth of each node.
@@ -136,6 +140,7 @@ impl Problem {
             offset: Vec::new(),
             pit_slack: 0.0,
             extraction: Vec::new(),
+            cuts: Vec::new(),
         })
     }
 

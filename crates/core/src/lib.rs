@@ -12,6 +12,7 @@
 
 pub mod balance;
 pub mod bz;
+pub mod cuts;
 pub mod economics;
 pub mod error;
 pub mod horizon;

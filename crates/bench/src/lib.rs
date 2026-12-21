@@ -346,6 +346,8 @@ pub fn stockpile_blending(m: PitModel) -> Result<Workload> {
         run_mixing_pass: false,
         slp: SlpSettings::default(),
         engine: Default::default(),
+        restricted_milp: None,
+        milp_node_limit: None,
     };
     let solve = move |m: &PitModel| {
         schedule_openpit_stockpiles_blending(

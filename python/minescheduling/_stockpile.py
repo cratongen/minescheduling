@@ -265,8 +265,11 @@ class StockpileScheduleResult(_TableView):
     ``delta_v_bound`` describe the binned plan before it. ``method`` tells where the periods
     come from: ``"lp_toposort"`` with the winning ``toposort_threshold``,
     ``"toposort_variant"`` with ``toposort_variant``, the place of the winning variant in the
-    ``toposort_variants`` passed, ``"dbs_fallback"``, or ``"fixed"``. The object is protocol
-    kind ``table`` with one row per period (see :meth:`table`).
+    ``toposort_variants`` passed, ``"milp_time_window"``, ``"milp_one_dest"``,
+    ``"milp_stockpile_dest"``, or ``"milp_waste_dest"`` for the restricted MILP,
+    ``"dbs_fallback"``, or ``"fixed"``. ``milp_status`` is how the restricted MILP ended
+    (``"optimal"``, ``"node_limit"``, or ``"infeasible"``), None when none ran. The object is
+    protocol kind ``table`` with one row per period (see :meth:`table`).
     """
 
     __slots__ = ("_inner",)
@@ -373,6 +376,8 @@ def schedule_openpit_stockpiles_blending(
     max_memory_bytes: int | None = None,
     seed: int = 42,
     toposort_variants: Sequence[int | Mapping[str, Any]] = (),
+    restricted_milp: str | None = None,
+    milp_node_limit: int | None = None,
 ) -> StockpileScheduleResult:
     """Route mined blocks across destinations and grade-binned stockpiles under blending limits.
 
@@ -409,6 +414,30 @@ def schedule_openpit_stockpiles_blending(
     ``toposort_variant`` is its place in the list. ``v_bin`` with variants is at least
     ``v_bin`` without them. The variants do not see stockpile limits, lower limits, or
     blending bounds; the routing LP holds those, and periods it cannot route drop out.
+
+    ``restricted_milp`` adds the periods of one restricted MILP (Rudge, Hill, Place and
+    Poblete, Strategic Mine Planning 2026, pp. 489-491): the joint LP with binary extraction,
+    cut down by the LP solution and solved by branch and bound under a node limit. A
+    rounding sets the periods before the routing LP picks a destination. Under limits whose
+    coefficients have both signs, such as a head-grade floor at a mill with a minimum feed,
+    it can leave a period without the blocks that make the grade, and then no routing
+    exists. The MILP picks periods and destinations together.
+
+    - ``"time_window"`` keeps every destination free. A block the LP mines starts no earlier
+      than its first LP share and is mined by the period that completes the share, when
+      one does. A block the LP leaves in the ground has no window.
+    - ``"one_dest"`` keeps every period free and fixes the split of each block across the
+      sinks to the split of its LP shares, summed over the periods. A block the LP leaves
+      goes whole to its best destination.
+    - ``"waste_dest"`` is ``"one_dest"`` where any part of a block may go to a waste
+      destination instead, and ``"stockpile_dest"`` where it may go to a stockpile that
+      takes the block.
+
+    The routing LP of the MILP's periods joins the candidates and wins a tie
+    (``method == "milp_time_window"`` and so on), so ``v_bin`` with a MILP is at least
+    ``v_bin`` without it. ``milp_status`` tells how the search ended. A restricted model can
+    be ``"infeasible"`` while the full problem is not; the other candidates then stand
+    alone. The MILP holds one binary per block and period.
 
     The mixing pass holds the periods and alternates a trust-region LP, which linearizes the
     reclaimed attribute mass ``(A / P) r`` of perfect mixing around the current plan, with an
@@ -455,6 +484,12 @@ def schedule_openpit_stockpiles_blending(
     toposort_variants
         TopoSort variants whose periods join the roundings; none by default. Row numbers of
         Table 3 of the source (1 to 14) or mappings, as in :func:`schedule_openpit_dbs`.
+    restricted_milp
+        ``"time_window"``, ``"one_dest"``, ``"stockpile_dest"``, or ``"waste_dest"``; None
+        runs no MILP. Not with ``period``.
+    milp_node_limit
+        Most branch-and-bound nodes of the restricted MILP. None gives it the nodes the work
+        budget of the exact MIP of :func:`schedule_openpit_dbs` buys, 200 at least.
 
     Returns
     -------
@@ -465,7 +500,8 @@ def schedule_openpit_stockpiles_blending(
     ------
     InvalidInput
         Bad arrays or specifications, cyclic precedence, fixed periods that break precedence,
-        or a memory need above the budget.
+        ``restricted_milp`` with ``period`` or with an unknown name, or a memory need above
+        the budget.
     MissingColumn
         A destination, stockpile, capacity, or blending bound names an attribute not given.
     InfeasibleSchedule
@@ -515,6 +551,8 @@ def schedule_openpit_stockpiles_blending(
     if not isinstance(run_mixing_pass, (bool, np.bool_)):
         raise InvalidInput(f"run_mixing_pass must be a bool; got {run_mixing_pass!r}")
     iters = _optional_count(slp_max_iters, "slp_max_iters")
+    if restricted_milp is not None and not isinstance(restricted_milp, str):
+        raise InvalidInput(f"restricted_milp must be a string or None; got {restricted_milp!r}")
     inner = _ext._schedule_openpit_stockpiles_blending(
         blocks.coords,
         blocks.tonnes,
@@ -534,5 +572,7 @@ def schedule_openpit_stockpiles_blending(
         _optional_count(max_memory_bytes, "max_memory_bytes"),
         int(seed),
         _toposort_variants(toposort_variants),
+        restricted_milp,
+        _optional_count(milp_node_limit, "milp_node_limit"),
     )
     return StockpileScheduleResult(inner)

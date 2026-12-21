@@ -141,6 +141,8 @@ def schedule_openpit_stockpiles_blending(
     max_window_free_vars: int = 2000,
     seed: int = 42,
     toposort_variants: Sequence[int | Mapping[str, Any]] = (),  # L20: extra rounding candidates
+    restricted_milp: str | None = None,  # L22: "time_window", "one_dest", "stockpile_dest", "waste_dest"
+    milp_node_limit: int | None = None,  # L22
 ) -> StockpileScheduleResult: ...
 ```
 
@@ -393,6 +395,58 @@ Validation instances (performance numbers not measured):
   routing LPs of the candidates run one after another, each under the memory budget. Tests:
   `python/tests/test_l20_toposort_variants.py` (each variant alone with `alpha_points=()`,
   the portfolio, a stockpile case, 1, 2, and 8 threads). Time: not measured.
+- **Restricted MILPs (L22)**: `restricted_milp` adds the periods of one restricted MILP to
+  the candidates; `solve_restricted` in `crates/openpit/src/restricted.rs` builds and solves
+  it. Source: Rudge, Hill, Place and Poblete, Strategic Mine Planning 2026, pp. 489-491.
+  The model is a copy of the joint LP with the cumulative extraction columns $y_{i,t}$
+  binary, solved by `BranchAndBoundSolver` of `mineplanning-solver` with the settings of the
+  M1 MIPs (`search::mip_settings`, no clock).
+  - Time windowing (`"time_window"`). With $s_i$ the first period where $y^{LP}_{i,s} >
+    10^{-6}$ and $f_i$ the first where $y^{LP}_{i,f} \ge 1 - 10^{-6}$: $y_{i,t} = 0$ for
+    $t < s_i$ and $y_{i,t} = 1$ for $t \ge f_i$. Routing columns stay free. A block the LP
+    never starts keeps free periods. The source windows every unit; the five-cluster test
+    needs the block the LP leaves, so this reading keeps it free.
+  - 1-Dest (`"one_dest"`). $\sigma_{i,k}$ is the share of sink $k$ in the LP routing of
+    block $i$, summed over the periods; a block the LP leaves has $\sigma = 1$ at its best
+    destination. One column $a_{i,t} \in [0, 1]$ per block and period and the rows
+    $w_{i,k,t} = \sigma_{i,k}\, a_{i,t}$ fix the split. Periods stay free.
+  - Waste-dest and Stockpile-dest. The rows of the diverting sinks become
+    $w_{i,k,t} \ge \sigma_{i,k}\, a_{i,t}$: the waste destinations for `"waste_dest"`, the
+    stockpile bins that take the block for `"stockpile_dest"`. Any fraction of the block
+    may leave its split for such a sink, up to the whole block.
+  - Readings chosen here, not reviewed by the owner. The source describes its models on
+    clusters of bins and fixes a primary destination per bin. A unit here is one row of
+    the arrays with one grade, so the "primary destination" is the LP split of the unit,
+    and the diversion is a continuous fraction. `"one_dest"` alone is not a mode of the
+    source; it is the model with pre-fixed destinations that its Fig 6 argues against,
+    kept so a caller can see that case fail.
+  - Node limit. `milp_node_limit`, or `search::affordable_nodes` of the model's rows and
+    $N \cdot T$ with a floor of 200. The search is deterministic for a seed.
+  - Selection. The periods of the best integer solution go first among the candidates, and
+    the routing LP with those periods fixed values them like any rounding, so a tie keeps
+    the MILP. `method` is `"milp_<mode>"` when they win. `milp_status` holds
+    `"optimal"`, `"node_limit"` or `"infeasible"` (None without a MILP, and for JSON
+    written before L22). An infeasible restricted model, or a search that ends with no
+    solution, adds no candidate. The candidates with a MILP hold the candidates without
+    it, so `v_bin` does not fall. When neither a rounding nor the MILP gives periods, the
+    fallback block schedule runs as before.
+  - Bound. Each restricted model is the joint LP with integrality and more rows, so its
+    value is at most `lp_upper_bound`, which is unchanged.
+  - `restricted_milp` with `period` raises `InvalidInput`.
+  - Memory. `ensure_budget` checks the copy of the LP and the linking rows against
+    `max_memory_bytes` before the copy.
+  - Not done. Probing and Diamond cuts (M1, L22) do not enter the joint LP or these MILPs.
+    Clusters whose bins have destinations of their own are not modelled.
+  - Tests. `crates/openpit/src/restricted.rs`: five clusters with the structure of the
+    source's Fig 6 and numbers of our own (a sulphur floor of 3% and a minimum feed at the
+    mill). The roundings and the three 1-Dest models find no schedule; time windowing ends
+    `optimal` at the value of the best of all period assignments, each routed by the
+    fixed-period LP. On four seeded 3 x 2 sections with a stockpile and a head-grade limit,
+    the four modes end `optimal`, stay under that enumeration and under the LP bound, and
+    repeat bit for bit. `python/tests/test_l22_restricted_milp.py` runs the five clusters
+    through Python and the four modes on 60 panels with a copper floor and a stockpile, on
+    1 and 4 threads.
+  - Time and memory: not measured.
 - **Fixed periods**: the extra keyword `period` routes a given schedule (for
   example `schedule_openpit_dbs(...).period`, `method == "fixed"`);
   `lp_upper_bound` is then NaN.

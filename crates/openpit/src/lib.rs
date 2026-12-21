@@ -13,6 +13,7 @@ mod nonfinite;
 pub mod panels;
 pub mod phases;
 pub mod reblock;
+pub mod restricted;
 pub mod routing;
 pub mod slp_mixing;
 pub mod stockpile;
@@ -27,6 +28,7 @@ pub use phases::{
     GridShape, PhaseDesign, PhaseSettings, PhaseSource, cluster_1d, generate_schedule_phases,
 };
 pub use reblock::{ReblockedUnits, SmuInput, reblock_smus, schedule_reblocked_units};
+pub use restricted::RestrictedMilp;
 pub use routing::{StockpileSchedule, StockpileSettings, schedule_openpit_stockpiles_blending};
 pub use slp_mixing::SlpSettings;
 pub use stockpile::{EdgeMethod, StockpileSpec, bin_edges};

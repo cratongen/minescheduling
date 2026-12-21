@@ -129,6 +129,8 @@ def schedule_openpit_dbs(
     max_memory_bytes: int | None = None,
     seed: int = 42,
     toposort_variants: Sequence[int | Mapping[str, Any]] = (),  # L20: extra rounding candidates
+    capacity_probing: bool = False,  # L22: earliest periods from the limits
+    diamond_cuts: bool = False,  # L22: cuts on the time-expanded graph
 ) -> OpenPitScheduleResult: ...
 
 def generate_schedule_phases(
@@ -162,6 +164,8 @@ def schedule_phase_benches(
     bin_sequence: NDArray[np.integer] | None = None,  # L19: mining order of the bins of a panel
     sinking_rate_benches_per_period: int | None = None,
     seed: int = 42,
+    capacity_probing: bool = False,  # L22
+    diamond_cuts: bool = False,  # L22
 ) -> OpenPitScheduleResult: ...
 ```
 
@@ -645,5 +649,54 @@ Status: done. What shipped, and where it departs from the sections above:
     modes, the guide, Allow Waste, and the rearrangement.
     `python/tests/test_l20_toposort_variants.py` runs the same checks through Python.
   - Time and memory of the variants: not measured.
+- **Capacity probing and Diamond cuts (L22)**: `capacity_probing` and `diamond_cuts` on
+  `schedule_openpit_dbs` and `schedule_phase_benches`, in Rust `cuts::tighten` and `TimeCut`
+  (`crates/core/src/cuts.rs`) behind `UnitSettings::capacity_probing` and
+  `UnitSettings::diamond_cuts`. Source: Rudge, Hill, Place and Poblete, Strategic Mine
+  Planning 2026, p. 491, who add both to bench-based models for the extraction capacity and
+  the sinking rate and do not state their form. The forms below are this library's, and the
+  owner has not reviewed them.
+  - Default. Both are off, and the problem, the LP and every schedule are the ones from
+    before the keywords.
+  - Rows. The rows with a finite upper limit and no negative coefficient. The room of a
+    period is its limit with twice the slack of the capacity check, so no schedule that
+    check accepts is cut off.
+  - Probing. Unit $b$ mined by $t$ has its cone $C(b)$ mined by $t$, and no unit $u$ goes
+    before $e_u$. For every $\tau \le t$ and row $r$,
+    $\sum_{u \in C(b),\, e_u \ge \tau} q_{r,u} \le \sum_{t'=\tau}^{t} U_{r,t'}$.
+    `Problem::earliest` of $b$ rises to the first $t$ where that holds. The units go in
+    topological order, so a unit inherits the earliest period of the units it needs, and a
+    sinking rate (an earliest period per bench) sharpens the sums.
+  - Diamond cuts. $D(a, b)$ holds $a$, $b$, and the units that need $a$ and that $b$ needs.
+    With $a$ in period $s$ or later and $b$ by $t$, the units of $D(a, b)$ go in $s..t$,
+    each from its own earliest period. For each $(a, b, t)$ the code finds the latest $s$
+    from which the limits take the diamond. For $s < t$ it stores
+    $y_{b,t} \le y_{a,s}$ as `TimeCut { unit: b, period: t, needs: a, by: s }`. When no $s$
+    works, $t$ is closed to $b$. A diamond that fits in the least room of a single period
+    is skipped before the scan.
+  - LP. `TimeExpandedGraph::build_spanned` adds one arc $(b, t) \to (a, s)$ per cut, and
+    `time_expanded_size` counts them. The pricing stays a maximum closure and the master
+    gains no row, because its rows come from the arcs between cells. Every integer schedule
+    within the limits is a closure of the larger graph, so the Bienstock-Zuckerberg value
+    is an upper bound on its NPV as before.
+  - Not in the MIPs. `Problem::cuts` feeds the LP relaxation alone. The exact MIP and the
+    window MIPs see the raised `earliest` and no cut rows.
+  - Not for sequenced bins. `schedule_sequenced_bins` raises `InvalidInput` when either
+    flag is set: its units have two nodes per period, and the cuts are not written for
+    them.
+  - Not in the routed schedule of M3. Its joint LP takes neither option.
+  - Memory. The cuts hold a table of units by units bits (the units each unit needs), which
+    `ensure_budget` checks against `max_memory_bytes` before the allocation. The work
+    grows with the units times the square of the cone size.
+  - Tests. `crates/core/tests/cuts.rs`: seeded 4 x 3 sections over four periods, six seeds,
+    with and without a sinking rate. Every schedule within the limits, by enumeration,
+    opens no unit before its probed earliest period and breaks no cut. The bound with
+    probing and with cuts stays at or above the best schedule and at or below the plain
+    bound, and the exact schedule with both options is the enumerated optimum.
+    `python/tests/test_l22_restricted_milp.py`: 60 panels with both options, and nine
+    panels over three periods against an enumeration in NumPy.
+  - Measured on the 60 panels of example 13 (six periods): bound 2,448 k$ plain, 2,195 k$
+    with probing, 2,168 k$ with the cuts, against the optimum of 2,109 k$. Time and
+    memory: not measured.
 - There is no `criterion` harness and no `mise run bench` task yet.
 - Benchmarks of section 7 are not measured.

@@ -795,6 +795,8 @@ class _StockpileSchedule:
     @property
     def toposort_variant(self) -> int | None: ...
     @property
+    def milp_status(self) -> str | None: ...
+    @property
     def slp_iterations(self) -> int: ...
     @property
     def slp_accepted(self) -> int: ...
@@ -961,6 +963,8 @@ def _schedule_openpit_dbs(
     max_memory_bytes: int | None,
     seed: int,
     toposort_variants: Sequence[int | tuple[str, str, bool, bool, bool, bool]],
+    capacity_probing: bool = False,
+    diamond_cuts: bool = False,
 ) -> _OpenPitSchedule: ...
 def _generate_schedule_phases(
     schedules: Sequence[_OpenPitSchedule],
@@ -1003,6 +1007,8 @@ def _schedule_phase_benches(
     max_memory_bytes: int | None,
     seed: int,
     bin_sequence: NDArray[np.int32] | None = None,
+    capacity_probing: bool = False,
+    diamond_cuts: bool = False,
 ) -> _OpenPitSchedule: ...
 def _colour_primary_secondary_stopes(
     num_stopes: int, shared_faces: NDArray[np.int64], strike_order: NDArray[np.float64] | None
@@ -1061,6 +1067,8 @@ def _schedule_openpit_stockpiles_blending(
     max_memory_bytes: int | None,
     seed: int,
     toposort_variants: Sequence[int | tuple[str, str, bool, bool, bool, bool]],
+    restricted_milp: str | None = None,
+    milp_node_limit: int | None = None,
 ) -> _StockpileSchedule: ...
 def _schedule_underground_strategic(
     horizon: Horizon,

@@ -107,6 +107,43 @@ add: not measured. Example
 [12-toposort-variants](../examples/12-toposort-variants/README.md) runs the 14 rows one by
 one and together.
 
+## Capacity probing and Diamond cuts
+
+`capacity_probing` and `diamond_cuts` tighten the LP relaxation of step 2. Both add
+conditions that every schedule within the upper limits meets, so `lp_upper_bound` falls or
+stays and is still a bound. Both are off by default, and `schedule_openpit_dbs` and
+`schedule_phase_benches` take them.
+
+**Probing.** A block mined by period `t` has its cone mined by `t`: the block and every
+block it needs. When the upper limits of periods 0 to `t` cannot take the cone, the block
+cannot go in `t`, and probing closes that period to it. With a sinking rate the test is
+sharper: the part of the cone on benches that open in period `tau` or later has to fit in
+the periods from `tau` to `t`.
+
+**Diamond cuts.** Take a block `b` and a block `a` that it needs. The diamond of the pair
+holds `a`, `b`, and the blocks between them: those that need `a` and that `b` needs. If `a`
+goes in period `s` or later and `b` by period `t`, the diamond goes in the periods from `s`
+to `t`. When their limits cannot take it, `b` mined by `t` needs `a` mined before `s`:
+
+$$y_{b,t} \le y_{a,s-1}.$$
+
+The LP relaxation breaks that condition when it mines `a` late and a share of `b` soon
+after. Each cut is one more arc of the time-expanded graph, so the pricing of step 2 stays
+a maximum closure. A diamond that fits in no run of periods ending at `t` closes `t` to `b`.
+
+Rudge, Hill, Place and Poblete (Strategic Mine Planning 2026, p. 491) add capacity probing
+and Diamond cuts to bench-based models, for the extraction capacity and the sinking rate.
+They do not state the form of either, so the two forms above are this library's reading.
+
+The rows that count are the capacities with an upper limit. Lower limits play no part. The
+rounding, the local search and the MIPs then start from another LP solution, and the
+schedule can change either way; a run that ends `"exact"` proves the same optimum with or
+without the options. The work of the cuts grows with the blocks times the square of the
+cone size, and a table of blocks by blocks bits goes against `max_memory_bytes`. They suit
+panels more than a block model. `bin_sequence` does not take either option. Time: not
+measured. Example [13-restricted-milp](../examples/13-restricted-milp/README.md) takes the
+bound of 60 panels from 13.9% above the optimum to 2.7%.
+
 ## Phases from the schedule
 
 `generate_schedule_phases` reads the expected extraction time

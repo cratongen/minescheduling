@@ -539,7 +539,7 @@ pub(crate) fn engine(
         exact_threshold: exact_threshold_block_periods,
         max_memory_bytes,
         seed,
-        toposort_variants: Vec::new(),
+        ..UnitSettings::default()
     }
 }
 
@@ -571,7 +571,7 @@ pub(crate) fn read_variants(args: Vec<VariantArg>) -> PyResult<Vec<TopoSortVaria
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, capacities, sinking_rate, bz_rel_tol, bz_max_iters, alpha_points, window_periods, max_window_free_vars, exact_threshold_block_periods, max_memory_bytes, seed, toposort_variants))]
+#[pyo3(signature = (coords, tonnes, attributes, arcs, horizon, destinations, capacities, sinking_rate, bz_rel_tol, bz_max_iters, alpha_points, window_periods, max_window_free_vars, exact_threshold_block_periods, max_memory_bytes, seed, toposort_variants, capacity_probing=false, diamond_cuts=false))]
 fn _schedule_openpit_dbs(
     py: Python,
     coords: PyReadonlyArray2<f64>,
@@ -591,6 +591,8 @@ fn _schedule_openpit_dbs(
     max_memory_bytes: Option<u64>,
     seed: u64,
     toposort_variants: Vec<VariantArg>,
+    capacity_probing: bool,
+    diamond_cuts: bool,
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
@@ -600,6 +602,8 @@ fn _schedule_openpit_dbs(
     let settings = DbsSettings {
         engine: UnitSettings {
             toposort_variants: read_variants(toposort_variants)?,
+            capacity_probing,
+            diamond_cuts,
             ..engine(
                 bz_rel_tol,
                 bz_max_iters,
@@ -690,7 +694,7 @@ fn _generate_schedule_phases(
 }
 
 #[pyfunction]
-#[pyo3(signature = (phase_id, coords, tonnes, attributes, arcs, horizon, destinations, capacities, bench_lag, sinking_rate, exact_threshold_block_periods, max_memory_bytes, seed, bin_sequence=None))]
+#[pyo3(signature = (phase_id, coords, tonnes, attributes, arcs, horizon, destinations, capacities, bench_lag, sinking_rate, exact_threshold_block_periods, max_memory_bytes, seed, bin_sequence=None, capacity_probing=false, diamond_cuts=false))]
 fn _schedule_phase_benches(
     py: Python,
     phase_id: PyReadonlyArray1<i32>,
@@ -707,6 +711,8 @@ fn _schedule_phase_benches(
     max_memory_bytes: Option<u64>,
     seed: u64,
     bin_sequence: Option<PyReadonlyArray1<i32>>,
+    capacity_probing: bool,
+    diamond_cuts: bool,
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
@@ -724,6 +730,8 @@ fn _schedule_phase_benches(
             exact_threshold: exact_threshold_block_periods,
             max_memory_bytes,
             seed,
+            capacity_probing,
+            diamond_cuts,
             ..defaults
         },
         sinking_rate_benches_per_period: sinking_rate,

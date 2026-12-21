@@ -117,6 +117,7 @@ nav:
       - Reblocked units over SMU detail: examples/10-reblocked-units/README.md
       - Mining direction inside the bench panels: examples/11-mining-direction/README.md
       - TopoSort variants and the destination pass: examples/12-toposort-variants/README.md
+      - Restricted MILPs and tighter LP bounds: examples/13-restricted-milp/README.md
   - API reference:
       - Core: api/core.md
       - Open pit: api/openpit.md

@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use crate::bz::{BzSettings, TimeExpandedGraph, solve_bz, time_expanded_size};
+use crate::cuts::tighten;
 use crate::error::{Result, SchedulingError, invalid};
 use crate::memory::ensure_budget;
 use crate::probe;
@@ -30,6 +31,10 @@ pub struct UnitSettings {
     pub seed: u64,
     /// TopoSort variants added to the rounding portfolio; none by default.
     pub toposort_variants: Vec<TopoSortVariant>,
+    /// Raise the earliest periods by capacity probing before the relaxation (`cuts::tighten`).
+    pub capacity_probing: bool,
+    /// Add the Diamond cuts to the relaxation (`cuts::tighten`).
+    pub diamond_cuts: bool,
 }
 
 impl Default for UnitSettings {
@@ -43,6 +48,8 @@ impl Default for UnitSettings {
             max_memory_bytes: None,
             seed: 42,
             toposort_variants: Vec::new(),
+            capacity_probing: false,
+            diamond_cuts: false,
         }
     }
 }
@@ -91,6 +98,18 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
             "schedule_units takes plain precedence only; lagged arcs need the stochastic scheduler",
         ));
     }
+    let tightened;
+    let p = if s.capacity_probing || s.diamond_cuts {
+        tightened = tighten(
+            p.clone(),
+            s.capacity_probing,
+            s.diamond_cuts,
+            s.max_memory_bytes,
+        )?;
+        &tightened
+    } else {
+        p
+    };
     ensure_budget(
         estimate_bytes(p, s.alpha_points.len()) + variant_bytes(p, s.toposort_variants.len()),
         s.max_memory_bytes,

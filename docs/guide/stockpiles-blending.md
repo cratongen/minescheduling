@@ -72,6 +72,47 @@ otherwise the radius halves. So
 
 $$V_\text{bin} \le V_\text{true}(P_0) \le V_\text{mix} \le V_\text{mix}^\text{upper}.$$
 
+## Restricted MILPs
+
+A rounding sets the periods before the routing LP picks a destination. That order fails
+under limits whose coefficients have both signs. Take a head-grade floor at a mill with a
+minimum feed: the LP meets it with fractions of a rich block and of the blocks above it, and
+the rounding can leave the first period without a block that makes the grade. No routing
+exists for those periods, and the schedule ends with `InfeasibleSchedule` or with a poor
+candidate.
+
+`restricted_milp` adds the periods of one restricted MILP, after Rudge, Hill, Place and
+Poblete (Strategic Mine Planning 2026, pp. 489-491). The model is the joint LP with the
+extraction columns binary, so it picks periods and destinations together. The LP solution
+cuts it down until the in-house branch and bound can take it:
+
+| `restricted_milp` | Periods | Destinations |
+| --- | --- | --- |
+| `"time_window"` | From the first period with an LP share to the period that completes the share. A block the LP leaves in the ground has no window. | Free |
+| `"one_dest"` | Free | The split of the block's LP shares across the sinks, summed over the periods. A block the LP leaves goes whole to its best destination. |
+| `"waste_dest"` | Free | As `"one_dest"`, and any part of the block may go to a waste destination instead. |
+| `"stockpile_dest"` | Free | As `"one_dest"`, and any part of the block may go to a stockpile that takes it instead. |
+
+The routing LP of the MILP's periods joins the roundings as one more candidate and wins a
+tie. When it wins, `method` is `"milp_time_window"`, `"milp_one_dest"`,
+`"milp_waste_dest"` or `"milp_stockpile_dest"`. The candidates with a MILP hold the
+candidates without it, so `v_bin` does not fall. `lp_upper_bound` is the joint LP as before.
+
+`milp_status` tells how the search ended. `"optimal"` means the best schedule of the
+restricted model, which can be worse than the best schedule of the full one. `"node_limit"`
+means the search stopped at `milp_node_limit` nodes with the best schedule it had, or with
+none. `"infeasible"` means the restricted model has no schedule; the full problem may still
+have one, and the other candidates then stand alone. The default node limit comes from the
+work budget of the exact MIP of `schedule_openpit_dbs`, never from a clock, so the same seed
+gives the same plan on any machine.
+
+Pick the model by what the LP got wrong. Time windowing keeps the destinations free and
+suits a blend the LP reaches with split blocks. The 1-Dest models keep the periods free and
+suit an LP whose timing an integer schedule cannot follow. A model that fixes destinations
+can fail where time windowing finds a plan: example
+[13-restricted-milp](../examples/13-restricted-milp/README.md) shows five clusters on which
+the roundings and the three 1-Dest models find no schedule and time windowing finds the
+best one.
 
 ## Limits
 
@@ -79,6 +120,10 @@ $$V_\text{bin} \le V_\text{true}(P_0) \le V_\text{mix} \le V_\text{mix}^\text{up
   blending and metal rows.
 - Inventory left at the end of the horizon has no value.
 - Stockpiled tonnes pay the mining cost of the first reclaim destination.
+- A restricted MILP holds one binary per block and period and runs on the units you pass. A
+  bench or panel enters as one row of the arrays at its mean grade. The source's clusters
+  hold bins with destinations of their own, which this model does not have.
+- `restricted_milp` does not combine with `period`.
 - Performance: not measured.
 
 ## Try it
