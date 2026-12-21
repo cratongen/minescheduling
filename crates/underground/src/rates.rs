@@ -361,9 +361,16 @@ pub fn period_rates(
     nodes: &[ActivityNode],
     horizon: &Horizon,
 ) -> Result<Vec<f64>> {
-    let mut rho = Vec::with_capacity(nodes.len() * horizon.num_periods());
+    let tt = horizon.num_periods();
+    let mut entry_rates = Vec::with_capacity(table.len() * tt);
+    for entry in table {
+        for &years in &horizon.period_years {
+            entry_rates.push(entry.per_period(years));
+        }
+    }
+    let mut rho = Vec::with_capacity(nodes.len() * tt);
     for n in nodes {
-        let entry = table.iter().find(|e| e.matches(n)).ok_or_else(|| {
+        let entry_idx = table.iter().position(|e| e.matches(n)).ok_or_else(|| {
             SchedulingError::MissingColumn(format!(
                 "no rate_table entry matches {} {} (level {}); add an entry or a catch-all 'true'",
                 n.kind.name(),
@@ -371,12 +378,13 @@ pub fn period_rates(
                 n.level
             ))
         })?;
-        for &years in &horizon.period_years {
-            rho.push(if n.quantity > 0.0 {
-                (entry.per_period(years) / n.quantity).min(1.0)
-            } else {
-                1.0
-            });
+        if n.quantity > 0.0 {
+            let rates = &entry_rates[entry_idx * tt..(entry_idx + 1) * tt];
+            for &r in rates {
+                rho.push((r / n.quantity).min(1.0));
+            }
+        } else {
+            rho.extend(std::iter::repeat_n(1.0, tt));
         }
     }
     Ok(rho)

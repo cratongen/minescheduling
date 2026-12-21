@@ -1,7 +1,5 @@
 //! Activities and the finish-to-start network built from rules P1 to P6.
 
-use std::collections::BTreeMap;
-
 use mineplanning_core::MineplanningError;
 use mineplanning_solver::PrecedenceGraph;
 use minescheduling_core::error::{check_all_finite, check_all_nonneg, check_len, invalid};
@@ -9,6 +7,7 @@ use minescheduling_core::{Result, topo_order};
 use serde::{Deserialize, Serialize};
 
 use crate::colouring::{resolve_primary, sequence_stope_arcs};
+use crate::order::kahn_order;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,14 +229,18 @@ impl ActivityNetwork {
         }
         let prod = |k: usize| (d + k) as u32;
         let fill = |k: usize| (d + m + k) as u32;
-        // (succ, pred) -> (lag, rule); a repeated pair keeps its longest lag.
-        let mut arcs: BTreeMap<(u32, u32), (u16, [u8; 2])> = BTreeMap::new();
-        let mut add = |succ: u32, pred: u32, lag: u16, rule: [u8; 2]| {
-            let e = arcs.entry((succ, pred)).or_insert((lag, rule));
-            if lag > e.0 {
-                *e = (lag, rule);
-            }
-        };
+        let stope_arcs = sequence_stope_arcs(
+            &stopes.stope_id,
+            &stopes.level,
+            &stopes.cure_lag_periods,
+            &primary,
+            &seq.shared_faces,
+            &seq.vertical,
+            &seq.progression,
+        )?;
+        // (succ, pred, lag, rule); a repeated pair keeps its longest lag.
+        let mut raw_arcs: Vec<(u32, u32, u16, [u8; 2])> =
+            Vec::with_capacity(dev.arcs.len() + seq.dev_to_stope.len() + m + stope_arcs.len());
         for (row, &(succ, pred)) in dev.arcs.iter().enumerate() {
             if succ as usize >= d || pred as usize >= d {
                 return Err(invalid(format!(
@@ -246,7 +249,7 @@ impl ActivityNetwork {
             }
             let both_decline = nodes[succ as usize].kind == ActivityKind::Decline
                 && nodes[pred as usize].kind == ActivityKind::Decline;
-            add(succ, pred, 0, if both_decline { *b"P1" } else { *b"P2" });
+            raw_arcs.push((succ, pred, 0, if both_decline { *b"P1" } else { *b"P2" }));
         }
         for (row, &(stope, seg)) in seq.dev_to_stope.iter().enumerate() {
             if stope as usize >= m || seg as usize >= d {
@@ -254,25 +257,24 @@ impl ActivityNetwork {
                     "dev_to_stope_arcs row {row} = ({stope}, {seg}) is outside {m} stopes and {d} segments"
                 )));
             }
-            add(prod(stope as usize), seg, 0, *b"P3");
+            raw_arcs.push((prod(stope as usize), seg, 0, *b"P3"));
         }
         for k in 0..m {
-            add(fill(k), prod(k), 0, *b"P4");
+            raw_arcs.push((fill(k), prod(k), 0, *b"P4"));
         }
-        for (s, p, lag, rule) in sequence_stope_arcs(
-            &stopes.stope_id,
-            &stopes.level,
-            &stopes.cure_lag_periods,
-            &primary,
-            &seq.shared_faces,
-            &seq.vertical,
-            &seq.progression,
-        )? {
-            add(prod(s as usize), fill(p as usize), lag, rule);
+        for (s, p, lag, rule) in stope_arcs {
+            raw_arcs.push((prod(s as usize), fill(p as usize), lag, rule));
         }
-        let arcs = arcs
+        raw_arcs.sort_unstable_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then(b.2.cmp(&a.2))
+                .then(a.3.cmp(&b.3))
+        });
+        raw_arcs.dedup_by(|next, kept| next.0 == kept.0 && next.1 == kept.1);
+        let arcs = raw_arcs
             .into_iter()
-            .map(|((succ, pred), (lag_periods, rule))| ActivityArc {
+            .map(|(succ, pred, lag_periods, rule)| ActivityArc {
                 pred,
                 succ,
                 lag_periods,
@@ -352,6 +354,37 @@ impl ActivityNetwork {
 
     /// Topological order, predecessors first, ties by activity index.
     pub fn order(&self) -> Result<Vec<usize>> {
+        let n = self.len();
+        // Fast path when `arcs` is strictly sorted by `(succ, pred)` with in-range endpoints
+        // (always true for networks built by `ActivityNetwork::build`): run Kahn directly without
+        // rebuilding `PrecedenceGraph` and running Tarjan SCC a second time.
+        let sorted_clean = self
+            .arcs
+            .iter()
+            .all(|a| (a.succ as usize) < n && (a.pred as usize) < n)
+            && self
+                .arcs
+                .windows(2)
+                .all(|w| (w[0].succ, w[0].pred) < (w[1].succ, w[1].pred));
+        if sorted_clean {
+            let mut off = vec![0usize; n + 1];
+            for a in &self.arcs {
+                off[a.pred as usize + 1] += 1;
+            }
+            for i in 0..n {
+                off[i + 1] += off[i];
+            }
+            let mut at = off[..n].to_vec();
+            let mut succs = vec![0usize; self.arcs.len()];
+            for a in &self.arcs {
+                let p = a.pred as usize;
+                succs[at[p]] = a.succ as usize;
+                at[p] += 1;
+            }
+            if let Ok(order) = kahn_order(n, |u| succs[off[u]..off[u + 1]].iter().copied(), true) {
+                return Ok(order);
+            }
+        }
         Ok(topo_order(&self.graph()?)
             .0
             .into_iter()

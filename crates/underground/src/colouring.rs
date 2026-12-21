@@ -1,6 +1,6 @@
 //! Primary/secondary two-colouring of the shared-face graph of stopes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use minescheduling_core::Result;
 use minescheduling_core::error::{check_all_finite, check_len, invalid};
@@ -76,17 +76,12 @@ pub(crate) fn sequence_stope_arcs(
     progression: &[LevelProgression],
 ) -> Result<Vec<(u32, u32, u16, [u8; 2])>> {
     let m = stope_id.len();
-    let mut map: BTreeMap<(u32, u32), (u16, [u8; 2])> = BTreeMap::new();
-    let mut add = |s: usize, p: usize, lag: u16, rule: [u8; 2]| {
-        let e = map.entry((s as u32, p as u32)).or_insert((lag, rule));
-        if lag > e.0 {
-            *e = (lag, rule);
-        }
-    };
+    let mut arcs: Vec<(u32, u32, u16, [u8; 2])> =
+        Vec::with_capacity(shared_faces.len() + vertical.len());
     for &(a, b) in shared_faces {
         let (a, b) = (a as usize, b as usize);
         let (p, s) = if primary[a] { (a, b) } else { (b, a) };
-        add(s, p, cure_lag[p], *b"P5");
+        arcs.push((s as u32, p as u32, cure_lag[p], *b"P5"));
     }
     let progression = LevelProgression::per_pair(progression, vertical.len())?;
     for (row, &(a, b)) in vertical.iter().enumerate() {
@@ -108,12 +103,16 @@ pub(crate) fn sequence_stope_arcs(
             LevelProgression::Overhand => (lower, upper),
             LevelProgression::Underhand => (upper, lower),
         };
-        add(second, first, cure_lag[first], *b"P6");
+        arcs.push((second as u32, first as u32, cure_lag[first], *b"P6"));
     }
-    Ok(map
-        .into_iter()
-        .map(|((s, p), (lag, rule))| (s, p, lag, rule))
-        .collect())
+    arcs.sort_unstable_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+    });
+    arcs.dedup_by(|next, kept| next.0 == kept.0 && next.1 == kept.1);
+    Ok(arcs)
 }
 
 /// Primary flags (`true`) of a two-colouring of the shared-face graph.

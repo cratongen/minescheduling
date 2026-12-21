@@ -5,11 +5,7 @@
 //! still misses, and puts them in the first periods with room, so every permutation of the
 //! targets is a feasible schedule and the search never has to repair one.
 
-use mineplanning_solver::pseudoflow::run_workspace;
-use mineplanning_solver::{
-    BranchAndBoundSolver, LpModel, MipModel, MipSolution, PrecedenceGraph, PseudoflowWorkspace,
-    SelectionRule,
-};
+use mineplanning_solver::{BranchAndBoundSolver, LpModel, MipModel, MipSolution};
 use minescheduling_core::search::mip_settings;
 use minescheduling_core::{Result, Xoshiro256PlusPlus, probe};
 use rayon::prelude::*;
@@ -72,23 +68,31 @@ fn perturb(order: &mut [u32], rng: &mut Xoshiro256PlusPlus) {
 }
 
 /// The best order found from `starts`, its value, and the value of the best start. `value`
-/// schedules an order. Chains draw from streams numbered by round and chain and are compared
-/// in that order, so the result does not depend on the number of threads.
-pub(crate) fn search(
+/// schedules an order using a chain-local workspace `W` constructed once per `(round, chain)`
+/// (never shared across Rayon threads), so state never leaks across chains and the result is
+/// bit-for-bit independent of thread count. Chains draw from streams numbered by round and
+/// chain and are compared in that order.
+pub(crate) fn search_with_chain_state<W>(
     starts: Vec<Vec<u32>>,
     seed: u64,
-    value: impl Fn(&[u32]) -> f64 + Sync,
+    make_state: impl Fn() -> W + Sync,
+    value: impl Fn(&mut W, &[u32]) -> f64 + Sync,
 ) -> (Vec<u32>, f64) {
     let clock = std::time::Instant::now();
-    let steps = (STEPS_PER_TARGET * starts[0].len()).clamp(STEPS.0, STEPS.1);
+    let n = starts[0].len();
+    let steps = (STEPS_PER_TARGET * n).clamp(STEPS.0, STEPS.1);
     let mut pool: Vec<(f64, Vec<u32>)> = starts
         .into_par_iter()
-        .map(|order| (value(&order), order))
+        .map(|order| {
+            let mut state = make_state();
+            let v = value(&mut state, &order);
+            (v, order)
+        })
         .collect();
     // Stable sorts: equal values keep the earlier order.
     pool.sort_by(|a, b| b.0.total_cmp(&a.0));
     let first = pool[0].0;
-    if pool[0].1.len() > 1 {
+    if n > 1 {
         for round in 0..ROUNDS {
             let elite = pool.len().min(CHAINS >> round).max(1);
             let found: Vec<(f64, Vec<u32>)> = (0..CHAINS)
@@ -96,17 +100,21 @@ pub(crate) fn search(
                 .map(|chain| {
                     let stream = (round * CHAINS + chain) as u64;
                     let mut rng = Xoshiro256PlusPlus::stream(seed, stream);
+                    let mut state = make_state();
                     let (mut now, mut order) = pool[chain % elite].clone();
                     let mut best = (now, order.clone());
+                    let mut next = vec![0u32; n];
                     for step in 0..steps {
-                        let mut next = order.clone();
+                        next.copy_from_slice(&order);
                         perturb(&mut next, &mut rng);
-                        let v = value(&next);
+                        let v = value(&mut state, &next);
                         let cool = 1.0 - step as f64 / steps as f64;
                         if v >= now - HEAT * cool * unit(&mut rng) * now.abs() {
-                            (now, order) = (v, next);
+                            now = v;
+                            std::mem::swap(&mut order, &mut next);
                             if now > best.0 {
-                                best = (now, order.clone());
+                                best.0 = now;
+                                best.1.copy_from_slice(&order);
                             }
                         }
                     }
@@ -133,29 +141,29 @@ pub(crate) fn search(
     (order, best)
 }
 
-/// Maximum-weight set of nodes closed under the arcs `(node, node it needs)`.
-pub(crate) fn closure(weight: Vec<f64>, arcs: Vec<(u32, u32)>) -> Vec<bool> {
-    let graph = PrecedenceGraph::from_arcs(weight.len() as u32, arcs)
-        .expect("the scheduled part of an acyclic network");
-    let mut ws = PseudoflowWorkspace::new(&graph, &weight).expect("finite weights");
-    run_workspace(&graph, &mut ws, SelectionRule::LowestLabel, false).expect("a fresh workspace");
-    ws.closure_mask(&graph)
+/// Thin wrapper over [`search_with_chain_state`] when no per-chain workspace is needed.
+#[allow(dead_code)]
+pub(crate) fn search(
+    starts: Vec<Vec<u32>>,
+    seed: u64,
+    value: impl Fn(&[u32]) -> f64 + Sync,
+) -> (Vec<u32>, f64) {
+    search_with_chain_state(starts, seed, || (), |(), order| value(order))
 }
 
-/// Inverse permutation of `order`: `pos[order[i]] = i`.
-pub(crate) fn positions(order: &[usize]) -> Vec<usize> {
-    let mut pos = vec![0usize; order.len()];
-    for (i, &u) in order.iter().enumerate() {
-        pos[u] = i;
-    }
-    pos
+/// Total order of finite floats as integers, matching `f64::total_cmp`.
+#[inline]
+pub(crate) fn ordered_bits(x: f64) -> i64 {
+    let b = x.to_bits() as i64;
+    if b < 0 { b ^ i64::MAX } else { b }
 }
 
 /// Sorts a copy of `items` by `key(item)` ascending, breaking ties by item id.
+/// Keys are evaluated once per item rather than inside the comparator.
 pub(crate) fn sort_by_score(items: &[u32], key: impl Fn(usize) -> f64) -> Vec<u32> {
-    let mut out = items.to_vec();
-    out.sort_by(|&a, &b| key(a as usize).total_cmp(&key(b as usize)).then(a.cmp(&b)));
-    out
+    let mut keyed: Vec<(f64, u32)> = items.iter().map(|&a| (key(a as usize), a)).collect();
+    keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, a)| a).collect()
 }
 
 /// Adds `col[a] <= col[b]` to `lp`.
@@ -203,6 +211,18 @@ pub(crate) fn kahn_order<I: IntoIterator<Item = usize>>(
     }
 }
 
+/// Advances a generation stamp for `seen` arrays, clearing `seen` on `u32::MAX` wraparound.
+#[inline]
+pub(crate) fn next_stamp(seen: &mut [u32], stamp: &mut u32) -> u32 {
+    if *stamp == u32::MAX {
+        seen.fill(0);
+        *stamp = 1;
+    } else {
+        *stamp += 1;
+    }
+    *stamp
+}
+
 /// Builds a MIP from `lp`, fixes non-`free` integer columns to `x0` when `free` is given,
 /// applies `extra`, and runs branch-and-bound warm-started from `x0`.
 pub(crate) fn solve_mip(
@@ -227,4 +247,157 @@ pub(crate) fn solve_mip(
     extra(&mut mip)?;
     let solver = BranchAndBoundSolver::new(mip_settings(seed, threads, Some(node_limit)));
     Ok(solver.solve_with_start(&mip, x0)?)
+}
+
+/// Compacts a window sub-MIP by substituting fixed columns (`lo[j] == hi[j]`) into row bounds,
+/// dropping fixed columns and empty rows, solving with `BranchAndBoundSolver`, and mapping the
+/// solution back to full coordinates.
+pub(crate) fn solve_compact_window_mip(
+    lp: &LpModel,
+    integer: &[bool],
+    x0: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    extra_rows: &[(f64, f64, Vec<(usize, f64)>)],
+    seed: u64,
+    threads: usize,
+    node_limit: u64,
+) -> Result<Option<Vec<f64>>> {
+    let n_orig = lp.num_cols();
+    let m_orig = lp.num_rows();
+    let m_total = m_orig + extra_rows.len();
+
+    let mut old_to_new = vec![usize::MAX; n_orig];
+    let mut new_to_old = Vec::new();
+    for j in 0..n_orig {
+        if lo[j] > hi[j] {
+            return Ok(None);
+        }
+        if lo[j] != hi[j] {
+            old_to_new[j] = new_to_old.len();
+            new_to_old.push(j);
+        }
+    }
+
+    let mut row_lo = Vec::with_capacity(m_total);
+    let mut row_hi = Vec::with_capacity(m_total);
+    row_lo.extend_from_slice(lp.row_lower());
+    row_hi.extend_from_slice(lp.row_upper());
+    for &(r_lo, r_hi, _) in extra_rows {
+        row_lo.push(r_lo);
+        row_hi.push(r_hi);
+    }
+
+    for j in 0..n_orig {
+        if old_to_new[j] != usize::MAX {
+            continue;
+        }
+        let v = lo[j];
+        if v == 0.0 {
+            continue;
+        }
+        for &(i, a) in lp.column(j) {
+            let shift = a * v;
+            if row_lo[i].is_finite() {
+                row_lo[i] -= shift;
+            }
+            if row_hi[i].is_finite() {
+                row_hi[i] -= shift;
+            }
+        }
+    }
+    for (er, (_, _, entries)) in extra_rows.iter().enumerate() {
+        let i = m_orig + er;
+        for &(j, a) in entries {
+            if old_to_new[j] == usize::MAX {
+                let v = lo[j];
+                if v != 0.0 {
+                    let shift = a * v;
+                    if row_lo[i].is_finite() {
+                        row_lo[i] -= shift;
+                    }
+                    if row_hi[i].is_finite() {
+                        row_hi[i] -= shift;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut row_nnz = vec![0usize; m_total];
+    for &j in &new_to_old {
+        for &(i, a) in lp.column(j) {
+            if a != 0.0 {
+                row_nnz[i] += 1;
+            }
+        }
+    }
+    for (er, (_, _, entries)) in extra_rows.iter().enumerate() {
+        let i = m_orig + er;
+        for &(j, a) in entries {
+            if old_to_new[j] != usize::MAX && a != 0.0 {
+                row_nnz[i] += 1;
+            }
+        }
+    }
+
+    let mut compact_lp = LpModel::new(lp.sense());
+    let mut old_row_to_new = vec![usize::MAX; m_total];
+    for i in 0..m_total {
+        if row_nnz[i] == 0 {
+            if row_lo[i] > 1e-7 || row_hi[i] < -1e-7 {
+                return Ok(None);
+            }
+        } else {
+            let new_i = compact_lp.add_row(row_lo[i], row_hi[i], &[])?;
+            old_row_to_new[i] = new_i;
+        }
+    }
+
+    if new_to_old.is_empty() {
+        return Ok(Some(lo.to_vec()));
+    }
+
+    let mut extra_col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); new_to_old.len()];
+    for (er, (_, _, entries)) in extra_rows.iter().enumerate() {
+        let new_i = old_row_to_new[m_orig + er];
+        if new_i == usize::MAX {
+            continue;
+        }
+        for &(j, a) in entries {
+            let new_j = old_to_new[j];
+            if new_j != usize::MAX && a != 0.0 {
+                extra_col_entries[new_j].push((new_i, a));
+            }
+        }
+    }
+
+    let obj = lp.objective();
+    let mut compact_int = Vec::with_capacity(new_to_old.len());
+    let mut compact_x0 = Vec::with_capacity(new_to_old.len());
+    let mut col_buf: Vec<(usize, f64)> = Vec::new();
+    for (new_j, &old_j) in new_to_old.iter().enumerate() {
+        col_buf.clear();
+        for &(i, a) in lp.column(old_j) {
+            let new_i = old_row_to_new[i];
+            if new_i != usize::MAX && a != 0.0 {
+                col_buf.push((new_i, a));
+            }
+        }
+        col_buf.extend_from_slice(&extra_col_entries[new_j]);
+        compact_lp.add_col_with(obj[old_j], lo[old_j], hi[old_j], &col_buf)?;
+        compact_int.push(integer[old_j]);
+        compact_x0.push(x0[old_j].clamp(lo[old_j], hi[old_j]));
+    }
+
+    let mip = MipModel::from_lp(compact_lp, compact_int)?;
+    let solver = BranchAndBoundSolver::new(mip_settings(seed, threads, Some(node_limit)));
+    let sol = solver.solve_with_start(&mip, Some(&compact_x0))?;
+    Ok(sol.x.map(|cx| {
+        let mut full = lo.to_vec();
+        for (new_j, &old_j) in new_to_old.iter().enumerate() {
+            full[old_j] = cx[new_j];
+        }
+        full
+    }))
 }

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::activity::{ActivityKind, ActivityNetwork};
 use crate::cpm::{DONE_TOL, early_times, late_starts};
 use crate::model::{self, ActivityModel};
-use crate::order::solve_mip;
-use crate::plan::{Instance, Plan, RESOURCES, best_constructive, close_selection, improve};
+use crate::order::{solve_compact_window_mip, solve_mip};
+use crate::plan::{Instance, NONE, Plan, RESOURCES, best_constructive, close_selection, improve};
 use crate::rates::{RateEntry, period_rates};
 
 /// Relative tolerance of capacity checks: `used <= U + CAP_TOL * max(1, U)`.
@@ -189,43 +189,88 @@ impl UndergroundSchedule {
             vec![NeumaierSum::new(); RESOURCES * tt],
             vec![NeumaierSum::new(); tt],
         );
-        let mut metal: BTreeMap<String, Vec<NeumaierSum>> = self
+        let attr_cols: Vec<(&String, &[f64])> = self
             .attributes
-            .keys()
-            .map(|k| (k.clone(), vec![NeumaierSum::new(); tt]))
+            .iter()
+            .map(|(k, v)| (k, v.as_slice()))
             .collect();
-        let mut levels: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
+        let n_attrs = attr_cols.len();
+        let mut metal_sums = vec![NeumaierSum::new(); n_attrs * tt];
+
+        // Dense level slot per stope production activity (computed once, outside the t loop).
+        let mut level_ids: Vec<i32> = Vec::new();
+        for node in &net.nodes[net.num_dev..net.num_dev + net.num_stopes] {
+            level_ids.push(node.level);
+        }
+        level_ids.sort_unstable();
+        level_ids.dedup();
+        let num_levels = level_ids.len();
+        let mut level_active = vec![0u32; num_levels * tt];
+
         for (a, node) in net.nodes.iter().enumerate() {
-            let r = resource_of(node.kind);
-            for t in 0..tt {
-                let w = self.progress[a * tt + t];
-                if w == 0.0 {
-                    continue;
-                }
-                sums[r * tt + t].add(node.quantity * w);
-                cash[t].add(node.net_value * w);
-                if node.kind == ActivityKind::StopeProduction {
-                    let m = a - net.num_dev;
-                    for (name, col) in &self.attributes {
-                        metal.get_mut(name).expect("attribute")[t].add(node.quantity * col[m] * w);
+            let s = self.start_period[a];
+            let f = self.finish_period[a];
+            if s < 0 || f < 0 {
+                continue;
+            }
+            let lo = (s as usize).min(tt);
+            let hi = (f as usize + 1).min(tt);
+            let r_base = resource_of(node.kind) * tt;
+            let row_base = a * tt;
+            if node.kind == ActivityKind::StopeProduction {
+                let m = a - net.num_dev;
+                let lvl_slot = level_ids.binary_search(&node.level).expect("stope level");
+                let l_base = lvl_slot * tt;
+                for t in lo..hi {
+                    let w = self.progress[row_base + t];
+                    if w == 0.0 {
+                        continue;
                     }
-                    levels.entry(node.level).or_insert_with(|| vec![0; tt])[t] += 1;
+                    let qw = node.quantity * w;
+                    sums[r_base + t].add(qw);
+                    cash[t].add(node.net_value * w);
+                    for (ai, &(_, col)) in attr_cols.iter().enumerate() {
+                        metal_sums[ai * tt + t].add(qw * col[m]);
+                    }
+                    level_active[l_base + t] += 1;
+                }
+            } else {
+                for t in lo..hi {
+                    let w = self.progress[row_base + t];
+                    if w == 0.0 {
+                        continue;
+                    }
+                    sums[r_base + t].add(node.quantity * w);
+                    cash[t].add(node.net_value * w);
                 }
             }
         }
         let totals: Vec<f64> = sums.into_iter().map(NeumaierSum::total).collect();
         let cash_flow: Vec<f64> = cash.into_iter().map(NeumaierSum::total).collect();
+        let mut metal = BTreeMap::new();
+        for (ai, (name, _)) in attr_cols.into_iter().enumerate() {
+            let vals: Vec<f64> = metal_sums[ai * tt..(ai + 1) * tt]
+                .iter()
+                .copied()
+                .map(NeumaierSum::total)
+                .collect();
+            metal.insert(name.clone(), vals);
+        }
+        let mut max_active_stopes = vec![0u32; tt];
+        for l in 0..num_levels {
+            let row = &level_active[l * tt..(l + 1) * tt];
+            for t in 0..tt {
+                if row[t] > max_active_stopes[t] {
+                    max_active_stopes[t] = row[t];
+                }
+            }
+        }
         UndergroundSummary {
             development_metres: totals[0..tt].to_vec(),
             hoisting_tonnes: totals[tt..2 * tt].to_vec(),
             backfill_m3: totals[2 * tt..3 * tt].to_vec(),
-            metal: metal
-                .into_iter()
-                .map(|(k, v)| (k, v.into_iter().map(NeumaierSum::total).collect()))
-                .collect(),
-            max_active_stopes: (0..tt)
-                .map(|t| levels.values().map(|c| c[t]).max().unwrap_or(0))
-                .collect(),
+            metal,
+            max_active_stopes,
             discounted_cash_flow: cash_flow
                 .iter()
                 .zip(&self.horizon.economic_df)
@@ -389,36 +434,40 @@ pub fn schedule_underground_activities(
         let k = slots.len();
         slots.entry(node.level).or_insert(k);
     }
-    let inst = Instance {
+    let inst = Instance::new(
         n,
-        t: tt,
-        rho: rho.clone(),
-        df: horizon.economic_df.clone(),
-        value: network.nodes.iter().map(|x| x.net_value).collect(),
-        quantity: network.nodes.iter().map(|x| x.quantity).collect(),
-        resource: network.nodes.iter().map(|x| resource_of(x.kind)).collect(),
+        tt,
+        rho.clone(),
+        horizon.economic_df.clone(),
+        network.nodes.iter().map(|x| x.net_value).collect(),
+        network.nodes.iter().map(|x| x.quantity).collect(),
+        network
+            .nodes
+            .iter()
+            .map(|x| resource_of(x.kind) as u8)
+            .collect(),
         caps,
-        max_active: capacity.max_active_stopes_per_level,
-        level_slot: network
+        capacity.max_active_stopes_per_level,
+        network
             .nodes
             .iter()
             .map(|x| {
                 if x.kind == ActivityKind::StopeProduction {
-                    slots[&x.level]
+                    slots[&x.level] as u32
                 } else {
-                    usize::MAX
+                    NONE
                 }
             })
             .collect(),
-        num_levels: slots.len(),
-        preds,
-        succs,
-        order,
-        es: early.es.clone(),
-        ef: early.ef.clone(),
+        slots.len(),
+        &preds,
+        &succs,
+        &order,
+        &early.es,
+        &early.ef,
         schedulable,
-        fill,
-    };
+        &fill,
+    );
 
     let (cols, rows, nnz) = model::model_size(&inst);
     let required = nnz as u64 * 48
@@ -491,7 +540,7 @@ pub fn schedule_underground_activities(
 
     let npv = plan.npv(&inst);
     let early_start = early.es.iter().map(|e| e.map(|v| v as u32)).collect();
-    let late = late_starts(&inst.succs, &inst.order, &rho, tt, &plan.finish);
+    let late = late_starts(&succs, &order, &rho, tt, &plan.finish);
     let gap_abs = lp_bound - npv;
     let sched = UndergroundSchedule {
         horizon: horizon.clone(),
@@ -548,8 +597,10 @@ fn window_sweep(
             let anchor = |p: i32| {
                 if p >= 0 {
                     p as i64
+                } else if inst.es[a] != NONE {
+                    inst.es[a] as i64
                 } else {
-                    inst.es[a].map_or(i64::MAX / 4, |e| e as i64)
+                    i64::MAX / 4
                 }
             };
             let dist = (anchor(plan.start[a]) - w0 as i64)
@@ -575,17 +626,27 @@ fn window_sweep(
             continue;
         };
         let x0 = model.plan_to_x(inst, plan);
-        let sol = solve_mip(
+        let mut lo = model.lp.col_lower().to_vec();
+        let mut hi = model.lp.col_upper().to_vec();
+        for (j, &is_int) in model.integer.iter().enumerate() {
+            if is_int && !free[j] {
+                let v = x0[j].round();
+                lo[j] = v;
+                hi[j] = v;
+            }
+        }
+        let sol_x = solve_compact_window_mip(
             &model.lp,
             &model.integer,
-            Some(&x0),
-            Some(&free),
-            |_| Ok(()),
+            &x0,
+            &lo,
+            &hi,
+            &[],
             settings.seed,
             threads,
             nodes.min(settings.node_limit),
         )?;
-        adopt(inst, model, sol.x.as_deref(), plan);
+        adopt(inst, model, sol_x.as_deref(), plan);
     }
     Ok(())
 }

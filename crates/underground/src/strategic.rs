@@ -21,9 +21,15 @@
 //! over the order of a list schedule give the incumbent. Branch and bound then takes small
 //! models whole, and sliding period windows of the others where a work budget allows.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::Range;
 
-use mineplanning_solver::{LpModel, LpSettings, LpStatus, MipStatus, SimplexSolver};
+use mineplanning_solver::pseudoflow::scaled_tie_threshold;
+use mineplanning_solver::{
+    LpModel, LpSettings, LpStatus, MipStatus, PrecedenceGraph, PseudoflowWorkspace, SelectionRule,
+    SimplexSolver,
+};
 use minescheduling_core::bz::BzSettings;
 use minescheduling_core::error::{
     check_all_finite, check_all_nonneg, check_len, check_nonneg, invalid,
@@ -38,11 +44,15 @@ use minescheduling_openpit::routing::{
     prepare_model, schedule_openpit_stockpiles_blending,
 };
 use minescheduling_openpit::{BlendingConstraint, BlockInput, SlpSettings, StockpileSpec};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::LevelProgression;
 use crate::colouring::{resolve_primary, sequence_stope_arcs};
-use crate::order::{add_le, closure, kahn_order, positions, search, solve_mip, sort_by_score};
+use crate::order::{
+    add_le, kahn_order, next_stamp, ordered_bits, search_with_chain_state,
+    solve_compact_window_mip, solve_mip, sort_by_score,
+};
 use crate::relax::{ClosureLp, Column};
 use crate::scheduler::{CAP_TOL, UndergroundCapacity};
 
@@ -614,15 +624,26 @@ struct Inst {
     fill_cost: Vec<f64>,
     capital: Vec<f64>,
     access: Vec<f64>,
-    level_preds: Vec<Vec<usize>>,
-    /// `(pred, lag)` per stope.
-    preds: Vec<Vec<(usize, usize)>>,
-    /// `(succ, lag)` per stope.
-    succs: Vec<Vec<(usize, usize)>>,
+    /// Level predecessors in flat CSR.
+    level_pred_off: Vec<u32>,
+    level_pred_id: Vec<u32>,
+    /// Stopes grouped by level in flat CSR.
+    level_stope_off: Vec<u32>,
+    level_stope_id: Vec<u32>,
+    /// Stope predecessors in flat CSR.
+    pred_off: Vec<u32>,
+    pred_id: Vec<u32>,
+    pred_lag: Vec<u16>,
+    /// Stope successors in flat CSR.
+    succ_off: Vec<u32>,
+    succ_id: Vec<u32>,
+    succ_lag: Vec<u16>,
     order: Vec<usize>,
+    pos: Vec<u32>,
     dev: Vec<f64>,
     hoist: Vec<f64>,
     fill: Vec<f64>,
+    total_caps: [f64; 3],
     max_stopes: Option<u32>,
     max_levels: Option<u32>,
     max_open: Option<u32>,
@@ -634,16 +655,22 @@ struct Inst {
     /// Destinations, and the undiscounted value of each stope there, `k * nd + d`.
     nd: usize,
     value: Vec<f64>,
-    /// Destinations of each stope, best value first.
-    sinks: Vec<Vec<usize>>,
-    /// Upper limits on what the destinations receive, the blending bounds from `tonnages` on.
-    limits: Vec<SinkLimit>,
+    /// Destinations of each stope, best value first, flat `k * nd + rank`.
+    sinks: Vec<u32>,
+    /// Upper limits on what destinations receive, transposed to contiguous SoA:
+    /// `limit_use[(k * nd + d) * nlimits + c]` and `limit_upper[t * nlimits + c]`.
+    /// Blending bounds occupy `tonnages..nlimits`.
+    nlimits: usize,
     tonnages: usize,
+    limit_use: Vec<f64>,
+    limit_upper: Vec<f64>,
+    /// Precomputed blending sort key `blend_need[t * m + k]` when `tonnages < nlimits`.
+    blend_need: Vec<f64>,
+    /// Static closure graph over `M + NL` nodes (`0..m` stopes, `m..m + nl` levels).
+    closure_graph: PrecedenceGraph,
 }
 
-/// A destination limit: `use_[k * nd + d]` is what stope `k` takes when all of it goes to `d`.
-/// A blending bound is one too, on the tonnes times the distance to the bound: a stope on the
-/// right side of it has a negative use and makes room for one on the wrong side.
+/// Temporary destination limit representation built from `Model` before transposing to SoA.
 struct SinkLimit {
     use_: Vec<f64>,
     upper: Vec<f64>,
@@ -708,11 +735,244 @@ impl SinkLimit {
 }
 
 impl Inst {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tt: usize,
+        df: Vec<f64>,
+        m: usize,
+        nl: usize,
+        level_of: Vec<usize>,
+        tonnes: Vec<f64>,
+        drive: Vec<f64>,
+        fill_m3: Vec<f64>,
+        stope_cost: Vec<f64>,
+        fill_cost: Vec<f64>,
+        capital: Vec<f64>,
+        access: Vec<f64>,
+        level_preds_vec: &[Vec<usize>],
+        preds_vec: &[Vec<(usize, u16)>],
+        succs_vec: &[Vec<(usize, u16)>],
+        order: Vec<usize>,
+        dev: Vec<f64>,
+        hoist: Vec<f64>,
+        fill: Vec<f64>,
+        max_stopes: Option<u32>,
+        max_levels: Option<u32>,
+        max_open: Option<u32>,
+        nd: usize,
+        value: Vec<f64>,
+        sinks: Vec<u32>,
+        tonnage_limits: Vec<SinkLimit>,
+        blend_limits: Vec<SinkLimit>,
+    ) -> Self {
+        let mut level_pred_off = Vec::with_capacity(nl + 1);
+        let lp_total: usize = level_preds_vec.iter().map(Vec::len).sum();
+        let mut level_pred_id = Vec::with_capacity(lp_total);
+        level_pred_off.push(0u32);
+        for list in level_preds_vec {
+            for &p in list {
+                level_pred_id.push(p as u32);
+            }
+            level_pred_off.push(level_pred_id.len() as u32);
+        }
+
+        let mut level_counts = vec![0u32; nl];
+        for &l in &level_of {
+            level_counts[l] += 1;
+        }
+        let mut level_stope_off = Vec::with_capacity(nl + 1);
+        level_stope_off.push(0u32);
+        for &c in &level_counts {
+            level_stope_off.push(level_stope_off[level_stope_off.len() - 1] + c);
+        }
+        let mut level_stope_at = level_stope_off[..nl].to_vec();
+        let mut level_stope_id = vec![0u32; m];
+        for (k, &l) in level_of.iter().enumerate() {
+            let idx = level_stope_at[l] as usize;
+            level_stope_id[idx] = k as u32;
+            level_stope_at[l] += 1;
+        }
+
+        let mut pred_off = Vec::with_capacity(m + 1);
+        let pred_total: usize = preds_vec.iter().map(Vec::len).sum();
+        let mut pred_id = Vec::with_capacity(pred_total);
+        let mut pred_lag = Vec::with_capacity(pred_total);
+        pred_off.push(0u32);
+        for list in preds_vec {
+            for &(j, lag) in list {
+                pred_id.push(j as u32);
+                pred_lag.push(lag);
+            }
+            pred_off.push(pred_id.len() as u32);
+        }
+
+        let mut succ_off = Vec::with_capacity(m + 1);
+        let succ_total: usize = succs_vec.iter().map(Vec::len).sum();
+        let mut succ_id = Vec::with_capacity(succ_total);
+        let mut succ_lag = Vec::with_capacity(succ_total);
+        succ_off.push(0u32);
+        for list in succs_vec {
+            for &(s, lag) in list {
+                succ_id.push(s as u32);
+                succ_lag.push(lag);
+            }
+            succ_off.push(succ_id.len() as u32);
+        }
+
+        let mut pos = vec![0u32; m];
+        for (i, &k) in order.iter().enumerate() {
+            pos[k] = i as u32;
+        }
+
+        let total_caps = [dev.iter().sum(), hoist.iter().sum(), fill.iter().sum()];
+
+        // Transpose limits into contiguous SoA: `limit_use[(k*nd + d)*nlimits + c]`,
+        // `limit_upper[t*nlimits + c]`.
+        let tonnages = tonnage_limits.len();
+        let limits: Vec<SinkLimit> = tonnage_limits.into_iter().chain(blend_limits).collect();
+        let nlimits = limits.len();
+        let mut limit_use = vec![0.0; m * nd * nlimits];
+        let mut limit_upper = vec![0.0; tt * nlimits];
+        for (c, lim) in limits.iter().enumerate() {
+            for kd in 0..m * nd {
+                limit_use[kd * nlimits + c] = lim.use_[kd];
+            }
+            for t in 0..tt {
+                limit_upper[t * nlimits + c] = lim.upper[t];
+            }
+        }
+
+        let mut blend_need = if tonnages < nlimits {
+            vec![0.0; tt * m]
+        } else {
+            Vec::new()
+        };
+        if tonnages < nlimits {
+            for t in 0..tt {
+                for k in 0..m {
+                    let mut sum = 0.0;
+                    for c in tonnages..nlimits {
+                        if limit_upper[t * nlimits + c].is_finite() {
+                            for d in 0..nd {
+                                sum += limit_use[(k * nd + d) * nlimits + c];
+                            }
+                        }
+                    }
+                    blend_need[t * m + k] = sum;
+                }
+            }
+        }
+
+        // Static closure graph over M + NL nodes (`0..m` stopes, `m..m+nl` levels).
+        let mut closure_arcs = Vec::with_capacity(m + pred_total + lp_total);
+        for k in 0..m {
+            closure_arcs.push((k as u32, (m + level_of[k]) as u32));
+            for &j in &pred_id[pred_off[k] as usize..pred_off[k + 1] as usize] {
+                closure_arcs.push((k as u32, j));
+            }
+        }
+        for l in 0..nl {
+            for &p in &level_pred_id[level_pred_off[l] as usize..level_pred_off[l + 1] as usize] {
+                closure_arcs.push(((m + l) as u32, m as u32 + p));
+            }
+        }
+        let closure_graph = PrecedenceGraph::from_arcs((m + nl) as u32, closure_arcs)
+            .expect("the strategic stope + level network is acyclic");
+
+        let mut inst = Self {
+            tt,
+            df,
+            m,
+            nl,
+            level_of,
+            tonnes,
+            drive,
+            fill_m3,
+            stope_cost,
+            fill_cost,
+            capital,
+            access,
+            level_pred_off,
+            level_pred_id,
+            level_stope_off,
+            level_stope_id,
+            pred_off,
+            pred_id,
+            pred_lag,
+            succ_off,
+            succ_id,
+            succ_lag,
+            order,
+            pos,
+            dev,
+            hoist,
+            fill,
+            total_caps,
+            max_stopes,
+            max_levels,
+            max_open,
+            level_order: Vec::new(),
+            open_from: Vec::new(),
+            mine_from: Vec::new(),
+            nd,
+            value,
+            sinks,
+            nlimits,
+            tonnages,
+            limit_use,
+            limit_upper,
+            blend_need,
+            closure_graph,
+        };
+        inst.set_windows();
+        inst
+    }
+
+    #[inline]
+    fn level_preds(&self, l: usize) -> &[u32] {
+        &self.level_pred_id[self.level_pred_off[l] as usize..self.level_pred_off[l + 1] as usize]
+    }
+
+    #[inline]
+    fn level_stopes(&self, l: usize) -> &[u32] {
+        &self.level_stope_id[self.level_stope_off[l] as usize..self.level_stope_off[l + 1] as usize]
+    }
+
+    #[inline]
+    fn pred_range(&self, k: usize) -> Range<usize> {
+        self.pred_off[k] as usize..self.pred_off[k + 1] as usize
+    }
+
+    #[inline]
+    fn pred_ids(&self, k: usize) -> &[u32] {
+        &self.pred_id[self.pred_range(k)]
+    }
+
+    #[inline]
+    fn succ_range(&self, k: usize) -> Range<usize> {
+        self.succ_off[k] as usize..self.succ_off[k + 1] as usize
+    }
+
+    #[inline]
+    fn succ_ids(&self, k: usize) -> &[u32] {
+        &self.succ_id[self.succ_range(k)]
+    }
+
+    #[inline]
+    fn sinks_of(&self, k: usize) -> &[u32] {
+        &self.sinks[k * self.nd..(k + 1) * self.nd]
+    }
+
     /// Fills `level_order`, `open_from`, and `mine_from`. A level needs its ancestors open,
     /// and the opening and development limits say how soon that many can be.
     fn set_windows(&mut self) {
         let (tt, nl) = (self.tt, self.nl);
-        let order = kahn_order(nl, |l| self.level_preds[l].iter().copied(), true).expect("acyclic");
+        let order = kahn_order(
+            nl,
+            |l| self.level_preds(l).iter().map(|&p| p as usize),
+            true,
+        )
+        .expect("acyclic");
         self.open_from = vec![tt; nl];
         for &l in order.iter().rev() {
             let (mut with, mut stack, mut count, mut metres) =
@@ -722,7 +982,9 @@ impl Inst {
                     with[j] = true;
                     count += 1;
                     metres += self.access[j];
-                    stack.extend(&self.level_preds[j]);
+                    for &p in self.level_preds(j) {
+                        stack.push(p as usize);
+                    }
                 }
             }
             let mut room = 0.0;
@@ -730,9 +992,10 @@ impl Inst {
                 room += u + CAP_TOL * u.max(1.0);
                 metres <= room
             });
-            self.open_from[l] = self.level_preds[l]
+            self.open_from[l] = self
+                .level_preds(l)
                 .iter()
-                .map(|&p| self.open_from[p])
+                .map(|&p| self.open_from[p as usize])
                 .chain(self.max_open.map(|n| count.div_ceil(n as usize) - 1))
                 .fold(developed.unwrap_or(tt), usize::max)
                 .min(tt);
@@ -740,10 +1003,12 @@ impl Inst {
         self.level_order = order;
         self.mine_from = vec![tt; self.m];
         for &k in &self.order {
-            let t = self.preds[k]
-                .iter()
-                .map(|&(j, lag)| self.mine_from[j] + 2 + lag)
-                .fold(self.open_from[self.level_of[k]], usize::max);
+            let mut t = self.open_from[self.level_of[k]];
+            for e in self.pred_range(k) {
+                let j = self.pred_id[e] as usize;
+                let lag = self.pred_lag[e] as usize;
+                t = t.max(self.mine_from[j] + 2 + lag);
+            }
             // The fill needs a period after the stope's.
             if t + 1 < tt {
                 self.mine_from[k] = t;
@@ -761,10 +1026,16 @@ impl Inst {
 
     /// Earliest mining period of stope `k` given predecessor fill periods in `s`, or `None` if a
     /// predecessor is unscheduled or the earliest period is past the horizon.
+    #[inline]
     fn earliest_mine(&self, s: &Sched, k: usize) -> Option<usize> {
         let mut early = self.mine_from[k];
-        for &(j, lag) in &self.preds[k] {
-            early = early.max(usize::try_from(s.f[j]).ok()? + 1 + lag);
+        for e in self.pred_range(k) {
+            let j = self.pred_id[e] as usize;
+            let fj = s.f[j];
+            if fj < 0 {
+                return None;
+            }
+            early = early.max(fj as usize + 1 + self.pred_lag[e] as usize);
         }
         (early < self.tt).then_some(early)
     }
@@ -779,7 +1050,9 @@ impl Inst {
         while let Some(l) = stack.pop() {
             if !need[l] {
                 need[l] = true;
-                stack.extend(&self.level_preds[l]);
+                for &p in self.level_preds(l) {
+                    stack.push(p as usize);
+                }
             }
         }
         for (o, &n) in s.o.iter_mut().zip(&need) {
@@ -796,12 +1069,13 @@ impl Inst {
         gone[l] = true;
         // `level_order` puts successors before predecessors, so reversing visits predecessors first.
         for &j in self.level_order.iter().rev() {
-            gone[j] |= self.level_preds[j].iter().any(|&p| gone[p]);
+            gone[j] |= self.level_preds(j).iter().any(|&p| gone[p as usize]);
         }
         let mut out = s.clone();
         for &k in &self.order {
             if out.p[k] >= 0
-                && (gone[self.level_of[k]] || self.preds[k].iter().any(|&(j, _)| out.p[j] < 0))
+                && (gone[self.level_of[k]]
+                    || self.pred_ids(k).iter().any(|&j| out.p[j as usize] < 0))
             {
                 (out.p[k], out.f[k]) = (-1, -1);
             }
@@ -813,6 +1087,44 @@ impl Inst {
         }
         self.close_unused(&mut out);
         out
+    }
+}
+
+/// Computes `dst[i] += alpha * src[i]`, using runtime-detected AVX2+FMA when `len >= 4`.
+#[inline]
+fn axpy_slice(dst: &mut [f64], src: &[f64], alpha: f64) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 4
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: AVX2 and FMA verified by runtime feature detection; slices have equal length.
+        unsafe { axpy_avx2_fma(dst, src, alpha) };
+        return;
+    }
+    for (y, &x) in dst.iter_mut().zip(src) {
+        *y += alpha * x;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2_fma(dst: &mut [f64], src: &[f64], alpha: f64) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let a = _mm256_set1_pd(alpha);
+    let mut i = 0;
+    while i + 4 <= n {
+        let y = unsafe { _mm256_loadu_pd(dst.as_ptr().add(i)) };
+        let x = unsafe { _mm256_loadu_pd(src.as_ptr().add(i)) };
+        let res = _mm256_fmadd_pd(a, x, y);
+        unsafe { _mm256_storeu_pd(dst.as_mut_ptr().add(i), res) };
+        i += 4;
+    }
+    while i < n {
+        dst[i] += alpha * src[i];
+        i += 1;
     }
 }
 
@@ -833,10 +1145,12 @@ struct Builder<'a> {
     opened: Vec<u32>,
     active: Vec<u32>,
     levels_active: Vec<u32>,
-    /// Use of each destination limit, `c * T + t`.
+    /// Use of each destination limit, transposed `t * nlimits + c`.
     load: Vec<f64>,
     /// Share of each stope sent to each destination, `k * nd + d`.
     route: Vec<f64>,
+    /// Running limit usage already sent across earlier destinations inside `send`.
+    sent: Vec<f64>,
     log: Vec<Step>,
     due: Vec<usize>,
 }
@@ -853,11 +1167,27 @@ impl<'a> Builder<'a> {
             opened: vec![0; tt],
             active: vec![0; inst.nl * tt],
             levels_active: vec![0; tt],
-            load: vec![0.0; inst.limits.len() * tt],
+            load: vec![0.0; tt * inst.nlimits],
             route: vec![0.0; inst.m * inst.nd],
-            log: Vec::new(),
+            sent: vec![0.0; inst.nlimits],
+            log: Vec::with_capacity(inst.m + inst.nl),
             due: vec![usize::MAX; inst.nl],
         }
+    }
+
+    fn reset(&mut self) {
+        self.s.p.fill(-1);
+        self.s.f.fill(-1);
+        self.s.o.fill(-1);
+        self.dev.fill(0.0);
+        self.hoist.fill(0.0);
+        self.fill.fill(0.0);
+        self.opened.fill(0);
+        self.active.fill(0);
+        self.levels_active.fill(0);
+        self.load.fill(0.0);
+        self.route.fill(0.0);
+        self.log.clear();
     }
 
     fn undo(&mut self, mark: usize) {
@@ -883,39 +1213,50 @@ impl<'a> Builder<'a> {
 
     /// Adds (`sign` 1) or removes (-1) what the destinations receive from stope `k`.
     fn ship(&mut self, k: usize, t: usize, sign: f64) {
+        let nlimits = self.inst.nlimits;
+        if nlimits == 0 {
+            return;
+        }
         let nd = self.inst.nd;
-        for (c, limit) in self.inst.limits.iter().enumerate() {
-            for d in 0..nd {
-                self.load[c * self.inst.tt + t] +=
-                    sign * self.route[k * nd + d] * limit.use_[k * nd + d];
+        let route_base = k * nd;
+        let load_t = &mut self.load[t * nlimits..(t + 1) * nlimits];
+        for d in 0..nd {
+            let r = self.route[route_base + d];
+            if r == 0.0 {
+                continue;
             }
+            let use_kd =
+                &self.inst.limit_use[(route_base + d) * nlimits..(route_base + d + 1) * nlimits];
+            axpy_slice(load_t, use_kd, sign * r);
         }
     }
 
     /// Routes the stopes of every period again under the blending bounds, those that make most
     /// room for others first. What no destination takes earns nothing. Returns whether every
     /// mined stope was routed under all limits.
-    fn blend(&mut self) -> bool {
-        let (inst, nd) = (self.inst, self.inst.nd);
+    fn blend(&mut self, buckets: &mut [Vec<(f64, usize)>]) -> bool {
+        let (inst, nd, m, nlimits) = (self.inst, self.inst.nd, self.inst.m, self.inst.nlimits);
+        for b in buckets.iter_mut() {
+            b.clear();
+        }
+        for k in 0..m {
+            let p = self.s.p[k];
+            if p >= 0 {
+                let t = p as usize;
+                buckets[t].push((inst.blend_need[t * m + k], k));
+            }
+        }
         let mut all_routed = true;
         for t in 0..inst.tt {
-            let need = |k: usize| -> f64 {
-                inst.limits[inst.tonnages..]
-                    .iter()
-                    .filter(|limit| limit.upper[t].is_finite())
-                    .flat_map(|limit| &limit.use_[k * nd..(k + 1) * nd])
-                    .sum()
-            };
-            let mut here: Vec<(f64, usize)> = (0..inst.m)
-                .filter(|&k| self.s.p[k] == t as i32)
-                .map(|k| (need(k), k))
-                .collect();
-            here.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            for c in 0..inst.limits.len() {
-                self.load[c * inst.tt + t] = 0.0;
+            self.load[t * nlimits..(t + 1) * nlimits].fill(0.0);
+            let here = &mut buckets[t];
+            if here.is_empty() {
+                continue;
             }
-            for &(_, k) in &here {
-                if self.send(k, t, inst.limits.len()).is_none() {
+            here.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            for i in 0..here.len() {
+                let k = here[i].1;
+                if self.send(k, t, nlimits).is_none() {
                     self.route[k * nd..(k + 1) * nd].fill(0.0);
                     all_routed = false;
                 }
@@ -945,6 +1286,7 @@ impl<'a> Builder<'a> {
         }
     }
 
+    #[inline]
     fn can_open(&self, l: usize, o: usize) -> bool {
         self.inst.max_open.is_none_or(|n| self.opened[o] < n)
             && fits(self.dev[o], self.inst.access[l], self.inst.dev[o])
@@ -975,7 +1317,8 @@ impl<'a> Builder<'a> {
             };
             self.move_level(j, open as i32);
             self.log.push(Step::Open(j, before));
-            for &p in &inst.level_preds[j] {
+            for &p in inst.level_preds(j) {
+                let p = p as usize;
                 self.due[p] = self.due[p].min(open);
             }
         }
@@ -986,26 +1329,50 @@ impl<'a> Builder<'a> {
     /// None when they cannot take all of it under the first `rows` limits. Leaves the shares in
     /// `route`.
     fn send(&mut self, k: usize, t: usize, rows: usize) -> Option<f64> {
-        let (inst, tt, nd) = (self.inst, self.inst.tt, self.inst.nd);
-        self.route[k * nd..(k + 1) * nd].fill(0.0);
-        let (mut left, mut value) = (1.0, 0.0);
-        for &d in &inst.sinks[k] {
+        let inst = self.inst;
+        let nd = inst.nd;
+        let nlimits = inst.nlimits;
+        let route_base = k * nd;
+        self.route[route_base..route_base + nd].fill(0.0);
+        let upper_t = &inst.limit_upper[t * nlimits..t * nlimits + rows];
+        let load_t = &self.load[t * nlimits..t * nlimits + rows];
+        let mut left = 1.0;
+        let mut value = 0.0;
+        let mut first_assigned = true;
+        for &d_u32 in inst.sinks_of(k) {
+            let d = d_u32 as usize;
+            let use_kd =
+                &inst.limit_use[(route_base + d) * nlimits..(route_base + d) * nlimits + rows];
             let mut share: f64 = left;
-            for (c, limit) in inst.limits[..rows].iter().enumerate() {
-                let u = limit.use_[k * nd + d];
-                if u > 0.0 && limit.upper[t].is_finite() {
-                    let sent: f64 = (0..nd)
-                        .map(|e| self.route[k * nd + e] * limit.use_[k * nd + e])
-                        .sum();
-                    share = share.min((limit.upper[t] - self.load[c * tt + t] - sent) / u);
+            if first_assigned {
+                for c in 0..rows {
+                    let u = use_kd[c];
+                    if u > 0.0 && upper_t[c].is_finite() {
+                        share = share.min((upper_t[c] - load_t[c]) / u);
+                    }
+                }
+            } else {
+                for c in 0..rows {
+                    let u = use_kd[c];
+                    if u > 0.0 && upper_t[c].is_finite() {
+                        share = share.min((upper_t[c] - load_t[c] - self.sent[c]) / u);
+                    }
                 }
             }
             if share > 1e-9 {
-                self.route[k * nd + d] = share;
-                value += share * inst.value[k * nd + d];
+                self.route[route_base + d] = share;
+                value += share * inst.value[route_base + d];
                 left -= share;
                 if left <= 1e-9 {
                     return Some(value);
+                }
+                if first_assigned {
+                    for c in 0..rows {
+                        self.sent[c] = share * use_kd[c];
+                    }
+                    first_assigned = false;
+                } else {
+                    axpy_slice(&mut self.sent[..rows], use_kd, share);
                 }
             }
         }
@@ -1052,9 +1419,10 @@ impl<'a> Builder<'a> {
         let Some(early) = inst.earliest_mine(&self.s, k) else {
             return false;
         };
-        let top = inst.sinks[k]
+        let top = inst
+            .sinks_of(k)
             .first()
-            .map_or(0.0, |&d| inst.value[k * inst.nd + d]);
+            .map_or(0.0, |&d| inst.value[k * inst.nd + d as usize]);
         let mut best: Option<(f64, usize)> = None;
         for t in early..inst.tt {
             if let Some((v, at)) = best
@@ -1078,6 +1446,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Undiscounted routing value of stope `k` under its current `route` shares.
+    #[inline]
     fn routed_value(&self, k: usize) -> f64 {
         let nd = self.inst.nd;
         self.route[k * nd..(k + 1) * nd]
@@ -1088,6 +1457,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Discounted value of mining and filling stope `k` as placed.
+    #[inline]
     fn stope_value(&self, k: usize) -> f64 {
         let inst = self.inst;
         let (p, f) = (self.s.p[k] as usize, self.s.f[k] as usize);
@@ -1106,125 +1476,304 @@ impl<'a> Builder<'a> {
             .sum();
         stopes - levels
     }
+}
 
-    /// Drops the stopes and levels that lose value together, then puts off the openings and
-    /// fills nothing waits for. Returns the value with the routing of `send`.
+/// Reusable per-chain workspace for zero-allocation strategic list scheduling and closure.
+struct StrategicWorkspace<'a> {
+    b: Builder<'a>,
+    seen: Vec<u32>,
+    stamp: u32,
+    group: Vec<usize>,
+    due_opt: Vec<Option<i32>>,
+    weights: Vec<f64>,
+    pf: Option<PseudoflowWorkspace>,
+    buckets: Vec<Vec<(f64, usize)>>,
+    saved_s: Sched,
+    saved_dev: Vec<f64>,
+    saved_fill: Vec<f64>,
+    saved_opened: Vec<u32>,
+    saved_route: Vec<f64>,
+}
+
+impl<'a> StrategicWorkspace<'a> {
+    fn new(inst: &'a Inst) -> Self {
+        let has_blend = inst.tonnages < inst.nlimits;
+        Self {
+            b: Builder::new(inst),
+            seen: vec![0u32; inst.m],
+            stamp: 0,
+            group: Vec::with_capacity(inst.m),
+            due_opt: vec![None; inst.nl],
+            weights: vec![-1.0; inst.m + inst.nl],
+            pf: None,
+            buckets: if has_blend {
+                vec![Vec::new(); inst.tt]
+            } else {
+                Vec::new()
+            },
+            saved_s: if has_blend {
+                inst.empty()
+            } else {
+                Sched {
+                    p: Vec::new(),
+                    f: Vec::new(),
+                    o: Vec::new(),
+                }
+            },
+            saved_dev: if has_blend {
+                vec![0.0; inst.tt]
+            } else {
+                Vec::new()
+            },
+            saved_fill: if has_blend {
+                vec![0.0; inst.tt]
+            } else {
+                Vec::new()
+            },
+            saved_opened: if has_blend {
+                vec![0; inst.tt]
+            } else {
+                Vec::new()
+            },
+            saved_route: if has_blend {
+                vec![0.0; inst.m * inst.nd]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Drops the stopes and levels that lose value together (using the static closure graph
+    /// and chain-local `PseudoflowWorkspace`), then puts off the openings and fills nothing
+    /// waits for. Returns the value with the routing of `send`.
     fn finish(&mut self) -> f64 {
-        let inst = self.inst;
+        let inst = self.b.inst;
         let (m, nl, tt) = (inst.m, inst.nl, inst.tt);
-        let has_blend = inst.tonnages < inst.limits.len();
-        let mut routed = if has_blend { self.blend() } else { true };
-        let saved = (has_blend && routed).then(|| {
-            (
-                self.current_value(),
-                self.s.clone(),
-                self.dev.clone(),
-                self.fill.clone(),
-                self.opened.clone(),
-                self.route.clone(),
-            )
-        });
+        let has_blend = inst.tonnages < inst.nlimits;
+        let mut routed = if has_blend {
+            self.b.blend(&mut self.buckets)
+        } else {
+            true
+        };
+        let saved_val = if has_blend && routed {
+            self.saved_s.p.copy_from_slice(&self.b.s.p);
+            self.saved_s.f.copy_from_slice(&self.b.s.f);
+            self.saved_s.o.copy_from_slice(&self.b.s.o);
+            self.saved_dev.copy_from_slice(&self.b.dev);
+            self.saved_fill.copy_from_slice(&self.b.fill);
+            self.saved_opened.copy_from_slice(&self.b.opened);
+            self.saved_route.copy_from_slice(&self.b.route);
+            Some(self.b.current_value())
+        } else {
+            None
+        };
         loop {
-            let (mut node, mut weight) = (vec![u32::MAX; m + nl], Vec::new());
-            for k in (0..m).filter(|&k| self.s.p[k] >= 0) {
-                node[k] = weight.len() as u32;
-                weight.push(self.stope_value(k));
+            let mut any_stope = false;
+            let mut any_pos = false;
+            let mut any_nonpos = false;
+            let mut min_sched = f64::INFINITY;
+            let mut max_abs = 1.0_f64;
+            for k in 0..m {
+                if self.b.s.p[k] >= 0 {
+                    let v = self.b.stope_value(k);
+                    self.weights[k] = v;
+                    any_stope = true;
+                    any_pos |= v > 0.0;
+                    any_nonpos |= v <= 0.0;
+                    min_sched = min_sched.min(v);
+                    max_abs = max_abs.max(v.abs());
+                } else {
+                    self.weights[k] = -1.0;
+                }
             }
-            if weight.is_empty() {
+            if !any_stope {
                 for l in 0..nl {
-                    if self.s.o[l] >= 0 {
-                        self.move_level(l, -1);
+                    if self.b.s.o[l] >= 0 {
+                        self.b.move_level(l, -1);
                     }
                 }
                 routed = true;
                 break;
             }
-            for l in (0..nl).filter(|&l| self.s.o[l] >= 0) {
-                node[m + l] = weight.len() as u32;
-                weight.push(-inst.df[self.s.o[l] as usize] * inst.capital[l]);
+            for l in 0..nl {
+                if self.b.s.o[l] >= 0 {
+                    let v = -inst.df[self.b.s.o[l] as usize] * inst.capital[l];
+                    self.weights[m + l] = v;
+                    any_pos |= v > 0.0;
+                    any_nonpos |= v <= 0.0;
+                    min_sched = min_sched.min(v);
+                    max_abs = max_abs.max(v.abs());
+                } else {
+                    self.weights[m + l] = -1.0;
+                }
             }
-            let mut arcs = Vec::new();
-            for k in (0..m).filter(|&k| node[k] != u32::MAX) {
-                arcs.push((node[k], node[m + inst.level_of[k]]));
-                arcs.extend(inst.preds[k].iter().map(|&(j, _)| (node[k], node[j])));
+            if !any_pos {
+                for k in 0..m {
+                    if self.b.s.p[k] >= 0 {
+                        self.b.book(k, -1.0);
+                    }
+                }
+                for l in 0..nl {
+                    if self.b.s.o[l] >= 0 {
+                        self.b.move_level(l, -1);
+                    }
+                }
+                if !has_blend {
+                    break;
+                }
+                routed = self.b.blend(&mut self.buckets);
+                continue;
             }
-            for l in (0..nl).filter(|&l| node[m + l] != u32::MAX) {
-                arcs.extend(
-                    inst.level_preds[l]
-                        .iter()
-                        .map(|&p| (node[m + l], node[m + p])),
-                );
+            if !any_nonpos && min_sched > 1e-9 * max_abs {
+                break;
             }
-            let keep = closure(weight, arcs);
+            let tie = scaled_tie_threshold(&self.weights);
+            let warm = self.pf.is_some();
+            let pf = match &mut self.pf {
+                Some(pf) => {
+                    pf.warm_update_with(&inst.closure_graph, &self.weights, tie)
+                        .expect("finite weights on static closure graph");
+                    pf
+                }
+                none => none.insert(
+                    PseudoflowWorkspace::with_tie_threshold(
+                        &inst.closure_graph,
+                        &self.weights,
+                        tie,
+                    )
+                    .expect("finite weights on static closure graph"),
+                ),
+            };
+            pf.solve_with_rule(&inst.closure_graph, SelectionRule::LowestLabel, warm, None)
+                .expect("pseudoflow solve on static closure graph");
+            let keep = pf.closure_mask(&inst.closure_graph);
             let mut dropped = false;
-            for k in (0..m).filter(|&k| node[k] != u32::MAX && !keep[node[k] as usize]) {
-                self.book(k, -1.0);
-                dropped = true;
+            for k in 0..m {
+                if self.b.s.p[k] >= 0 && !keep[k] {
+                    self.b.book(k, -1.0);
+                    dropped = true;
+                }
             }
-            for l in (0..nl).filter(|&l| node[m + l] != u32::MAX && !keep[node[m + l] as usize]) {
-                self.move_level(l, -1);
+            for l in 0..nl {
+                if self.b.s.o[l] >= 0 && !keep[m + l] {
+                    self.b.move_level(l, -1);
+                }
             }
             if !has_blend || !dropped {
                 break;
             }
-            routed = self.blend();
+            routed = self.b.blend(&mut self.buckets);
         }
-        if let Some((v_before, s, dev, fill, opened, route)) = saved {
-            let v_after = self.current_value();
+        if let Some(v_before) = saved_val {
+            let v_after = self.b.current_value();
             if !routed || v_before > v_after + 1e-9 * v_before.abs().max(1.0) {
-                (self.s, self.dev, self.fill, self.opened, self.route) =
-                    (s, dev, fill, opened, route);
+                self.b.s.p.copy_from_slice(&self.saved_s.p);
+                self.b.s.f.copy_from_slice(&self.saved_s.f);
+                self.b.s.o.copy_from_slice(&self.saved_s.o);
+                self.b.dev.copy_from_slice(&self.saved_dev);
+                self.b.fill.copy_from_slice(&self.saved_fill);
+                self.b.opened.copy_from_slice(&self.saved_opened);
+                self.b.route.copy_from_slice(&self.saved_route);
             }
         }
-        if self.s.p.iter().all(|&p| p < 0) {
-            self.s = inst.empty();
+        if self.b.s.p.iter().all(|&p| p < 0) {
+            self.b.s.p.fill(-1);
+            self.b.s.f.fill(-1);
+            self.b.s.o.fill(-1);
             return 0.0;
         }
-        let mut due = vec![None; nl];
-        for k in (0..m).filter(|&k| self.s.p[k] >= 0) {
-            let d = &mut due[inst.level_of[k]];
-            *d = Some(d.map_or(self.s.p[k], |t: i32| t.min(self.s.p[k])));
+        self.due_opt.fill(None);
+        for k in 0..m {
+            let p = self.b.s.p[k];
+            if p >= 0 {
+                let d = &mut self.due_opt[inst.level_of[k]];
+                *d = Some(d.map_or(p, |t: i32| t.min(p)));
+            }
         }
         for &l in &inst.level_order {
-            let now = self.s.o[l];
+            let now = self.b.s.o[l];
             if now < 0 {
                 continue;
             }
-            let to = match due[l] {
+            let to = match self.due_opt[l] {
                 None => -1,
                 Some(due) => (now + 1..=due)
                     .rev()
-                    .find(|&o| self.can_open(l, o as usize))
+                    .find(|&o| self.b.can_open(l, o as usize))
                     .unwrap_or(now),
             };
-            self.move_level(l, to);
+            self.b.move_level(l, to);
             if to >= 0 {
-                for &p in &inst.level_preds[l] {
-                    due[p] = Some(due[p].map_or(to, |t: i32| t.min(to)));
+                for &p in inst.level_preds(l) {
+                    let p = p as usize;
+                    self.due_opt[p] = Some(self.due_opt[p].map_or(to, |t: i32| t.min(to)));
                 }
             }
         }
         for &k in inst.order.iter().rev() {
-            if self.s.p[k] < 0 {
+            if self.b.s.p[k] < 0 {
                 continue;
             }
-            let now = self.s.f[k] as usize;
-            let due = inst.succs[k]
-                .iter()
-                .filter(|&&(s, _)| self.s.p[s] >= 0)
-                .map(|&(s, lag)| self.s.p[s] as usize - 1 - lag)
-                .min()
-                .unwrap_or(tt - 1);
+            let now = self.b.s.f[k] as usize;
+            let mut due = tt - 1;
+            for e in inst.succ_range(k) {
+                let s = inst.succ_id[e] as usize;
+                let ps = self.b.s.p[s];
+                if ps >= 0 {
+                    due = due.min(ps as usize - 1 - inst.succ_lag[e] as usize);
+                }
+            }
             if let Some(f) = (now + 1..=due)
                 .rev()
-                .find(|&f| fits(self.fill[f], inst.fill_m3[k], inst.fill[f]))
+                .find(|&f| fits(self.b.fill[f], inst.fill_m3[k], inst.fill[f]))
             {
-                self.fill[now] -= inst.fill_m3[k];
-                self.fill[f] += inst.fill_m3[k];
-                self.s.f[k] = f as i32;
+                self.b.fill[now] -= inst.fill_m3[k];
+                self.b.fill[f] += inst.fill_m3[k];
+                self.b.s.f[k] = f as i32;
             }
         }
-        self.current_value()
+        self.b.current_value()
+    }
+
+    /// Serial list schedule executed inside this reusable workspace.
+    fn list_schedule(&mut self, order: &[u32]) -> f64 {
+        let inst = self.b.inst;
+        self.b.reset();
+        for &target in order {
+            let target = target as usize;
+            if self.b.s.p[target] >= 0 {
+                continue;
+            }
+            let st = next_stamp(&mut self.seen, &mut self.stamp);
+            self.group.clear();
+            self.group.push(target);
+            self.seen[target] = st;
+            let mut head = 0;
+            while head < self.group.len() {
+                let u = self.group[head];
+                head += 1;
+                for &j in inst.pred_ids(u) {
+                    let j = j as usize;
+                    if self.seen[j] != st && self.b.s.p[j] < 0 {
+                        self.seen[j] = st;
+                        self.group.push(j);
+                    }
+                }
+            }
+            self.group.sort_unstable_by_key(|&k| inst.pos[k]);
+            let mark = self.b.log.len();
+            let mut ok = true;
+            for i in 0..self.group.len() {
+                if !self.b.place(self.group[i]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                self.b.undo(mark);
+            }
+        }
+        self.finish()
     }
 }
 
@@ -1232,21 +1781,19 @@ impl<'a> Builder<'a> {
 /// start period on (then earlier), and closes unused levels.
 fn construct(inst: &Inst, select: &[bool], start: &[usize], prio: &[f64]) -> Sched {
     let mut b = Builder::new(inst);
-    let mut indeg: Vec<usize> = inst.preds.iter().map(Vec::len).collect();
-    let mut ready: Vec<usize> = (0..inst.m).filter(|&k| indeg[k] == 0).collect();
-    while !ready.is_empty() {
-        let pos = (0..ready.len())
-            .min_by(|&a, &c| {
-                prio[ready[a]]
-                    .total_cmp(&prio[ready[c]])
-                    .then(ready[a].cmp(&ready[c]))
-            })
-            .expect("non-empty");
-        let k = ready.swap_remove(pos);
-        for &(s, _) in &inst.succs[k] {
+    let mut indeg: Vec<u32> = (0..inst.m)
+        .map(|k| inst.pred_range(k).len() as u32)
+        .collect();
+    let mut ready: BinaryHeap<Reverse<(i64, usize)>> = (0..inst.m)
+        .filter(|&k| indeg[k] == 0)
+        .map(|k| Reverse((ordered_bits(prio[k]), k)))
+        .collect();
+    while let Some(Reverse((_, k))) = ready.pop() {
+        for &s in inst.succ_ids(k) {
+            let s = s as usize;
             indeg[s] -= 1;
             if indeg[s] == 0 {
-                ready.push(s);
+                ready.push(Reverse((ordered_bits(prio[s]), s)));
             }
         }
         let Some(early) = select[k].then(|| inst.earliest_mine(&b.s, k)).flatten() else {
@@ -1264,84 +1811,59 @@ fn construct(inst: &Inst, select: &[bool], start: &[usize], prio: &[f64]) -> Sch
     s
 }
 
-/// Serial list schedule: each stope in `order` with the stopes it still waits for, all or
-/// none. Returns the schedule and its value under the routing of `Builder::send`.
-fn list_schedule(inst: &Inst, pos: &[usize], order: &[u32]) -> (Sched, f64) {
-    let mut b = Builder::new(inst);
-    let mut seen = vec![false; inst.m];
-    for &target in order {
-        if b.s.p[target as usize] >= 0 {
-            continue;
-        }
-        let mut group = vec![target as usize];
-        seen[target as usize] = true;
-        let mut head = 0;
-        while head < group.len() {
-            for &(j, _) in &inst.preds[group[head]] {
-                if !seen[j] && b.s.p[j] < 0 {
-                    seen[j] = true;
-                    group.push(j);
-                }
-            }
-            head += 1;
-        }
-        group.sort_unstable_by_key(|&k| pos[k]);
-        let mark = b.log.len();
-        if !group.iter().all(|&k| b.place(k)) {
-            b.undo(mark);
-        }
-        for &k in &group {
-            seen[k] = false;
-        }
-    }
-    let value = b.finish();
-    (b.s, value)
-}
-
 /// Value of mining and filling stope `k` with its best destination, undiscounted.
+#[inline]
 fn worth(inst: &Inst, k: usize) -> f64 {
-    inst.sinks[k]
+    inst.sinks_of(k)
         .first()
-        .map_or(0.0, |&d| inst.value[k * inst.nd + d])
+        .map_or(0.0, |&d| inst.value[k * inst.nd + d as usize])
         - inst.stope_cost[k]
         - inst.fill_cost[k]
 }
 
 /// Value of stope `k` with the stopes and levels it needs, over the largest share of the
-/// development, hoisting, or backfill of the horizon that takes.
-fn cone_density(inst: &Inst, k: usize) -> f64 {
+/// development, hoisting, or backfill of the horizon that takes. Uses caller-owned
+/// generation-stamped `seen`, `open`, `cone`, and `levels` buffers.
+fn cone_density(
+    inst: &Inst,
+    k: usize,
+    seen: &mut [u32],
+    open: &mut [u32],
+    stamp: u32,
+    cone: &mut Vec<usize>,
+    levels: &mut Vec<usize>,
+) -> f64 {
     let (mut value, mut used) = (0.0, [0.0; 3]);
-    let (mut seen, mut open) = (vec![false; inst.m], vec![false; inst.nl]);
-    let (mut levels, mut cone) = (Vec::new(), vec![k]);
-    seen[k] = true;
-    while let Some(k) = cone.pop() {
-        value += worth(inst, k);
-        for (u, q) in used
-            .iter_mut()
-            .zip([inst.drive[k], inst.tonnes[k], inst.fill_m3[k]])
-        {
-            *u += q;
-        }
-        levels.push(inst.level_of[k]);
-        for &(j, _) in &inst.preds[k] {
-            if !seen[j] {
-                seen[j] = true;
+    cone.clear();
+    levels.clear();
+    seen[k] = stamp;
+    cone.push(k);
+    while let Some(u) = cone.pop() {
+        value += worth(inst, u);
+        used[0] += inst.drive[u];
+        used[1] += inst.tonnes[u];
+        used[2] += inst.fill_m3[u];
+        levels.push(inst.level_of[u]);
+        for &j in inst.pred_ids(u) {
+            let j = j as usize;
+            if seen[j] != stamp {
+                seen[j] = stamp;
                 cone.push(j);
             }
         }
     }
     while let Some(l) = levels.pop() {
-        if !open[l] {
-            open[l] = true;
+        if open[l] != stamp {
+            open[l] = stamp;
             value -= inst.capital[l];
             used[0] += inst.access[l];
-            levels.extend(&inst.level_preds[l]);
+            for &p in inst.level_preds(l) {
+                levels.push(p as usize);
+            }
         }
     }
-    let share = [&inst.dev, &inst.hoist, &inst.fill]
-        .iter()
-        .zip(used)
-        .map(|(cap, q)| q / cap.iter().sum::<f64>())
+    let share = (0..3)
+        .map(|r| used[r] / inst.total_caps[r])
         .fold(1e-9, f64::max);
     value / share
 }
@@ -1349,19 +1871,57 @@ fn cone_density(inst: &Inst, k: usize) -> f64 {
 /// The best list schedule a seeded search over the order of the stopes finds, starting from
 /// their expected LP periods `tbar` and from the value of their cones per scarce resource.
 fn best_list_schedule(inst: &Inst, tbar: &[f64], seed: u64) -> Option<Sched> {
-    let pos = positions(&inst.order);
     let targets: Vec<u32> = (0..inst.m as u32)
         .filter(|&k| inst.mine_from[k as usize] < inst.tt && worth(inst, k as usize) > 0.0)
         .collect();
     if targets.is_empty() {
         return None;
     }
+    let mut seen = vec![0u32; inst.m];
+    let mut open = vec![0u32; inst.nl];
+    let mut stamp = 0u32;
+    let mut cone = Vec::new();
+    let mut levels = Vec::new();
+    let mut density_order: Vec<(f64, u32)> = targets
+        .iter()
+        .map(|&k| {
+            let st = if stamp == u32::MAX {
+                seen.fill(0);
+                open.fill(0);
+                stamp = 1;
+                1
+            } else {
+                stamp += 1;
+                stamp
+            };
+            (
+                -cone_density(
+                    inst,
+                    k as usize,
+                    &mut seen,
+                    &mut open,
+                    st,
+                    &mut cone,
+                    &mut levels,
+                ),
+                k,
+            )
+        })
+        .collect();
+    density_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let starts = vec![
         sort_by_score(&targets, |k| tbar[k]),
-        sort_by_score(&targets, |k| -cone_density(inst, k)),
+        density_order.into_iter().map(|(_, k)| k).collect(),
     ];
-    let (order, _) = search(starts, seed, |order| list_schedule(inst, &pos, order).1);
-    Some(list_schedule(inst, &pos, &order).0)
+    let (order, _) = search_with_chain_state(
+        starts,
+        seed,
+        || StrategicWorkspace::new(inst),
+        |ws, order| ws.list_schedule(order),
+    );
+    let mut ws = StrategicWorkspace::new(inst);
+    ws.list_schedule(&order);
+    Some(ws.b.s)
 }
 
 /// Stope-periods up to which the simplex solves the LP relaxation whole.
@@ -1461,8 +2021,8 @@ fn build(inst: &Inst, model: &Model) -> Result<Strat> {
             if t > 0 {
                 add_le(&mut lp, lv[l * tt + t - 1], lv[l * tt + t])?;
             }
-            for &p in &inst.level_preds[l] {
-                add_le(&mut lp, lv[l * tt + t], lv[p * tt + t])?;
+            for &p in inst.level_preds(l) {
+                add_le(&mut lp, lv[l * tt + t], lv[p as usize * tt + t])?;
             }
         }
     }
@@ -1477,8 +2037,10 @@ fn build(inst: &Inst, model: &Model) -> Result<Strat> {
                     add_le(&mut lp, prev, fk)?;
                 }
             }
-            for &(j, lag) in &inst.preds[k] {
-                let tau = t as i64 - 1 - lag as i64;
+            for e in inst.pred_range(k) {
+                let j = inst.pred_id[e] as usize;
+                let lag = inst.pred_lag[e] as i64;
+                let tau = t as i64 - 1 - lag;
                 match usize::try_from(tau).ok().and_then(|tau| f[j * tt + tau]) {
                     Some(fj) => add_le(&mut lp, yk, fj)?,
                     None => lp.set_col_bounds(yk, 0.0, 0.0)?,
@@ -1521,10 +2083,11 @@ fn build(inst: &Inst, model: &Model) -> Result<Strat> {
             lp.add_row(-inf, n as f64, &open)?;
         }
         if let Some(n) = inst.max_stopes {
+            let mut e = Vec::new();
             for l in 0..nl {
-                let mut e = Vec::new();
-                for k in (0..m).filter(|&k| inst.level_of[k] == l) {
-                    push_delta(&mut e, |s| Some(y[k * tt + s]), t, 1.0);
+                e.clear();
+                for &k in inst.level_stopes(l) {
+                    push_delta(&mut e, |s| Some(y[k as usize * tt + s]), t, 1.0);
                 }
                 if e.is_empty() {
                     continue;
@@ -1542,13 +2105,14 @@ fn build(inst: &Inst, model: &Model) -> Result<Strat> {
             }
         }
         if let Some(n) = inst.max_levels {
-            let mut e = Vec::new();
+            let mut e = Vec::with_capacity(nl);
+            let mut d = Vec::with_capacity(3);
             for l in 0..nl {
                 let vl = v[l * tt + t].expect("active level column");
                 e.push((vl, 1.0));
-                for k in (0..m).filter(|&k| inst.level_of[k] == l) {
-                    let mut d = Vec::new();
-                    push_delta(&mut d, |s| Some(y[k * tt + s]), t, 1.0);
+                for &k in inst.level_stopes(l) {
+                    d.clear();
+                    push_delta(&mut d, |s| Some(y[k as usize * tt + s]), t, 1.0);
                     d.push((vl, -1.0));
                     lp.add_row(-inf, 0.0, &d)?;
                 }
@@ -1598,17 +2162,39 @@ fn offer(inst: &Inst, model: &Model, s: Sched, best: &mut Incumbent) -> Result<b
 }
 
 /// Drops whole levels (with the levels below them in the order) while that pays.
+/// Drops whole levels (with the levels below them in the order) while that pays.
+/// Evaluates open levels speculatively in parallel via Rayon and accepts the first improving
+/// level in exact deterministic sequential order.
 fn drop_levels(inst: &Inst, model: &Model, best: &mut Incumbent) -> Result<()> {
+    let mut start = 0;
+    let mut improved_pass = false;
     loop {
-        let mut improved = false;
-        for l in 0..inst.nl {
-            if best.0.o[l] >= 0 {
-                improved |= offer(inst, model, inst.without_level(&best.0, l), best)?;
+        let open: Vec<usize> = (start..inst.nl).filter(|&l| best.0.o[l] >= 0).collect();
+        if !open.is_empty() {
+            let base = &best.0;
+            let evaluated: Vec<(usize, Sched, Option<f64>)> = open
+                .into_par_iter()
+                .map(|l| {
+                    let cand = inst.without_level(base, l);
+                    let v = value_of(inst, model, &cand)?;
+                    Ok((l, cand, v))
+                })
+                .collect::<Result<_>>()?;
+            if let Some((l, cand, Some(v))) = evaluated
+                .into_iter()
+                .find(|(_, _, v)| v.is_some_and(|v| v > best.1 + 1e-9 * best.1.abs().max(1.0)))
+            {
+                *best = (cand, v);
+                improved_pass = true;
+                start = l + 1;
+                continue;
             }
         }
-        if !improved {
+        if !improved_pass {
             return Ok(());
         }
+        start = 0;
+        improved_pass = false;
     }
 }
 
@@ -1625,7 +2211,18 @@ impl Strat {
     fn int_values(&self, inst: &Inst, s: &Sched) -> Vec<(usize, f64)> {
         let tt = self.tt;
         let on = |p: i32, t: usize| f64::from(u8::from(p >= 0 && t as i32 >= p));
-        let mut out = Vec::new();
+        let mut busy_level = if inst.max_levels.is_some() {
+            let mut b = vec![false; inst.nl * tt];
+            for k in 0..inst.m {
+                if let Ok(t) = usize::try_from(s.p[k]) {
+                    b[inst.level_of[k] * tt + t] = true;
+                }
+            }
+            b
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity((2 * inst.m + 2 * inst.nl) * tt);
         for k in 0..inst.m {
             for t in 0..tt {
                 out.push((self.y[k * tt + t], on(s.p[k], t)));
@@ -1638,25 +2235,27 @@ impl Strat {
             for t in 0..tt {
                 out.push((self.lv[l * tt + t], on(s.o[l], t)));
                 if let Some(j) = self.v[l * tt + t] {
-                    let busy = (0..inst.m).any(|k| inst.level_of[k] == l && s.p[k] == t as i32);
-                    out.push((j, f64::from(u8::from(busy))));
+                    out.push((j, f64::from(u8::from(busy_level[l * tt + t]))));
                 }
             }
         }
+        busy_level.clear();
         out
     }
 
     /// A schedule as a model solution with the routing LP solved, or None when its fixed
     /// binaries leave the LP infeasible.
     fn solution(&self, inst: &Inst, s: &Sched) -> Result<Option<Vec<f64>>> {
-        let mut lp = self.lp.clone();
+        let mut lo = self.lp.col_lower().to_vec();
+        let mut hi = self.lp.col_upper().to_vec();
         for (j, v) in self.int_values(inst, s) {
-            if v < lp.col_lower()[j] || v > lp.col_upper()[j] {
+            if v < lo[j] || v > hi[j] {
                 return Ok(None);
             }
-            lp.set_col_bounds(j, v, v)?;
+            lo[j] = v;
+            hi[j] = v;
         }
-        let sol = SimplexSolver::new(lp_settings()).solve(&lp)?;
+        let sol = SimplexSolver::new(lp_settings()).solve_with(&self.lp, Some((&lo, &hi)), None)?;
         Ok((sol.status == LpStatus::Optimal).then_some(sol.x))
     }
 
@@ -1855,39 +2454,45 @@ impl Strat {
             let Some(x0) = self.solution(inst, &s)? else {
                 break;
             };
-            let sol = solve_mip(
+            let mut lo = self.lp.col_lower().to_vec();
+            let mut hi = self.lp.col_upper().to_vec();
+            for (j, &is_int) in self.integer.iter().enumerate() {
+                if is_int && !free[j] {
+                    let v = x0[j].round();
+                    lo[j] = v;
+                    hi[j] = v;
+                }
+            }
+            let mut extra_rows: Vec<(f64, f64, Vec<(usize, f64)>)> = Vec::new();
+            for &(kind, i) in &chosen {
+                let an = anchor(match kind {
+                    0 => s.o[i],
+                    1 => s.p[i],
+                    _ => s.f[i],
+                });
+                let Some(edge) = self.col(kind, i, b - 1) else {
+                    continue;
+                };
+                for t in b..an.min(tt) {
+                    if let Some(j) = self.col(kind, i, t) {
+                        lo[j] = self.lp.col_lower()[j];
+                        hi[j] = self.lp.col_upper()[j];
+                        extra_rows.push((0.0, 0.0, vec![(j, 1.0), (edge, -1.0)]));
+                    }
+                }
+            }
+            let sol_x = solve_compact_window_mip(
                 &self.lp,
                 &self.integer,
-                Some(&x0),
-                Some(&free),
-                |mip| {
-                    for &(kind, i) in &chosen {
-                        let an = anchor(match kind {
-                            0 => s.o[i],
-                            1 => s.p[i],
-                            _ => s.f[i],
-                        });
-                        let Some(edge) = self.col(kind, i, b - 1) else {
-                            continue;
-                        };
-                        for t in b..an.min(tt) {
-                            if let Some(j) = self.col(kind, i, t) {
-                                mip.set_col_bounds(
-                                    j,
-                                    self.lp.col_lower()[j],
-                                    self.lp.col_upper()[j],
-                                )?;
-                                mip.add_row(0.0, 0.0, &[(j, 1.0), (edge, -1.0)])?;
-                            }
-                        }
-                    }
-                    Ok(())
-                },
+                &x0,
+                &lo,
+                &hi,
+                &extra_rows,
                 settings.seed,
                 rayon::current_num_threads(),
                 nodes.min(settings.node_limit),
             )?;
-            if let Some(x) = sol.x {
+            if let Some(x) = sol_x {
                 let mut s = self.sched_of(inst, &x);
                 inst.close_unused(&mut s);
                 improved |= offer(inst, model, s, best)?;
@@ -1979,8 +2584,8 @@ fn schedule(
     .collect();
     let (mut preds, mut succs) = (vec![Vec::new(); m], vec![Vec::new(); m]);
     for &(s, p, lag) in &arcs {
-        preds[s as usize].push((p as usize, lag as usize));
-        succs[p as usize].push((s as usize, lag as usize));
+        preds[s as usize].push((p as usize, lag));
+        succs[p as usize].push((s as usize, lag));
     }
     let order = kahn_order(m, |k| succs[k].iter().map(|&(s, _)| s), false).map_err(|stuck| {
         let ids: Vec<u32> = stuck.into_iter().map(|k| stopes.stope_id[k]).collect();
@@ -2008,54 +2613,47 @@ fn schedule(
     let value: Vec<f64> = (0..m * nd)
         .map(|i| model.sink_value(i / nd, i % nd))
         .collect();
-    let sinks = (0..m)
-        .map(|k| {
-            let mut list: Vec<usize> = (0..nd).collect();
-            list.sort_by(|&a, &b| {
-                value[k * nd + b]
-                    .total_cmp(&value[k * nd + a])
-                    .then(a.cmp(&b))
-            });
-            list
-        })
-        .collect();
-    let tonnages = SinkLimit::tonnages(&model);
-    let mut inst = Inst {
+    let mut sinks = Vec::with_capacity(m * nd);
+    let mut rank_buf: Vec<u32> = Vec::with_capacity(nd);
+    for k in 0..m {
+        rank_buf.clear();
+        rank_buf.extend(0..nd as u32);
+        rank_buf.sort_unstable_by(|&a, &b| {
+            value[k * nd + b as usize]
+                .total_cmp(&value[k * nd + a as usize])
+                .then(a.cmp(&b))
+        });
+        sinks.extend_from_slice(&rank_buf);
+    }
+    let inst = Inst::new(
         tt,
-        df: horizon.economic_df.clone(),
+        horizon.economic_df.clone(),
         m,
         nl,
         level_of,
-        tonnes: stopes.tonnes.clone(),
-        drive: stopes.drive_metres.clone(),
-        fill_m3: stopes.backfill_m3.clone(),
+        stopes.tonnes.clone(),
+        stopes.drive_metres.clone(),
+        stopes.backfill_m3.clone(),
         stope_cost,
         fill_cost,
-        capital: levels.capital_cost.clone(),
-        access: levels.access_metres.clone(),
-        level_preds,
-        preds,
-        succs,
+        levels.capital_cost.clone(),
+        levels.access_metres.clone(),
+        &level_preds,
+        &preds,
+        &succs,
         order,
-        dev: caps[..tt].to_vec(),
-        hoist: caps[tt..2 * tt].to_vec(),
-        fill: caps[2 * tt..].to_vec(),
-        max_stopes: capacity.max_active_stopes_per_level,
-        max_levels: settings.max_active_levels_per_period,
-        max_open: levels.max_levels_opened_per_period,
-        level_order: Vec::new(),
-        open_from: Vec::new(),
-        mine_from: Vec::new(),
+        caps[..tt].to_vec(),
+        caps[tt..2 * tt].to_vec(),
+        caps[2 * tt..].to_vec(),
+        capacity.max_active_stopes_per_level,
+        settings.max_active_levels_per_period,
+        levels.max_levels_opened_per_period,
         nd,
         value,
         sinks,
-        tonnages: tonnages.len(),
-        limits: tonnages
-            .into_iter()
-            .chain(SinkLimit::blends(&model))
-            .collect(),
-    };
-    inst.set_windows();
+        SinkLimit::tonnages(&model),
+        SinkLimit::blends(&model),
+    );
 
     let (ns, side) = (
         destinations.len() + stockpiles.len(),
@@ -2095,26 +2693,48 @@ fn schedule(
     let tbar: Vec<f64> = (0..m)
         .map(|k| (0..tt).map(|t| 1.0 - ylp[k * tt + t]).sum())
         .collect();
-    let mut cands = vec![inst.empty()];
-    for &alpha in &settings.alpha_points {
-        let select: Vec<bool> = (0..m).map(|k| ylp[k * tt + tt - 1] >= alpha).collect();
-        let start: Vec<usize> = (0..m)
-            .map(|k| (0..tt).find(|&t| ylp[k * tt + t] >= alpha).unwrap_or(0))
-            .collect();
-        cands.push(construct(&inst, &select, &start, &tbar));
-    }
-    cands.push(construct(&inst, &vec![true; m], &vec![0; m], &tbar));
-    cands.extend(best_list_schedule(&inst, &tbar, settings.seed));
-    let mut best: Option<Incumbent> = None;
-    for (i, c) in cands.iter().enumerate() {
-        if cands[..i].contains(c) {
-            continue;
-        }
-        match &mut best {
-            Some(best) => {
-                offer(&inst, &model, c.clone(), best)?;
+    let n_alphas = settings.alpha_points.len();
+    let alpha_cands: Vec<Sched> = (0..=n_alphas)
+        .into_par_iter()
+        .map(|idx| {
+            if idx < n_alphas {
+                let alpha = settings.alpha_points[idx];
+                let select: Vec<bool> = (0..m).map(|k| ylp[k * tt + tt - 1] >= alpha).collect();
+                let start: Vec<usize> = (0..m)
+                    .map(|k| (0..tt).find(|&t| ylp[k * tt + t] >= alpha).unwrap_or(0))
+                    .collect();
+                construct(&inst, &select, &start, &tbar)
+            } else {
+                construct(&inst, &vec![true; m], &vec![0; m], &tbar)
             }
-            None => best = value_of(&inst, &model, c)?.map(|v| (c.clone(), v)),
+        })
+        .collect();
+    let mut cands = Vec::with_capacity(2 + n_alphas + 1);
+    cands.push(inst.empty());
+    cands.extend(alpha_cands);
+    cands.extend(best_list_schedule(&inst, &tbar, settings.seed));
+
+    let mut unique_cands: Vec<Sched> = Vec::with_capacity(cands.len());
+    for c in cands {
+        if !unique_cands.contains(&c) {
+            unique_cands.push(c);
+        }
+    }
+    let cand_values: Vec<Option<f64>> = unique_cands
+        .par_iter()
+        .map(|c| value_of(&inst, &model, c))
+        .collect::<Result<_>>()?;
+    let mut best: Option<Incumbent> = None;
+    for (c, val) in unique_cands.into_iter().zip(cand_values) {
+        if let Some(v) = val {
+            match &mut best {
+                Some(b) => {
+                    if v > b.1 + 1e-9 * b.1.abs().max(1.0) {
+                        *b = (c, v);
+                    }
+                }
+                None => best = Some((c, v)),
+            }
         }
     }
     let Some(mut best) = best else {
