@@ -8,6 +8,8 @@ PYTHONIOENCODING = "utf-8"
 [tools]
 python = ["3.13", "3.11"]
 uv = "0.12"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
 
 [tasks.build]
 run = "cargo build --workspace"
@@ -37,6 +39,10 @@ run = [
   "uv run --no-sync ruff check python examples",
   "uv run --no-sync ruff format --check python examples",
 ]
+
+[tasks.lint-ci]
+description = "actionlint (with shellcheck) over .github/workflows"
+run = "actionlint"
 
 [tasks.bench]
 description = "criterion scale benches on seeded synthetic models (crates/bench), one per row of the README performance table; a plain argument keeps the workloads whose name contains it, and MS_BENCH_ROUNDS sets the interleaved rounds (default 3)"

@@ -54,6 +54,7 @@ manifest-path = "crates/py/Cargo.toml"
 module-name = "minescheduling._minescheduling"
 python-source = "python"
 locked = true
+strip = true
 
 [tool.uv]
 package = false
