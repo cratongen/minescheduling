@@ -8,13 +8,14 @@
 
 use mineplanning_core::NeumaierSum;
 use minescheduling_core::economics::tie_order;
-use minescheduling_core::error::{check_finite, check_nonneg, invalid};
+use minescheduling_core::error::invalid;
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::{Horizon, Result, SchedulingError, impl_json};
 use minescheduling_openpit::reblock::ReblockedUnits;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{DestinationStage, PeriodCvar, TargetRow};
+use crate::model::{DestAffine, DestinationStage, NONE, PeriodCvar, TargetRow, resize_par_fast};
 use crate::schedule::{StochasticSchedule, StochasticSettings, schedule_stochastic};
 use crate::store::{ChunkedRealizationSource, RealizationChunkView, RoutedView};
 
@@ -56,6 +57,10 @@ pub struct UnitRealizations {
 }
 
 /// Sums chunks of SMU realizations into [`UnitRealizations`].
+///
+/// Internally stores scenario-major accumulators `(sc, u, d, a)` during `add()` so each
+/// scenario runs in parallel with zero contention while preserving exact SMU arrival order
+/// per scenario (0-ULP bit-identical across chunk splits and thread counts).
 pub struct RealizationAggregator<'a> {
     units: &'a ReblockedUnits,
     /// Deterministic column of each unit attribute.
@@ -64,9 +69,13 @@ pub struct RealizationAggregator<'a> {
     slot: Vec<Option<usize>>,
     num_realized: usize,
     order: Vec<usize>,
-    /// Metal attribute of each destination among the unit attributes.
-    dest_attr: Vec<Option<usize>>,
+    /// Precomputed `(dest_idx, DestAffine)` in tie-break `order`.
+    ordered_dests: Vec<(usize, DestAffine)>,
     covered: Vec<bool>,
+    /// Scenario-major accumulators during `add()`.
+    tonnes_sm: Vec<f64>,
+    metal_sm: Vec<f64>,
+    value_sm: Vec<f64>,
     smu_tonnes: Vec<NeumaierSum>,
     smu_metal: Vec<NeumaierSum>,
     smu_value: Vec<NeumaierSum>,
@@ -114,18 +123,21 @@ impl<'a> RealizationAggregator<'a> {
             max_memory_bytes,
             "the unit sums of the realizations",
         )?;
-        let dest_attr = units
+        let order = tie_order(&units.destinations);
+        let dest_affine: Vec<DestAffine> = units
             .destinations
             .iter()
             .map(|d| {
-                d.metal_attribute.as_ref().map(|a| {
+                let attr = d.metal_attribute.as_ref().map(|a| {
                     names
                         .iter()
                         .position(|x| x == a)
                         .expect("checked at reblock")
-                })
+                });
+                DestAffine::from_rule(d, attr)
             })
             .collect();
+        let ordered_dests = order.iter().map(|&d| (d, dest_affine[d])).collect();
         Ok(Self {
             units,
             columns: units.smus.attributes.values().map(Vec::as_slice).collect(),
@@ -134,9 +146,12 @@ impl<'a> RealizationAggregator<'a> {
                 .map(|x| realized.iter().position(|r| r == x))
                 .collect(),
             num_realized: realized.len(),
-            order: tie_order(&units.destinations),
-            dest_attr,
+            order,
+            ordered_dests,
             covered: vec![false; n],
+            tonnes_sm: vec![0.0; s * nu * nd],
+            metal_sm: vec![0.0; s * nu * nd * na],
+            value_sm: vec![0.0; s * nu],
             smu_tonnes: sums(s * nd),
             smu_metal: sums(s * nd * na),
             smu_value: sums(s),
@@ -147,9 +162,9 @@ impl<'a> RealizationAggregator<'a> {
                 num_destinations: nd,
                 attribute_names: names,
                 realized_smus: 0,
-                tonnes: vec![0.0; nu * s * nd],
-                metal: vec![0.0; nu * s * nd * na],
-                value: vec![0.0; nu * s],
+                tonnes: Vec::new(),
+                metal: Vec::new(),
+                value: Vec::new(),
                 smu_tonnes: Vec::new(),
                 smu_metal: Vec::new(),
                 smu_value: Vec::new(),
@@ -158,10 +173,44 @@ impl<'a> RealizationAggregator<'a> {
         })
     }
 
-    /// Routes the SMUs of one chunk in every scenario and adds them to their units.
+    /// Routes the SMUs of one chunk in every scenario in parallel and adds them to their units.
     pub fn add(&mut self, chunk: SmuChunkView<'_>) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Bad {
+            SmuRange(u64),
+            SmuDup(u64),
+            Attr(usize, u64, f64),
+            Val(usize, u64, f64),
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn format_bad(
+            sc: usize,
+            bad: Bad,
+            num_smus: usize,
+            attr_names: &[String],
+            dests: &[minescheduling_core::DestinationRule],
+        ) -> SchedulingError {
+            match bad {
+                Bad::SmuRange(smu) => invalid(format!(
+                    "a realization chunk names SMU {smu}; there are {num_smus} SMUs"
+                )),
+                Bad::SmuDup(smu) => invalid(format!("SMU {smu} has realizations in two chunks")),
+                Bad::Attr(a, smu, g) => invalid(format!(
+                    "attribute {:?} of SMU {smu} in scenario {sc} must be finite and >= 0; got {g}",
+                    attr_names[a]
+                )),
+                Bad::Val(d, smu, v) => invalid(format!(
+                    "the value of SMU {smu} in scenario {sc} at destination {:?} must be finite; got {v}",
+                    dests[d].name
+                )),
+            }
+        }
+
         let units = self.units;
-        let (s, nd, na) = (
+        let (nu, s, nd, na) = (
+            self.out.num_units,
             self.out.num_scenarios,
             self.out.num_destinations,
             self.columns.len(),
@@ -195,83 +244,175 @@ impl<'a> RealizationAggregator<'a> {
             }
             _ => {}
         }
-        let dests = &units.destinations;
-        let mut grade = vec![0.0; na];
+
+        // Validate SMU bounds & duplicates sequentially up to the first bad SMU (if any).
+        let n_smus = self.covered.len();
+        let mut valid_rows = k;
+        let mut smu_err: Option<((usize, usize, usize), Bad)> = None;
         for (row, &smu) in chunk.smu.iter().enumerate() {
-            let i = smu as usize;
-            if smu >= self.covered.len() as u64 {
-                return Err(invalid(format!(
-                    "a realization chunk names SMU {smu}; there are {} SMUs",
-                    self.covered.len()
-                )));
+            if smu >= n_smus as u64 {
+                valid_rows = row;
+                smu_err = Some(((row, 0, 0), Bad::SmuRange(smu)));
+                break;
             }
-            if std::mem::replace(&mut self.covered[i], true) {
-                return Err(invalid(format!("SMU {smu} has realizations in two chunks")));
-            }
-            let u = units.smu_unit[i] as usize;
-            let t = units.smus.tonnes[i];
-            for sc in 0..s {
-                let at = row * s + sc;
-                for a in 0..na {
-                    grade[a] = match self.slot[a] {
-                        None if t == 0.0 => 0.0,
-                        None => self.columns[a][i],
-                        Some(_) if t == 0.0 => 0.0,
-                        Some(q) => {
-                            let g = chunk.attributes[q][at];
-                            check_nonneg(
-                                g,
-                                &format!(
-                                    "attribute {:?} of SMU {smu} in scenario {sc}",
-                                    self.out.attribute_names[a]
-                                ),
-                            )?;
-                            g
-                        }
-                    };
-                }
-                let mut best = f64::NEG_INFINITY;
-                let mut to = self.order[0];
-                for &d in &self.order {
-                    let v = match chunk.values {
-                        Some(values) => {
-                            let v = values[at * nd + d];
-                            check_finite(
-                                v,
-                                &format!(
-                                    "the value of SMU {smu} in scenario {sc} at destination {:?}",
-                                    dests[d].name
-                                ),
-                            )?;
-                            v
-                        }
-                        None if t == 0.0 => 0.0,
-                        None => dests[d].value(t, self.dest_attr[d].map_or(0.0, |a| grade[a])),
-                    };
-                    if v > best {
-                        best = v;
-                        to = d;
-                    }
-                }
-                let v = if t == 0.0 { 0.0 } else { best };
-                let cell = (u * s + sc) * nd + to;
-                self.out.tonnes[cell] += t;
-                self.out.value[u * s + sc] += v;
-                self.smu_tonnes[sc * nd + to].add(t);
-                self.smu_value[sc].add(v);
-                self.smu_abs_value[sc].add(v.abs());
-                for a in 0..na {
-                    self.out.metal[cell * na + a] += t * grade[a];
-                    self.smu_metal[(sc * nd + to) * na + a].add(t * grade[a]);
-                }
+            if std::mem::replace(&mut self.covered[smu as usize], true) {
+                valid_rows = row;
+                smu_err = Some(((row, 0, 0), Bad::SmuDup(smu)));
+                break;
             }
         }
+
+        if valid_rows > 0 {
+            let columns = self.columns.as_slice();
+            let slot = self.slot.as_slice();
+            let order = self.order.as_slice();
+            let ordered_dests = self.ordered_dests.as_slice();
+            let smu_ids = &chunk.smu[..valid_rows];
+            let attrs = chunk.attributes;
+            let values_opt = chunk.values;
+            let smu_unit = &units.smu_unit;
+            let smu_tonnes_arr = &units.smus.tonnes;
+
+            fn split_sc_mut<T>(slice: &mut [T], chunk_len: usize, s: usize) -> Vec<&mut [T]> {
+                if chunk_len == 0 {
+                    (0..s).map(|_| &mut [][..]).collect()
+                } else {
+                    slice.chunks_exact_mut(chunk_len).collect()
+                }
+            }
+            let mut sc_ton = split_sc_mut(&mut self.tonnes_sm, nu * nd, s);
+            let mut sc_met = split_sc_mut(&mut self.metal_sm, nu * nd * na, s);
+            let mut sc_val = split_sc_mut(&mut self.value_sm, nu, s);
+            let mut sc_st = split_sc_mut(&mut self.smu_tonnes, nd, s);
+            let mut sc_sm = split_sc_mut(&mut self.smu_metal, nd * na, s);
+            let sc_sv = self.smu_value.par_iter_mut();
+            let sc_sabs = self.smu_abs_value.par_iter_mut();
+
+            let first_val_err = sc_ton
+                .par_iter_mut()
+                .zip(sc_met.par_iter_mut())
+                .zip(sc_val.par_iter_mut())
+                .zip(sc_st.par_iter_mut())
+                .zip(sc_sm.par_iter_mut())
+                .zip(sc_sv)
+                .zip(sc_sabs)
+                .enumerate()
+                .filter_map(
+                    |(sc, ((((((t_sc, m_sc), v_sc), st_sc), sm_sc), sv_sc), sabs_sc))| {
+                        let mut grade = [0.0f64; 16];
+                        let mut grade_heap = if na > 16 { vec![0.0; na] } else { Vec::new() };
+                        let grade_buf: &mut [f64] = if na <= 16 {
+                            &mut grade[..na]
+                        } else {
+                            &mut grade_heap
+                        };
+                        for (row, &smu) in smu_ids.iter().enumerate() {
+                            let i = smu as usize;
+                            let t = smu_tonnes_arr[i];
+                            if t == 0.0 && values_opt.is_none() {
+                                continue;
+                            }
+                            let u = smu_unit[i] as usize;
+                            let at = row * s + sc;
+                            if t == 0.0 {
+                                grade_buf.fill(0.0);
+                            } else {
+                                for a in 0..na {
+                                    grade_buf[a] = match slot[a] {
+                                        None => columns[a][i],
+                                        Some(q) => {
+                                            let g = attrs[q][at];
+                                            if !(g >= 0.0 && g.is_finite()) {
+                                                return Some((
+                                                    (row, sc, 1 + a),
+                                                    Bad::Attr(a, smu, g),
+                                                ));
+                                            }
+                                            g
+                                        }
+                                    };
+                                }
+                            }
+                            let mut best = f64::NEG_INFINITY;
+                            let mut to = order[0];
+                            if let Some(values) = values_opt {
+                                let v_base = at * nd;
+                                for (ord_pos, &d) in order.iter().enumerate() {
+                                    let v = values[v_base + d];
+                                    if !v.is_finite() {
+                                        return Some((
+                                            (row, sc, 1 + na + ord_pos),
+                                            Bad::Val(d, smu, v),
+                                        ));
+                                    }
+                                    if v > best {
+                                        best = v;
+                                        to = d;
+                                    }
+                                }
+                            } else {
+                                for &(d, aff) in ordered_dests {
+                                    let g = if aff.attr != NONE {
+                                        grade_buf[aff.attr]
+                                    } else {
+                                        0.0
+                                    };
+                                    let v = aff.value(t, g);
+                                    if v > best {
+                                        best = v;
+                                        to = d;
+                                    }
+                                }
+                            }
+                            let v = if t == 0.0 { 0.0 } else { best };
+                            let cell = u * nd + to;
+                            t_sc[cell] += t;
+                            v_sc[u] += v;
+                            st_sc[to].add(t);
+                            sv_sc.add(v);
+                            sabs_sc.add(v.abs());
+                            for a in 0..na {
+                                let mass = t * grade_buf[a];
+                                m_sc[cell * na + a] += mass;
+                                sm_sc[to * na + a].add(mass);
+                            }
+                        }
+                        None
+                    },
+                )
+                .reduce_with(|a, b| if a.0 <= b.0 { a } else { b });
+
+            let err = match (first_val_err, smu_err) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(((_, sc, _), bad)) = err {
+                return Err(format_bad(
+                    sc,
+                    bad,
+                    n_smus,
+                    &self.out.attribute_names,
+                    &units.destinations,
+                ));
+            }
+        } else if let Some(((_, sc, _), bad)) = smu_err {
+            return Err(format_bad(
+                sc,
+                bad,
+                n_smus,
+                &self.out.attribute_names,
+                &units.destinations,
+            ));
+        }
+
         self.out.realized_smus += k;
         Ok(())
     }
 
     /// Adds the SMUs without realizations to every scenario, at their deterministic
-    /// destination and value, and checks the balance.
+    /// destination and value, transposes to block-major layout in parallel, and checks balance.
     pub fn finish(mut self) -> Result<UnitRealizations> {
         let units = self.units;
         let (s, nd, na) = (
@@ -280,9 +421,9 @@ impl<'a> RealizationAggregator<'a> {
             self.columns.len(),
         );
         let nu = units.num_units();
-        let mut tonnes = vec![0.0; nu * nd];
-        let mut metal = vec![0.0; nu * nd * na];
-        let mut value = vec![0.0; nu];
+        let mut det_tonnes = vec![0.0; nu * nd];
+        let mut det_metal = vec![0.0; nu * nd * na];
+        let mut det_value = vec![0.0; nu];
         let (mut st, mut sm) = (sums(nd), sums(nd * na));
         let (mut sv, mut sabs) = (NeumaierSum::new(), NeumaierSum::new());
         for i in (0..units.num_smus()).filter(|&i| !self.covered[i]) {
@@ -291,8 +432,8 @@ impl<'a> RealizationAggregator<'a> {
                 units.smu_destination[i] as usize,
             );
             let (t, v) = (units.smus.tonnes[i], units.smu_value[i]);
-            tonnes[u * nd + d] += t;
-            value[u] += v;
+            det_tonnes[u * nd + d] += t;
+            det_value[u] += v;
             st[d].add(t);
             sv.add(v);
             sabs.add(v.abs());
@@ -302,22 +443,67 @@ impl<'a> RealizationAggregator<'a> {
                 } else {
                     t * self.columns[a][i]
                 };
-                metal[(u * nd + d) * na + a] += mass;
+                det_metal[(u * nd + d) * na + a] += mass;
                 sm[d * na + a].add(mass);
             }
         }
-        for u in 0..nu {
-            for sc in 0..s {
-                self.out.value[u * s + sc] += value[u];
-                for d in 0..nd {
-                    let cell = (u * s + sc) * nd + d;
-                    self.out.tonnes[cell] += tonnes[u * nd + d];
-                    for a in 0..na {
-                        self.out.metal[cell * na + a] += metal[(u * nd + d) * na + a];
+
+        // Transpose scenario-major `(sc, u, d, a)` to output `(u, sc, d, a)` and add deterministic
+        // sums in parallel over units `u in 0..nu`.
+        let mut out_tonnes = Vec::new();
+        let mut out_metal = Vec::new();
+        let mut out_value = Vec::new();
+        resize_par_fast(&mut out_tonnes, nu * s * nd, 0.0);
+        resize_par_fast(&mut out_metal, nu * s * nd * na, 0.0);
+        resize_par_fast(&mut out_value, nu * s, 0.0);
+
+        let tonnes_sm = &self.tonnes_sm;
+        let metal_sm = &self.metal_sm;
+        let value_sm = &self.value_sm;
+        let s_nd = s * nd;
+        let s_nd_na = s * nd * na;
+        let nu_nd = nu * nd;
+        let nu_nd_na = nu * nd * na;
+
+        out_value
+            .par_chunks_exact_mut(s)
+            .zip(out_tonnes.par_chunks_exact_mut(s_nd))
+            .enumerate()
+            .for_each(|(u, (vu, tu))| {
+                let dv = det_value[u];
+                let dt = &det_tonnes[u * nd..(u + 1) * nd];
+                for sc in 0..s {
+                    vu[sc] = value_sm[sc * nu + u] + dv;
+                    let src_t = &tonnes_sm[sc * nu_nd + u * nd..sc * nu_nd + (u + 1) * nd];
+                    let dst_t = &mut tu[sc * nd..(sc + 1) * nd];
+                    for d in 0..nd {
+                        dst_t[d] = src_t[d] + dt[d];
                     }
                 }
-            }
+            });
+        if na > 0 {
+            out_metal
+                .par_chunks_exact_mut(s_nd_na)
+                .enumerate()
+                .for_each(|(u, mu)| {
+                    let dm = &det_metal[u * nd * na..(u + 1) * nd * na];
+                    for sc in 0..s {
+                        let src_m = &metal_sm
+                            [sc * nu_nd_na + u * nd * na..sc * nu_nd_na + (u + 1) * nd * na];
+                        let dst_m = &mut mu[sc * nd * na..(sc + 1) * nd * na];
+                        for k in 0..nd * na {
+                            dst_m[k] = src_m[k] + dm[k];
+                        }
+                    }
+                });
         }
+        drop(self.tonnes_sm);
+        drop(self.metal_sm);
+        drop(self.value_sm);
+        self.out.tonnes = out_tonnes;
+        self.out.metal = out_metal;
+        self.out.value = out_value;
+
         for sc in 0..s {
             self.smu_value[sc].add(sv.total());
             self.smu_abs_value[sc].add(sabs.total());
@@ -339,63 +525,125 @@ impl<'a> RealizationAggregator<'a> {
 }
 
 impl UnitRealizations {
-    /// Checks, in every scenario, that the tonnes and the attribute mass at each destination
-    /// and the value summed over the units equal the sums over the SMUs within `1e-9`
-    /// relative (the value against the sum of absolute SMU values). Returns the largest
-    /// residual.
+    /// Checks, in every scenario (in parallel), that the tonnes and the attribute mass at each
+    /// destination and the value summed over the units equal the sums over the SMUs within
+    /// `1e-9` relative (the value against the sum of absolute SMU values). Zero `format!()`
+    /// allocations on valid data. Returns the largest residual.
     pub fn verify_balance(&self) -> Result<f64> {
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Value,
+            Tonnes(usize),
+            Metal(usize, usize),
+        }
+
+        #[derive(Clone, Copy)]
+        struct ErrInfo {
+            sc: usize,
+            kind: Kind,
+            got: f64,
+            want: f64,
+            non_finite: bool,
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn format_err(e: ErrInfo, attr_names: &[String]) -> SchedulingError {
+            let what = match e.kind {
+                Kind::Value => format!("the value in scenario {}", e.sc),
+                Kind::Tonnes(d) => format!("tonnes to destination {d} in scenario {}", e.sc),
+                Kind::Metal(d, a) => {
+                    format!(
+                        "{:?} mass to destination {d} in scenario {}",
+                        attr_names[a], e.sc
+                    )
+                }
+            };
+            if e.non_finite {
+                SchedulingError::SolverError(format!(
+                    "reblock balance: {what} is non-finite ({} over the units, {} over the SMUs)",
+                    e.got, e.want
+                ))
+            } else {
+                SchedulingError::SolverError(format!(
+                    "reblock balance: {what} is {} over the units and {} over the SMUs",
+                    e.got, e.want
+                ))
+            }
+        }
+
         let (nu, s, nd) = (self.num_units, self.num_scenarios, self.num_destinations);
         let na = self.attribute_names.len();
-        let mut worst: f64 = 0.0;
-        let mut check = |what: String, got: f64, want: f64, scale: f64| -> Result<()> {
+
+        let check_one = |sc: usize,
+                         kind: Kind,
+                         got: f64,
+                         want: f64,
+                         scale: f64|
+         -> std::result::Result<f64, ErrInfo> {
             if !got.is_finite() || !want.is_finite() || !scale.is_finite() {
-                return Err(SchedulingError::SolverError(format!(
-                    "reblock balance: {what} is non-finite ({got} over the units, {want} over the SMUs)"
-                )));
+                return Err(ErrInfo {
+                    sc,
+                    kind,
+                    got,
+                    want,
+                    non_finite: true,
+                });
             }
             let r = (got - want).abs() / scale.abs().max(1.0);
             if !r.is_finite() || r > 1e-9 {
-                return Err(SchedulingError::SolverError(format!(
-                    "reblock balance: {what} is {got} over the units and {want} over the SMUs"
-                )));
-            }
-            worst = worst.max(r);
-            Ok(())
-        };
-        let sum_u = |f: &dyn Fn(usize) -> f64| {
-            let mut acc = NeumaierSum::new();
-            for u in 0..nu {
-                acc.add(f(u));
-            }
-            acc.total()
-        };
-        for sc in 0..s {
-            check(
-                format!("the value in scenario {sc}"),
-                sum_u(&|u| self.value[u * s + sc]),
-                self.smu_value[sc],
-                self.smu_abs_value[sc],
-            )?;
-            for d in 0..nd {
-                let want = self.smu_tonnes[sc * nd + d];
-                check(
-                    format!("tonnes to destination {d} in scenario {sc}"),
-                    sum_u(&|u| self.tonnes[(u * s + sc) * nd + d]),
+                return Err(ErrInfo {
+                    sc,
+                    kind,
+                    got,
                     want,
-                    want,
-                )?;
-                for a in 0..na {
-                    let want = self.smu_metal[(sc * nd + d) * na + a];
-                    check(
-                        format!(
-                            "{:?} mass to destination {d} in scenario {sc}",
-                            self.attribute_names[a]
-                        ),
-                        sum_u(&|u| self.metal[((u * s + sc) * nd + d) * na + a]),
-                        want,
-                        want,
-                    )?;
+                    non_finite: false,
+                });
+            }
+            Ok(r)
+        };
+
+        let results: Vec<std::result::Result<f64, ErrInfo>> = (0..s)
+            .into_par_iter()
+            .map(|sc| {
+                let mut worst = 0.0f64;
+                let mut acc = NeumaierSum::new();
+                for u in 0..nu {
+                    acc.add(self.value[u * s + sc]);
                 }
+                worst = worst.max(check_one(
+                    sc,
+                    Kind::Value,
+                    acc.total(),
+                    self.smu_value[sc],
+                    self.smu_abs_value[sc],
+                )?);
+                for d in 0..nd {
+                    let mut acc = NeumaierSum::new();
+                    for u in 0..nu {
+                        acc.add(self.tonnes[(u * s + sc) * nd + d]);
+                    }
+                    let want = self.smu_tonnes[sc * nd + d];
+                    worst = worst.max(check_one(sc, Kind::Tonnes(d), acc.total(), want, want)?);
+                    for a in 0..na {
+                        let mut acc = NeumaierSum::new();
+                        for u in 0..nu {
+                            acc.add(self.metal[((u * s + sc) * nd + d) * na + a]);
+                        }
+                        let want = self.smu_metal[(sc * nd + d) * na + a];
+                        worst =
+                            worst.max(check_one(sc, Kind::Metal(d, a), acc.total(), want, want)?);
+                    }
+                }
+                Ok(worst)
+            })
+            .collect();
+
+        let mut worst = 0.0f64;
+        for r in results {
+            match r {
+                Ok(w) => worst = worst.max(w),
+                Err(e) => return Err(format_err(e, &self.attribute_names)),
             }
         }
         Ok(worst)
@@ -454,15 +702,46 @@ impl ChunkedRealizationSource for UnitRealizations {
         let mut first = 0;
         while first < n {
             let end = (first + step).min(n);
-            // Unit totals and mean grades, for the steps that do not read the routing.
-            tonnes.clear();
-            grades.iter_mut().for_each(Vec::clear);
-            for cell in first * s..end * s {
-                let t: f64 = self.tonnes[cell * nd..(cell + 1) * nd].iter().sum();
-                tonnes.push(t);
-                for (a, g) in grades.iter_mut().enumerate() {
-                    let mass: f64 = (0..nd).map(|d| self.metal[(cell * nd + d) * na + a]).sum();
-                    g.push(if t > 0.0 { mass / t } else { 0.0 });
+            let n_cells = (end - first) * s;
+            let base_cell = first * s;
+            resize_par_fast(&mut tonnes, n_cells, 0.0);
+            for g in &mut grades {
+                resize_par_fast(g, n_cells, 0.0);
+            }
+            // Unit totals and mean grades in parallel across cells.
+            if n_cells >= 512 {
+                tonnes.par_iter_mut().enumerate().for_each(|(c, t_slot)| {
+                    let cell = base_cell + c;
+                    *t_slot = self.tonnes[cell * nd..(cell + 1) * nd].iter().sum();
+                });
+                let tonnes_ref = tonnes.as_slice();
+                grades.par_iter_mut().enumerate().for_each(|(a, g_vec)| {
+                    g_vec.par_iter_mut().enumerate().for_each(|(c, g_slot)| {
+                        let cell = base_cell + c;
+                        let t = tonnes_ref[c];
+                        if t > 0.0 {
+                            let mass: f64 =
+                                (0..nd).map(|d| self.metal[(cell * nd + d) * na + a]).sum();
+                            *g_slot = mass / t;
+                        } else {
+                            *g_slot = 0.0;
+                        }
+                    });
+                });
+            } else {
+                for c in 0..n_cells {
+                    let cell = base_cell + c;
+                    let t: f64 = self.tonnes[cell * nd..(cell + 1) * nd].iter().sum();
+                    tonnes[c] = t;
+                    for (a, g) in grades.iter_mut().enumerate() {
+                        g[c] = if t > 0.0 {
+                            let mass: f64 =
+                                (0..nd).map(|d| self.metal[(cell * nd + d) * na + a]).sum();
+                            mass / t
+                        } else {
+                            0.0
+                        };
+                    }
                 }
             }
             let slices: Vec<&[f64]> = grades.iter().map(Vec::as_slice).collect();

@@ -11,12 +11,13 @@
 //! The study returns that value per candidate, its value per realization, and the tonnes and
 //! metal of the pit, crown pillar, stope, and remaining block sets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use minescheduling_core::balance::rel_err;
-use minescheduling_core::error::{check_all_nonneg, check_len, check_nonneg, invalid};
+use minescheduling_core::error::{check_all_nonneg, check_len, invalid};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError, UNMINED, impl_json};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{DestinationStage, TargetRow};
@@ -262,40 +263,84 @@ impl TransitionStudy {
 }
 
 /// Status of every stope for every candidate: designed, then removed when a block is in the pit
-/// or the crown pillar, then removed when it needs a removed stope.
+/// or the crown pillar, then removed when it needs a removed stope via O(V + |E|) reverse-CSR BFS.
 fn stope_status(inputs: &TransitionInputs, n: usize, w: usize, v: usize) -> Vec<i8> {
-    let mut status = vec![STOPE_SCHEDULED; w * v];
-    for z in 0..w {
-        let st = &mut status[z * v..(z + 1) * v];
-        if let Some(layout) = inputs.stope_layout {
-            for (x, &d) in st.iter_mut().zip(&layout[z * v..(z + 1) * v]) {
-                if !d {
-                    *x = STOPE_NOT_DESIGNED;
-                }
-            }
-        }
-        for b in 0..n {
-            let sv = inputs.stope_of_block[b];
-            let shell = inputs.shell_of_block[b];
-            let in_pit = shell >= 0 && shell as usize <= z;
-            if sv >= 0
-                && st[sv as usize] == STOPE_SCHEDULED
-                && (in_pit || inputs.crown_pillar[z * n + b])
-            {
-                st[sv as usize] = STOPE_IN_PIT_OR_PILLAR;
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &(i, j) in inputs.stope_arcs {
-                if st[i as usize] == STOPE_SCHEDULED && st[j as usize] != STOPE_SCHEDULED {
-                    st[i as usize] = STOPE_CUT_OFF;
-                    changed = true;
-                }
+    if v == 0 {
+        return Vec::new();
+    }
+    // Build reverse adjacency CSR `j -> list of i` where `(i, j)` means `i` needs `j`.
+    let mut rev_start = vec![0usize; v + 1];
+    for &(_, j) in inputs.stope_arcs {
+        rev_start[j as usize + 1] += 1;
+    }
+    for j in 0..v {
+        rev_start[j + 1] += rev_start[j];
+    }
+    let mut at = rev_start.clone();
+    let mut rev_edges = vec![0u32; inputs.stope_arcs.len()];
+    for &(i, j) in inputs.stope_arcs {
+        let ju = j as usize;
+        rev_edges[at[ju]] = i;
+        at[ju] += 1;
+    }
+
+    // Precompute smallest shell touching each stope so pit-exclusion is O(V) per candidate
+    // instead of O(N) per candidate.
+    let mut stope_min_shell = vec![i32::MAX; v];
+    for b in 0..n {
+        let sv = inputs.stope_of_block[b];
+        let sh = inputs.shell_of_block[b];
+        if sv >= 0 && sh >= 0 {
+            let su = sv as usize;
+            if sh < stope_min_shell[su] {
+                stope_min_shell[su] = sh;
             }
         }
     }
+
+    let mut status = vec![STOPE_SCHEDULED; w * v];
+    status
+        .par_chunks_exact_mut(v)
+        .enumerate()
+        .for_each(|(z, st)| {
+            if let Some(layout) = inputs.stope_layout {
+                for (x, &d) in st.iter_mut().zip(&layout[z * v..(z + 1) * v]) {
+                    if !d {
+                        *x = STOPE_NOT_DESIGNED;
+                    }
+                }
+            }
+            for sv in 0..v {
+                if st[sv] == STOPE_SCHEDULED && stope_min_shell[sv] <= z as i32 {
+                    st[sv] = STOPE_IN_PIT_OR_PILLAR;
+                }
+            }
+            let pillar_z = &inputs.crown_pillar[z * n..(z + 1) * n];
+            for (b, &in_pillar) in pillar_z.iter().enumerate() {
+                if in_pillar {
+                    let sv = inputs.stope_of_block[b];
+                    if sv >= 0 && st[sv as usize] == STOPE_SCHEDULED {
+                        st[sv as usize] = STOPE_IN_PIT_OR_PILLAR;
+                    }
+                }
+            }
+            let mut queue = VecDeque::new();
+            for (sv, &code) in st.iter().enumerate() {
+                if code != STOPE_SCHEDULED {
+                    queue.push_back(sv as u32);
+                }
+            }
+            while let Some(j) = queue.pop_front() {
+                let ju = j as usize;
+                for &i in &rev_edges[rev_start[ju]..rev_start[ju + 1]] {
+                    let iu = i as usize;
+                    if st[iu] == STOPE_SCHEDULED {
+                        st[iu] = STOPE_CUT_OFF;
+                        queue.push_back(i);
+                    }
+                }
+            }
+        });
     status
 }
 
@@ -468,7 +513,8 @@ pub fn optimize_transition_depth(
         "the transition study",
     )?;
 
-    // One pass: the blocks of the deepest shell, the stope sums, and the set sums.
+    // One pass: parallel min-index validation, deepest-shell blocks, stope sums, and O(N + W)
+    // shell/pillar sums accumulated scenario-parallel.
     let index_map = |cap: usize, ids: &[u32]| {
         let mut map = vec![u32::MAX; cap];
         for (k, &id) in ids.iter().enumerate() {
@@ -477,110 +523,290 @@ pub fn optimize_transition_depth(
         map
     };
     let local = index_map(n, &in_shell);
-    let mut sh_t = vec![0.0; ns * s];
-    let mut sh_g = vec![0.0; q * ns * s];
-    let mut st_t = vec![0.0; v * s];
-    let mut st_m = vec![0.0; q * v * s];
-    // Sets: 0 total, 1 pit, 2 pillar, 3 scheduled stopes, 4 other.
-    let mut set_t = vec![0.0; 5 * w * s];
-    let mut set_m = vec![0.0; 5 * w * q * s];
+
+    // Sparse CSR `block b -> candidate z indices where crown_pillar[z * n + b] is true`.
+    let mut pil_start = vec![0usize; n + 1];
+    for z in 0..w {
+        let row = &inputs.crown_pillar[z * n..(z + 1) * n];
+        for (b, &flag) in row.iter().enumerate() {
+            if flag {
+                pil_start[b + 1] += 1;
+            }
+        }
+    }
+    for b in 0..n {
+        pil_start[b + 1] += pil_start[b];
+    }
+    let mut pil_at = pil_start.clone();
+    let mut pil_zs = vec![0u32; pil_start[n]];
+    for z in 0..w {
+        let row = &inputs.crown_pillar[z * n..(z + 1) * n];
+        for (b, &flag) in row.iter().enumerate() {
+            if flag {
+                pil_zs[pil_at[b]] = z as u32;
+                pil_at[b] += 1;
+            }
+        }
+    }
+
+    // Scenario-major accumulators during streaming.
+    let mut sh_t_s = vec![0.0; s * ns];
+    let mut sh_g_s = vec![0.0; s * q * ns];
+    let mut st_t_s = vec![0.0; s * v];
+    let mut st_m_s = vec![0.0; s * q * v];
+    let mut tot_t_s = vec![0.0; s];
+    let mut tot_m_s = vec![0.0; s * q];
+    let mut by_sh_t_s = vec![0.0; s * w];
+    let mut by_sh_m_s = vec![0.0; s * w * q];
+    let mut pil_t_s = vec![0.0; s * w];
+    let mut pil_m_s = vec![0.0; s * w * q];
+
+    #[derive(Clone, Copy)]
+    enum BadVal {
+        Tonnes(f64),
+        Attr(usize, f64),
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn format_bad_block(b: usize, sc: usize, bad: BadVal, names: &[String]) -> SchedulingError {
+        match bad {
+            BadVal::Tonnes(val) => invalid(format!(
+                "tonnes of block {b} in scenario {sc} must be finite and >= 0; got {val}"
+            )),
+            BadVal::Attr(a, val) => invalid(format!(
+                "attribute {:?} of block {b} in scenario {sc} must be finite and >= 0; got {val}",
+                names[a]
+            )),
+        }
+    }
+
     stream(source, settings.chunk_units, &mut |view| {
-        for u in 0..view.num_units {
-            let b = view.first_unit + u;
-            let sv = inputs.stope_of_block[b];
+        let nu = view.num_units;
+        let first = view.first_unit;
+        let per_scenario_tonnes = view.tonnes.len() != nu;
+
+        // Parallel min-index validation across blocks with zero `format!()` on valid data.
+        let check_u = |u: usize| -> Option<((usize, usize, usize), BadVal)> {
+            let base = u * s;
             for sc in 0..s {
-                let t = view.tonnes(u, sc);
-                check_nonneg(t, &format!("tonnes of block {b} in scenario {sc}"))?;
-                for (a, name) in names.iter().enumerate() {
-                    check_nonneg(
-                        view.attributes[a][u * s + sc],
-                        &format!("attribute {name:?} of block {b} in scenario {sc}"),
-                    )?;
+                let idx = base + sc;
+                let t = if per_scenario_tonnes {
+                    view.tonnes[idx]
+                } else {
+                    view.tonnes[u]
+                };
+                if !(t >= 0.0 && t.is_finite()) {
+                    return Some(((u, sc, 0), BadVal::Tonnes(t)));
                 }
-                let k = local[b];
-                if k != u32::MAX {
-                    let k = k as usize;
-                    sh_t[k * s + sc] = t;
-                    for a in 0..q {
-                        sh_g[(a * ns + k) * s + sc] = view.attributes[a][u * s + sc];
-                    }
-                }
-                if sv >= 0 {
-                    let sv = sv as usize;
-                    st_t[sv * s + sc] += t;
-                    for a in 0..q {
-                        st_m[(a * v + sv) * s + sc] += t * view.attributes[a][u * s + sc];
-                    }
-                }
-                for z in 0..w {
-                    let set = if shell[b] >= 0 && shell[b] as usize <= z {
-                        1
-                    } else if inputs.crown_pillar[z * n + b] {
-                        2
-                    } else if sv >= 0 && status[z * v + sv as usize] == STOPE_SCHEDULED {
-                        3
-                    } else {
-                        4
-                    };
-                    for k in [0, set] {
-                        set_t[(k * w + z) * s + sc] += t;
-                        for a in 0..q {
-                            set_m[((k * w + z) * q + a) * s + sc] +=
-                                t * view.attributes[a][u * s + sc];
-                        }
+                for a in 0..q {
+                    let val = view.attributes[a][idx];
+                    if !(val >= 0.0 && val.is_finite()) {
+                        return Some(((u, sc, 1 + a), BadVal::Attr(a, val)));
                     }
                 }
             }
+            None
+        };
+        let bad = if nu * s >= 512 {
+            (0..nu)
+                .into_par_iter()
+                .filter_map(check_u)
+                .reduce_with(|a, b| if a.0 <= b.0 { a } else { b })
+        } else {
+            (0..nu).find_map(check_u)
+        };
+        if let Some(((u, sc, _), kind)) = bad {
+            return Err(format_bad_block(first + u, sc, kind, &names));
         }
+
+        // Scenario-parallel O(nu) accumulation (safe even when `v == 0`, `ns == 0`, or `q == 0`).
+        fn split_sc_mut<T>(slice: &mut [T], chunk_len: usize, s: usize) -> Vec<&mut [T]> {
+            if chunk_len == 0 {
+                (0..s).map(|_| &mut [][..]).collect()
+            } else {
+                slice.chunks_exact_mut(chunk_len).collect()
+            }
+        }
+        let mut sh_t_chunks = split_sc_mut(&mut sh_t_s, ns, s);
+        let mut sh_g_chunks = split_sc_mut(&mut sh_g_s, q * ns, s);
+        let mut st_t_chunks = split_sc_mut(&mut st_t_s, v, s);
+        let mut st_m_chunks = split_sc_mut(&mut st_m_s, q * v, s);
+        let tot_t_chunks = tot_t_s.par_iter_mut();
+        let mut tot_m_chunks = split_sc_mut(&mut tot_m_s, q, s);
+        let mut by_sh_t_chunks = split_sc_mut(&mut by_sh_t_s, w, s);
+        let mut by_sh_m_chunks = split_sc_mut(&mut by_sh_m_s, w * q, s);
+        let mut pil_t_chunks = split_sc_mut(&mut pil_t_s, w, s);
+        let mut pil_m_chunks = split_sc_mut(&mut pil_m_s, w * q, s);
+
+        let local_ref = local.as_slice();
+        let pil_start_ref = pil_start.as_slice();
+        let pil_zs_ref = pil_zs.as_slice();
+        let stope_of_block = inputs.stope_of_block;
+
+        sh_t_chunks
+            .par_iter_mut()
+            .zip(sh_g_chunks.par_iter_mut())
+            .zip(st_t_chunks.par_iter_mut())
+            .zip(st_m_chunks.par_iter_mut())
+            .zip(tot_t_chunks)
+            .zip(tot_m_chunks.par_iter_mut())
+            .zip(by_sh_t_chunks.par_iter_mut())
+            .zip(by_sh_m_chunks.par_iter_mut())
+            .zip(pil_t_chunks.par_iter_mut())
+            .zip(pil_m_chunks.par_iter_mut())
+            .enumerate()
+            .for_each(
+                |(
+                    sc,
+                    (
+                        (
+                            (
+                                (
+                                    (((((sh_t_c, sh_g_c), st_t_c), st_m_c), tot_t_c), tot_m_c),
+                                    by_sh_t_c,
+                                ),
+                                by_sh_m_c,
+                            ),
+                            pil_t_c,
+                        ),
+                        pil_m_c,
+                    ),
+                )| {
+                    for u in 0..nu {
+                        let b = first + u;
+                        let idx = u * s + sc;
+                        let t = if per_scenario_tonnes {
+                            view.tonnes[idx]
+                        } else {
+                            view.tonnes[u]
+                        };
+                        *tot_t_c += t;
+                        for a in 0..q {
+                            tot_m_c[a] += t * view.attributes[a][idx];
+                        }
+                        let k = local_ref[b];
+                        if k != u32::MAX {
+                            let ku = k as usize;
+                            sh_t_c[ku] = t;
+                            for a in 0..q {
+                                sh_g_c[a * ns + ku] = view.attributes[a][idx];
+                            }
+                            let sh = shell[b] as usize;
+                            by_sh_t_c[sh] += t;
+                            for a in 0..q {
+                                by_sh_m_c[sh * q + a] += t * view.attributes[a][idx];
+                            }
+                        }
+                        let sv = stope_of_block[b];
+                        if sv >= 0 {
+                            let svu = sv as usize;
+                            st_t_c[svu] += t;
+                            for a in 0..q {
+                                st_m_c[a * v + svu] += t * view.attributes[a][idx];
+                            }
+                        }
+                        let p0 = pil_start_ref[b];
+                        let p1 = pil_start_ref[b + 1];
+                        if p0 < p1 {
+                            for &z in &pil_zs_ref[p0..p1] {
+                                let zu = z as usize;
+                                pil_t_c[zu] += t;
+                                for a in 0..q {
+                                    pil_m_c[zu * q + a] += t * view.attributes[a][idx];
+                                }
+                            }
+                        }
+                    }
+                },
+            );
         Ok(())
     })?;
 
+    // Transpose shell & stope sums to block/stope-major arrays.
+    let mut sh_t = vec![0.0; ns * s];
+    let mut sh_g = vec![0.0; q * ns * s];
+    for k in 0..ns {
+        for sc in 0..s {
+            sh_t[k * s + sc] = sh_t_s[sc * ns + k];
+            for a in 0..q {
+                sh_g[(a * ns + k) * s + sc] = sh_g_s[sc * q * ns + a * ns + k];
+            }
+        }
+    }
+    let mut st_t = vec![0.0; v * s];
+    let mut st_m = vec![0.0; q * v * s];
+    for sv in 0..v {
+        for sc in 0..s {
+            st_t[sv * s + sc] = st_t_s[sc * v + sv];
+            for a in 0..q {
+                st_m[(a * v + sv) * s + sc] = st_m_s[sc * q * v + a * v + sv];
+            }
+        }
+    }
+
+    // Assemble the 5 candidate set sums in O(W * (V + S * Q)) via shell prefix sums.
+    let mut total_tonnes = vec![0.0; w * s];
+    let mut pit_tonnes = vec![0.0; w * s];
+    let mut pillar_tonnes = vec![0.0; w * s];
+    let mut stope_tonnes = vec![0.0; w * s];
+    let mut other_tonnes = vec![0.0; w * s];
+    let mut total_metal = vec![0.0; w * q * s];
+    let mut pit_metal = vec![0.0; w * q * s];
+    let mut pillar_metal = vec![0.0; w * q * s];
+    let mut stope_metal = vec![0.0; w * q * s];
+    let mut other_metal = vec![0.0; w * q * s];
+
+    for sc in 0..s {
+        let tot_t = tot_t_s[sc];
+        let mut cum_pit_t = 0.0;
+        let mut cum_pit_m = vec![0.0; q];
+        for z in 0..w {
+            cum_pit_t += by_sh_t_s[sc * w + z];
+            let pil_t = pil_t_s[sc * w + z];
+            let mut st_sum_t = 0.0;
+            for sv in 0..v {
+                if status[z * v + sv] == STOPE_SCHEDULED {
+                    st_sum_t += st_t_s[sc * v + sv];
+                }
+            }
+            let idx = z * s + sc;
+            total_tonnes[idx] = tot_t;
+            pit_tonnes[idx] = cum_pit_t;
+            pillar_tonnes[idx] = pil_t;
+            stope_tonnes[idx] = st_sum_t;
+            other_tonnes[idx] = (tot_t - (cum_pit_t + pil_t + st_sum_t)).max(0.0);
+
+            for a in 0..q {
+                let tot_m = tot_m_s[sc * q + a];
+                cum_pit_m[a] += by_sh_m_s[(sc * w + z) * q + a];
+                let pil_m = pil_m_s[(sc * w + z) * q + a];
+                let mut st_sum_m = 0.0;
+                for sv in 0..v {
+                    if status[z * v + sv] == STOPE_SCHEDULED {
+                        st_sum_m += st_m_s[sc * q * v + a * v + sv];
+                    }
+                }
+                let midx = (z * q + a) * s + sc;
+                total_metal[midx] = tot_m;
+                pit_metal[midx] = cum_pit_m[a];
+                pillar_metal[midx] = pil_m;
+                stope_metal[midx] = st_sum_m;
+                other_metal[midx] = (tot_m - (cum_pit_m[a] + pil_m + st_sum_m)).max(0.0);
+            }
+        }
+    }
+
     let no_domains = BTreeMap::new();
-    let mut out = TransitionStudy {
-        num_candidates: w,
-        num_scenarios: s,
-        num_stopes: v,
-        attribute_names: names.clone(),
-        probabilities: Vec::new(),
-        transition_period: inputs.transition_period.to_vec(),
-        transition_capital: inputs.transition_capital.to_vec(),
-        op_value: Vec::with_capacity(w),
-        ug_value: Vec::with_capacity(w),
-        expected_npv: Vec::with_capacity(w),
-        npv_by_scenario: vec![0.0; w * s],
-        best: 0,
-        stope_status: status.clone(),
-        op_units: Vec::with_capacity(w),
-        ug_units: Vec::with_capacity(w),
-        op_schedules: Vec::with_capacity(w),
-        ug_schedules: Vec::with_capacity(w),
-        total_tonnes: set_t[..w * s].to_vec(),
-        pit_tonnes: set_t[w * s..2 * w * s].to_vec(),
-        pillar_tonnes: set_t[2 * w * s..3 * w * s].to_vec(),
-        stope_tonnes: set_t[3 * w * s..4 * w * s].to_vec(),
-        other_tonnes: set_t[4 * w * s..].to_vec(),
-        total_metal: set_m[..w * q * s].to_vec(),
-        pit_metal: set_m[w * q * s..2 * w * q * s].to_vec(),
-        pillar_metal: set_m[2 * w * q * s..3 * w * q * s].to_vec(),
-        stope_metal: set_m[3 * w * q * s..4 * w * q * s].to_vec(),
-        other_metal: set_m[4 * w * q * s..].to_vec(),
-        op_mined_tonnes: vec![0.0; w * s],
-        ug_mined_tonnes: vec![0.0; w * s],
-        op_mined_metal: vec![0.0; w * q * s],
-        ug_mined_metal: vec![0.0; w * q * s],
-    };
-    let run_sub = |m: usize,
-                   t_sub: &[f64],
-                   g_sub: &[Vec<f64>],
-                   arcs: &[(u32, u32)],
-                   lags: Option<&[u32]>,
-                   h: &Horizon,
-                   rows: &[TargetRow],
-                   terms: &UnitTerms,
-                   z: usize,
-                   out_t: &mut [f64],
-                   out_m: &mut [f64]|
-     -> Result<StochasticSchedule> {
+    let run_sub_local = |m: usize,
+                         t_sub: &[f64],
+                         g_sub: &[Vec<f64>],
+                         arcs: &[(u32, u32)],
+                         lags: Option<&[u32]>,
+                         h: &Horizon,
+                         rows: &[TargetRow],
+                         terms: &UnitTerms|
+     -> Result<(StochasticSchedule, Vec<f64>, Vec<f64>)> {
         let attrs: Vec<(String, &[f64])> = names
             .iter()
             .cloned()
@@ -604,124 +830,228 @@ pub fn optimize_transition_depth(
             settings,
             terms,
         )?;
-        mined(&sched.period, t_sub, g_sub, s, z, q, out_t, out_m);
-        Ok(sched)
+        let mut out_t = vec![0.0; s];
+        let mut out_m = vec![0.0; q * s];
+        mined(&sched.period, t_sub, g_sub, s, 0, q, &mut out_t, &mut out_m);
+        Ok((sched, out_t, out_m))
     };
-    for z in 0..w {
-        let u = inputs.transition_period[z];
 
-        // Open pit: every block of shell z, mined in the periods before u.
-        let units: Vec<u32> = in_shell
-            .iter()
-            .copied()
-            .filter(|&b| shell[b as usize] as usize <= z)
-            .collect();
-        let m = units.len();
-        let pos = index_map(n, &units);
-        let mut t_z = Vec::with_capacity(m * s);
-        let mut g_z = vec![Vec::with_capacity(m * s); q];
-        for &b in &units {
-            let k = local[b as usize] as usize;
-            t_z.extend_from_slice(&sh_t[k * s..(k + 1) * s]);
-            for a in 0..q {
-                g_z[a].extend_from_slice(&sh_g[(a * ns + k) * s..(a * ns + k + 1) * s]);
-            }
-        }
-        let arcs: Vec<(u32, u32)> = inputs
-            .block_arcs
-            .iter()
-            .filter(|&&(i, _)| pos[i as usize] != u32::MAX)
-            .map(|&(i, j)| (pos[i as usize], pos[j as usize]))
-            .collect();
-        let cost: Option<Vec<f64>> = inputs
-            .block_cost
-            .map(|c| units.iter().map(|&b| c[b as usize]).collect());
-        let h_op = Horizon::new(
-            horizon.period_years[..u].to_vec(),
-            horizon.discount_rate,
-            Some(horizon.geological_risk_rate),
-            Some(horizon.labels[..u].to_vec()),
-        )?;
-        let rows_op = op_rows
-            .iter()
-            .map(|r| masked_row(r, u, |_| true))
-            .collect::<Result<Vec<_>>>()?;
-        let op = run_sub(
-            m,
-            &t_z,
-            &g_z,
-            &arcs,
-            None,
-            &h_op,
-            &rows_op,
-            &UnitTerms {
-                cost: cost.as_deref(),
-                earliest: None,
-                mine_all: true,
-            },
-            z,
-            &mut out.op_mined_tonnes,
-            &mut out.op_mined_metal,
-        )?;
+    // Build all `2 * W` independent `(z, OP)` and `(z, UG)` tasks and execute in parallel.
+    enum TaskOut {
+        Op {
+            z: usize,
+            units: Vec<u32>,
+            sched: StochasticSchedule,
+            mined_t: Vec<f64>,
+            mined_m: Vec<f64>,
+        },
+        Ug {
+            z: usize,
+            stopes: Vec<u32>,
+            sched: Option<StochasticSchedule>,
+            mined_t: Vec<f64>,
+            mined_m: Vec<f64>,
+        },
+    }
 
-        // Underground: the scheduled stopes, from period u on.
-        let stopes: Vec<u32> = (0..v as u32)
-            .filter(|&j| status[z * v + j as usize] == STOPE_SCHEDULED)
-            .collect();
-        let ug = if stopes.is_empty() {
-            None
-        } else {
-            let m = stopes.len();
-            let pos = index_map(v, &stopes);
-            let mut t_u = Vec::with_capacity(m * s);
-            let mut g_u = vec![Vec::with_capacity(m * s); q];
-            for &j in &stopes {
-                let j = j as usize;
-                for sc in 0..s {
-                    let t = st_t[j * s + sc];
-                    t_u.push(t);
+    let tasks: Vec<(usize, bool)> = (0..w).flat_map(|z| [(z, false), (z, true)]).collect();
+    let task_results: Vec<TaskOut> = tasks
+        .into_par_iter()
+        .map(|(z, is_ug)| -> Result<TaskOut> {
+            let u = inputs.transition_period[z];
+            if !is_ug {
+                // Open pit: every block of shell z, mined in the periods before u.
+                let units: Vec<u32> = in_shell
+                    .iter()
+                    .copied()
+                    .filter(|&b| shell[b as usize] as usize <= z)
+                    .collect();
+                let m = units.len();
+                let pos = index_map(n, &units);
+                let mut t_z = Vec::with_capacity(m * s);
+                let mut g_z = vec![Vec::with_capacity(m * s); q];
+                for &b in &units {
+                    let k = local[b as usize] as usize;
+                    t_z.extend_from_slice(&sh_t[k * s..(k + 1) * s]);
                     for a in 0..q {
-                        let metal = st_m[(a * v + j) * s + sc];
-                        g_u[a].push(if t > 0.0 { metal / t } else { 0.0 });
+                        g_z[a].extend_from_slice(&sh_g[(a * ns + k) * s..(a * ns + k + 1) * s]);
                     }
                 }
-            }
-            let (mut arcs, mut lags) = (Vec::new(), Vec::new());
-            for (e, &(i, j)) in inputs.stope_arcs.iter().enumerate() {
-                if pos[i as usize] != u32::MAX {
-                    // A scheduled stope needs only scheduled stopes (see stope_status).
-                    arcs.push((pos[i as usize], pos[j as usize]));
-                    if let Some(l) = inputs.stope_lags {
-                        lags.push(l[e]);
+                let arcs: Vec<(u32, u32)> = inputs
+                    .block_arcs
+                    .iter()
+                    .filter(|&&(i, _)| pos[i as usize] != u32::MAX)
+                    .map(|&(i, j)| (pos[i as usize], pos[j as usize]))
+                    .collect();
+                let cost: Option<Vec<f64>> = inputs
+                    .block_cost
+                    .map(|c| units.iter().map(|&b| c[b as usize]).collect());
+                let h_op = Horizon::new(
+                    horizon.period_years[..u].to_vec(),
+                    horizon.discount_rate,
+                    Some(horizon.geological_risk_rate),
+                    Some(horizon.labels[..u].to_vec()),
+                )?;
+                let rows_op = op_rows
+                    .iter()
+                    .map(|r| masked_row(r, u, |_| true))
+                    .collect::<Result<Vec<_>>>()?;
+                let (sched, mined_t, mined_m) = run_sub_local(
+                    m,
+                    &t_z,
+                    &g_z,
+                    &arcs,
+                    None,
+                    &h_op,
+                    &rows_op,
+                    &UnitTerms {
+                        cost: cost.as_deref(),
+                        earliest: None,
+                        mine_all: true,
+                    },
+                )?;
+                Ok(TaskOut::Op {
+                    z,
+                    units,
+                    sched,
+                    mined_t,
+                    mined_m,
+                })
+            } else {
+                // Underground: the scheduled stopes, from period u on.
+                let stopes: Vec<u32> = (0..v as u32)
+                    .filter(|&j| status[z * v + j as usize] == STOPE_SCHEDULED)
+                    .collect();
+                if stopes.is_empty() {
+                    return Ok(TaskOut::Ug {
+                        z,
+                        stopes,
+                        sched: None,
+                        mined_t: vec![0.0; s],
+                        mined_m: vec![0.0; q * s],
+                    });
+                }
+                let m = stopes.len();
+                let pos = index_map(v, &stopes);
+                let mut t_u = Vec::with_capacity(m * s);
+                let mut g_u = vec![Vec::with_capacity(m * s); q];
+                for &j in &stopes {
+                    let j = j as usize;
+                    for sc in 0..s {
+                        let t = st_t[j * s + sc];
+                        t_u.push(t);
+                        for a in 0..q {
+                            let metal = st_m[(a * v + j) * s + sc];
+                            g_u[a].push(if t > 0.0 { metal / t } else { 0.0 });
+                        }
                     }
                 }
+                let (mut arcs, mut lags) = (Vec::new(), Vec::new());
+                for (e, &(i, j)) in inputs.stope_arcs.iter().enumerate() {
+                    if pos[i as usize] != u32::MAX {
+                        arcs.push((pos[i as usize], pos[j as usize]));
+                        if let Some(l) = inputs.stope_lags {
+                            lags.push(l[e]);
+                        }
+                    }
+                }
+                let cost: Option<Vec<f64>> = inputs
+                    .stope_cost
+                    .map(|c| stopes.iter().map(|&j| c[j as usize]).collect());
+                let rows_ug = ug_rows
+                    .iter()
+                    .map(|r| masked_row(r, tt, |t| t >= u))
+                    .collect::<Result<Vec<_>>>()?;
+                let earliest = vec![u; m];
+                let (sched, mined_t, mined_m) = run_sub_local(
+                    m,
+                    &t_u,
+                    &g_u,
+                    &arcs,
+                    inputs.stope_lags.map(|_| lags.as_slice()),
+                    horizon,
+                    &rows_ug,
+                    &UnitTerms {
+                        cost: cost.as_deref(),
+                        earliest: Some(&earliest),
+                        mine_all: false,
+                    },
+                )?;
+                Ok(TaskOut::Ug {
+                    z,
+                    stopes,
+                    sched: Some(sched),
+                    mined_t,
+                    mined_m,
+                })
             }
-            let cost: Option<Vec<f64>> = inputs
-                .stope_cost
-                .map(|c| stopes.iter().map(|&j| c[j as usize]).collect());
-            let rows_ug = ug_rows
-                .iter()
-                .map(|r| masked_row(r, tt, |t| t >= u))
-                .collect::<Result<Vec<_>>>()?;
-            let earliest = vec![u; m];
-            Some(run_sub(
-                m,
-                &t_u,
-                &g_u,
-                &arcs,
-                inputs.stope_lags.map(|_| lags.as_slice()),
-                horizon,
-                &rows_ug,
-                &UnitTerms {
-                    cost: cost.as_deref(),
-                    earliest: Some(&earliest),
-                    mine_all: false,
-                },
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut op_slots: Vec<Option<(Vec<u32>, StochasticSchedule, Vec<f64>, Vec<f64>)>> =
+        (0..w).map(|_| None).collect();
+    let mut ug_slots: Vec<Option<(Vec<u32>, Option<StochasticSchedule>, Vec<f64>, Vec<f64>)>> =
+        (0..w).map(|_| None).collect();
+    for res in task_results {
+        match res {
+            TaskOut::Op {
                 z,
-                &mut out.ug_mined_tonnes,
-                &mut out.ug_mined_metal,
-            )?)
-        };
+                units,
+                sched,
+                mined_t,
+                mined_m,
+            } => op_slots[z] = Some((units, sched, mined_t, mined_m)),
+            TaskOut::Ug {
+                z,
+                stopes,
+                sched,
+                mined_t,
+                mined_m,
+            } => ug_slots[z] = Some((stopes, sched, mined_t, mined_m)),
+        }
+    }
+
+    let mut out = TransitionStudy {
+        num_candidates: w,
+        num_scenarios: s,
+        num_stopes: v,
+        attribute_names: names,
+        probabilities: Vec::new(),
+        transition_period: inputs.transition_period.to_vec(),
+        transition_capital: inputs.transition_capital.to_vec(),
+        op_value: Vec::with_capacity(w),
+        ug_value: Vec::with_capacity(w),
+        expected_npv: Vec::with_capacity(w),
+        npv_by_scenario: vec![0.0; w * s],
+        best: 0,
+        stope_status: status,
+        op_units: Vec::with_capacity(w),
+        ug_units: Vec::with_capacity(w),
+        op_schedules: Vec::with_capacity(w),
+        ug_schedules: Vec::with_capacity(w),
+        total_tonnes,
+        pit_tonnes,
+        pillar_tonnes,
+        stope_tonnes,
+        other_tonnes,
+        total_metal,
+        pit_metal,
+        pillar_metal,
+        stope_metal,
+        other_metal,
+        op_mined_tonnes: vec![0.0; w * s],
+        ug_mined_tonnes: vec![0.0; w * s],
+        op_mined_metal: vec![0.0; w * q * s],
+        ug_mined_metal: vec![0.0; w * q * s],
+    };
+
+    for z in 0..w {
+        let (units, op, op_t, op_m) = op_slots[z].take().expect("op task present");
+        let (stopes, ug, ug_t, ug_m) = ug_slots[z].take().expect("ug task present");
+        out.op_mined_tonnes[z * s..(z + 1) * s].copy_from_slice(&op_t);
+        out.ug_mined_tonnes[z * s..(z + 1) * s].copy_from_slice(&ug_t);
+        out.op_mined_metal[z * q * s..(z + 1) * q * s].copy_from_slice(&op_m);
+        out.ug_mined_metal[z * q * s..(z + 1) * q * s].copy_from_slice(&ug_m);
 
         let capital = inputs.transition_capital[z];
         let ug_value = ug.as_ref().map_or(0.0, |g| g.objective);

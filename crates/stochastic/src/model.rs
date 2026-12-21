@@ -1,15 +1,19 @@
 //! Target rows, the CVaR configuration, and the per-scenario evaluation of each unit.
 
 use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
 
 use mineplanning_core::NeumaierSum;
 use minescheduling_core::economics::{check_destinations, tie_order};
 use minescheduling_core::error::{check_finite, check_nonneg, check_pos, invalid};
 use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError, impl_json};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::stockpile::Pile;
-use crate::store::{RealizationChunkView, RoutedView};
+use crate::store::{ChunkedRealizationSource, RealizationChunkView, RoutedView, stream};
+
+pub(crate) const NONE: usize = usize::MAX;
 
 /// What a target row measures in each period and scenario.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +298,171 @@ pub(crate) enum Measure {
     Attr(usize, Option<usize>),
 }
 
+/// Precomputed branchless parameters for a destination's undiscounted value per tonne,
+/// matching `DestinationRule::value` to 0 ULP.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DestAffine {
+    pub attr: usize,
+    pub recovery: f64,
+    pub net_price: f64,
+    pub proc_cost: f64,
+    pub mining_cost: f64,
+    pub intercept: f64,
+    pub processing: bool,
+}
+
+impl DestAffine {
+    #[inline]
+    pub fn from_rule(d: &DestinationRule, attr: Option<usize>) -> Self {
+        if d.kind.is_processing() {
+            Self {
+                attr: attr.unwrap_or(NONE),
+                recovery: d.recovery,
+                net_price: d.net_price,
+                proc_cost: d.processing_cost_per_t,
+                mining_cost: d.mining_cost_per_t,
+                intercept: -d.processing_cost_per_t - d.mining_cost_per_t,
+                processing: true,
+            }
+        } else {
+            Self {
+                attr: NONE,
+                recovery: 0.0,
+                net_price: 0.0,
+                proc_cost: d.processing_cost_per_t,
+                mining_cost: d.mining_cost_per_t,
+                intercept: -(d.mining_cost_per_t + d.processing_cost_per_t),
+                processing: false,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn value(self, tonnes: f64, grade: f64) -> f64 {
+        if tonnes == 0.0 {
+            0.0
+        } else if self.attr != NONE {
+            tonnes * (grade * self.recovery * self.net_price - self.proc_cost - self.mining_cost)
+        } else {
+            tonnes * self.intercept
+        }
+    }
+}
+
+/// Flat lookup table replacing `BTreeMap<i32, Vec<bool>>` in hot per-scenario loops.
+/// Uses a `u64` bitmask whenever `D <= 64`, with a direct table for dense codes (`0..=4096`)
+/// and a sorted slice fallback for sparse codes.
+pub(crate) enum DomainLut {
+    Empty,
+    Dense64 { table: Vec<u64>, all: u64 },
+    Sparse64 { entries: Vec<(i32, u64)>, all: u64 },
+    Wide { entries: Vec<(i32, Vec<bool>)> },
+}
+
+impl DomainLut {
+    pub fn build(allowed: &BTreeMap<i32, Vec<bool>>, nd: usize) -> Self {
+        if allowed.is_empty() {
+            return Self::Empty;
+        }
+        if nd <= 64 {
+            let all = if nd == 64 { u64::MAX } else { (1u64 << nd) - 1 };
+            let to_mask = |v: &[bool]| -> u64 {
+                let mut m = 0u64;
+                for (d, &ok) in v.iter().enumerate() {
+                    if ok {
+                        m |= 1u64 << d;
+                    }
+                }
+                m
+            };
+            let min_code = *allowed.keys().next().unwrap();
+            let max_code = *allowed.keys().next_back().unwrap();
+            if min_code >= 0 && max_code <= 4096 {
+                let mut table = vec![all; max_code as usize + 1];
+                for (&code, v) in allowed {
+                    table[code as usize] = to_mask(v);
+                }
+                Self::Dense64 { table, all }
+            } else {
+                let entries = allowed
+                    .iter()
+                    .map(|(&code, v)| (code, to_mask(v)))
+                    .collect();
+                Self::Sparse64 { entries, all }
+            }
+        } else {
+            let entries = allowed.iter().map(|(&code, v)| (code, v.clone())).collect();
+            Self::Wide { entries }
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline(always)]
+    pub fn all_mask(&self, nd: usize) -> u64 {
+        if nd >= 64 { u64::MAX } else { (1u64 << nd) - 1 }
+    }
+
+    /// Returns the `u64` allowed-destination bitmask for `code`. Only valid when `nd <= 64`.
+    #[inline(always)]
+    pub fn mask_u64(&self, code: i32, all: u64) -> u64 {
+        match self {
+            Self::Empty => all,
+            Self::Dense64 { table, all } => {
+                if (code as u32) < table.len() as u32 {
+                    table[code as usize]
+                } else {
+                    *all
+                }
+            }
+            Self::Sparse64 { entries, all } => match entries.binary_search_by_key(&code, |e| e.0) {
+                Ok(i) => entries[i].1,
+                Err(_) => *all,
+            },
+            Self::Wide { .. } => unreachable!("mask_u64 requires nd <= 64"),
+        }
+    }
+
+    #[inline]
+    pub fn wide_mask(&self, code: i32) -> Option<&[bool]> {
+        match self {
+            Self::Wide { entries } => entries
+                .binary_search_by_key(&code, |e| e.0)
+                .ok()
+                .map(|i| entries[i].1.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// True iff `code` allows every destination listed in `dests` (`dests_mask` for `nd <= 64`).
+    #[inline(always)]
+    pub fn allows_all(&self, code: i32, nd: usize, dests_mask: u64, dests: &[usize]) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Dense64 { .. } | Self::Sparse64 { .. } => {
+                let m = self.mask_u64(code, self.all_mask(nd));
+                (m & dests_mask) == dests_mask
+            }
+            Self::Wide { .. } => self
+                .wide_mask(code)
+                .is_none_or(|m| dests.iter().all(|&d| m[d])),
+        }
+    }
+}
+
+/// Controls whether `Model::unit` computes `first_stage_dest()` when `stage != FirstStage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkMode {
+    /// Scheduling passes (`prepare`, `bz`, `search`, `exact`, `relaxation`): skip
+    /// `first_stage_dest()` whenever `stage != FirstStage`.
+    Schedule,
+    /// Report pass: compute `first_stage_dest()` for `first_stage_value` and VRI.
+    Report,
+}
+
 /// The compiled problem: destinations, rows, probabilities, discounting, and the layout of the
 /// per-unit coefficient records.
 pub(crate) struct Model {
@@ -301,19 +470,32 @@ pub(crate) struct Model {
     pub s: usize,
     pub tt: usize,
     pub nr: usize,
+    /// Number of `Measure::Grade` target rows (`R_grade`).
+    pub ng: usize,
+    /// Compact grade-row slot `0..ng` for row `r`, or `NONE` for non-grade rows.
+    pub grade_slot: Vec<usize>,
+    /// Row index `r` for each compact grade slot `0..ng`.
+    pub grade_rows: Vec<usize>,
     pub probs: Vec<f64>,
+    pub uniform_probs: bool,
     pub df: Vec<f64>,
     pub rf: Vec<f64>,
     pub dests: Vec<DestinationRule>,
     /// Destinations in tie-break order: waste first, then the list order.
     pub order: Vec<usize>,
     pub dest_attr: Vec<Option<usize>>,
+    /// Precomputed affine FMA constants per destination index `d`.
+    pub dest_affine: Vec<DestAffine>,
+    /// `(d, DestAffine)` in tie-break `order` for sequential cache-local routing.
+    pub ordered_dests: Vec<(usize, DestAffine)>,
     pub allowed: BTreeMap<i32, Vec<bool>>,
+    pub domain_lut: DomainLut,
     pub stage: DestinationStage,
     pub row_names: Vec<String>,
     pub measure: Vec<Measure>,
     /// A smooth row measures `q_t - q_{t-1}`, with zero bounds from the second period on.
     pub smooth: Vec<bool>,
+    pub has_smooth: bool,
     /// Indexed `r * T + t`. The upper side is `A - gu B <= uc`, the lower `A - gl B >= lc`.
     pub has_up: Vec<bool>,
     pub gu: Vec<f64>,
@@ -342,34 +524,186 @@ pub(crate) struct Model {
     pub mine_all: bool,
 }
 
-/// Offsets of a unit's coefficient record (`K` floats).
+/// Offsets of a unit's compact coefficient record (`K` floats).
+///
+/// The leading `M = (1 + nr + ng) * s` floats hold `[v | a | b_grade]` contiguously, so
+/// `bz::aggregate`, `bz::price`, `search`, and `CompactCache` share the exact same prefix.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
     pub s: usize,
     pub nr: usize,
+    pub ng: usize,
 }
 
 impl Layout {
-    pub fn k(&self) -> usize {
-        3 * self.s + 2 * self.nr * self.s + 3
+    /// Width of the compact `[v | a | b_grade]` prefix.
+    #[inline(always)]
+    pub fn m(&self) -> usize {
+        (1 + self.nr + self.ng) * self.s
     }
+    #[inline(always)]
+    pub fn k(&self) -> usize {
+        (3 + self.nr + self.ng) * self.s + 3
+    }
+    #[inline(always)]
     pub fn v(&self) -> usize {
         0
     }
-    pub fn ton(&self) -> usize {
-        self.s
-    }
-    pub fn met(&self) -> usize {
-        2 * self.s
-    }
+    #[inline(always)]
     pub fn a(&self, r: usize) -> usize {
-        3 * self.s + r * self.s
+        self.s + r * self.s
     }
-    pub fn b(&self, r: usize) -> usize {
-        3 * self.s + self.nr * self.s + r * self.s
+    #[inline(always)]
+    pub fn b_grade(&self, g: usize) -> usize {
+        (1 + self.nr + g) * self.s
+    }
+    #[inline(always)]
+    pub fn ton(&self) -> usize {
+        (1 + self.nr + self.ng) * self.s
+    }
+    #[inline(always)]
+    pub fn met(&self) -> usize {
+        (2 + self.nr + self.ng) * self.s
     }
     /// Expected value at the scheduling stage, then with recourse, then first-stage.
+    #[inline(always)]
     pub fn ev(&self) -> usize {
-        3 * self.s + 2 * self.nr * self.s
+        (3 + self.nr + self.ng) * self.s
+    }
+}
+
+/// Parallel first-touch resize without single-threaded zeroing on reuse.
+/// On growth, only newly exposed capacity is initialized in parallel across Rayon threads;
+/// on shrink or equal length, simply truncates in O(1).
+pub(crate) fn resize_par_fast<T: Copy + Send + Sync>(buf: &mut Vec<T>, new_len: usize, fill: T) {
+    let cur = buf.len();
+    if new_len <= cur {
+        buf.truncate(new_len);
+        return;
+    }
+    buf.reserve(new_len - cur);
+    let extra = new_len - cur;
+    let spare = &mut buf.spare_capacity_mut()[..extra];
+    if extra >= 16_384 {
+        spare.par_chunks_mut(4096).for_each(|chunk| {
+            chunk.fill(MaybeUninit::new(fill));
+        });
+    } else {
+        spare.fill(MaybeUninit::new(fill));
+    }
+    // SAFETY: Every element in `spare[..extra]` was initialized above.
+    unsafe {
+        buf.set_len(new_len);
+    }
+}
+
+/// Optional budget-respecting in-memory cache of compact unit records `[v | a | b_grade]`
+/// (stride `M = (1 + R + R_grade) * S` per unit) for `bz::solve`, rounding, and `search::improve`.
+pub(crate) struct CompactCache {
+    /// Length `N * M`, row `u` is `&data[u * m_stride..(u + 1) * m_stride]`.
+    pub data: Vec<f64>,
+    pub m_stride: usize,
+    /// Optional per-unit tonnes (`N * S`) and stockpile bin index (`N * S`, `u32::MAX` for none)
+    /// held only during `bz::solve` when stockpiles are enabled.
+    pub ton: Vec<f64>,
+    pub bins: Vec<u32>,
+}
+
+impl CompactCache {
+    /// Builds the compact cache in one streaming pass if its footprint fits safely inside
+    /// `max_memory_bytes` (`<= 25%` of budget when set, or `<= 256 MiB` when `None`).
+    /// Returns `Ok(None)` seamlessly when over budget so callers fall back to streaming.
+    pub fn try_build(
+        m: &Model,
+        src: &dyn ChunkedRealizationSource,
+        chunk_units: usize,
+        max_memory_bytes: Option<u64>,
+        with_piles: bool,
+    ) -> Result<Option<Self>> {
+        let lay = m.layout();
+        let m_stride = lay.m();
+        let data_elems = match m.n.checked_mul(m_stride) {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        let data_bytes = match (data_elems as u64).checked_mul(8) {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        let pile_elems = if with_piles {
+            match m.n.checked_mul(m.s) {
+                Some(x) => x,
+                None => return Ok(None),
+            }
+        } else {
+            0
+        };
+        let pile_bytes = match (pile_elems as u64).checked_mul(12) {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        let total_bytes = match data_bytes.checked_add(pile_bytes) {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        let limit = match max_memory_bytes {
+            Some(b) => b / 4,
+            None => 256 * 1024 * 1024,
+        };
+        if total_bytes > limit {
+            return Ok(None);
+        }
+        let mut data = Vec::new();
+        resize_par_fast(&mut data, data_elems, 0.0);
+        let mut ton = Vec::new();
+        let mut bins = Vec::new();
+        if with_piles {
+            resize_par_fast(&mut ton, pile_elems, 0.0);
+            resize_par_fast(&mut bins, pile_elems, u32::MAX);
+        }
+        let s = m.s;
+        stream(src, chunk_units, &mut |view| {
+            let first = view.first_unit;
+            let count = view.num_units;
+            let data_slice = &mut data[first * m_stride..(first + count) * m_stride];
+            if with_piles {
+                let ton_slice = &mut ton[first * s..(first + count) * s];
+                let bin_slice = &mut bins[first * s..(first + count) * s];
+                data_slice
+                    .par_chunks_exact_mut(m_stride)
+                    .zip(ton_slice.par_chunks_exact_mut(s))
+                    .zip(bin_slice.par_chunks_exact_mut(s))
+                    .enumerate()
+                    .for_each(|(u, ((out, out_ton), out_bin))| {
+                        m.unit_compact(&view, u, out, Some((out_ton, out_bin)));
+                    });
+            } else {
+                data_slice
+                    .par_chunks_exact_mut(m_stride)
+                    .enumerate()
+                    .for_each(|(u, out)| {
+                        m.unit_compact(&view, u, out, None);
+                    });
+            }
+            Ok(())
+        })?;
+        Ok(Some(Self {
+            data,
+            m_stride,
+            ton,
+            bins,
+        }))
+    }
+
+    /// Drops the stockpile-only `ton` and `bins` arrays after `bz::solve`.
+    pub fn drop_piles(&mut self) {
+        self.ton = Vec::new();
+        self.bins = Vec::new();
+    }
+
+    #[inline(always)]
+    pub fn row(&self, u: usize) -> &[f64] {
+        &self.data[u * self.m_stride..(u + 1) * self.m_stride]
     }
 }
 
@@ -518,22 +852,50 @@ impl Model {
             None => (0.0, 1.0, vec![None; tt]),
         };
         let cvar_rows = cvar.is_some() && (lambda > 0.0 || floor.iter().any(Option::is_some));
+        let mut grade_slot = vec![NONE; nr];
+        let mut grade_rows = Vec::new();
+        for (r, m) in measure.iter().enumerate() {
+            if matches!(m, Measure::Grade(..)) {
+                grade_slot[r] = grade_rows.len();
+                grade_rows.push(r);
+            }
+        }
+        let ng = grade_rows.len();
+        let dest_affine: Vec<DestAffine> = dests
+            .iter()
+            .zip(&dest_attr)
+            .map(|(d, &a)| DestAffine::from_rule(d, a))
+            .collect();
+        let ordered_dests: Vec<(usize, DestAffine)> =
+            order.iter().map(|&d| (d, dest_affine[d])).collect();
+        let domain_lut = DomainLut::build(&allowed, dests.len());
+        let uniform_probs = s > 0 && probs[0] > 0.0 && probs.iter().all(|&p| p == probs[0]);
+        let smooth: Vec<bool> = rows.iter().map(|r| r.smooth).collect();
+        let has_smooth = smooth.contains(&true);
         Ok(Self {
             n,
             s,
             tt,
             nr,
+            ng,
+            grade_slot,
+            grade_rows,
             probs,
+            uniform_probs,
             df: horizon.economic_df.clone(),
             rf: horizon.risk_df.clone(),
             dests: dests.to_vec(),
             order,
             dest_attr,
+            dest_affine,
+            ordered_dests,
             allowed,
+            domain_lut,
             stage,
             row_names,
             measure,
-            smooth: rows.iter().map(|r| r.smooth).collect(),
+            smooth,
+            has_smooth,
             has_up,
             gu,
             uc,
@@ -556,33 +918,106 @@ impl Model {
         })
     }
 
+    #[inline(always)]
     pub fn layout(&self) -> Layout {
         Layout {
             s: self.s,
             nr: self.nr,
+            ng: self.ng,
         }
     }
 
-    pub(crate) fn mask<'a>(
-        &'a self,
+    #[inline(always)]
+    fn value_affine(
+        &self,
+        aff: DestAffine,
         view: &RealizationChunkView<'_>,
         idx: usize,
-    ) -> Option<&'a [bool]> {
-        let code = view.domains?[idx];
-        self.allowed.get(&code).map(Vec::as_slice)
-    }
-
-    fn value(&self, d: usize, view: &RealizationChunkView<'_>, idx: usize, tonnes: f64) -> f64 {
+        tonnes: f64,
+    ) -> f64 {
         if tonnes == 0.0 {
             return 0.0;
         }
-        let g = self.dest_attr[d].map_or(0.0, |a| view.attributes[a][idx]);
-        self.dests[d].value(tonnes, g)
+        if aff.attr != NONE {
+            tonnes
+                * (view.attributes[aff.attr][idx] * aff.recovery * aff.net_price
+                    - aff.proc_cost
+                    - aff.mining_cost)
+        } else {
+            tonnes * aff.intercept
+        }
     }
 
-    /// Checks one chunk sequentially so the first bad value, in unit then scenario order,
-    /// is the one reported.
+    #[inline]
+    fn has_any_first_stage_dest(&self, view: &RealizationChunkView<'_>, u: usize) -> bool {
+        let Some(domains) = view.domains else {
+            return true;
+        };
+        if self.domain_lut.is_empty() {
+            return true;
+        }
+        let s = self.s;
+        let nd = self.dests.len();
+        if nd <= 64 {
+            let all = self.domain_lut.all_mask(nd);
+            let mut common = all;
+            for sc in 0..s {
+                common &= self.domain_lut.mask_u64(domains[u * s + sc], all);
+                if common == 0 {
+                    return false;
+                }
+            }
+            true
+        } else {
+            self.order.iter().any(|&d| {
+                !(0..s).any(|sc| {
+                    self.domain_lut
+                        .wide_mask(domains[u * s + sc])
+                        .is_some_and(|m| !m[d])
+                })
+            })
+        }
+    }
+
+    /// Checks one chunk in parallel across units, reducing to the lexicographically smallest
+    /// failing `(u, sc, sub)` index so the exact first bad value in unit then scenario order
+    /// is reported with zero `format!()` allocations on valid data.
     pub fn validate_chunk(&self, view: &RealizationChunkView<'_>, names: &[String]) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Bad {
+            Tonnes(f64),
+            Attr(usize, f64),
+            Domain(i32),
+            NoFirstStage,
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn format_bad(
+            first_unit: usize,
+            u: usize,
+            sc: usize,
+            bad: Bad,
+            names: &[String],
+        ) -> SchedulingError {
+            let unit = first_unit + u;
+            match bad {
+                Bad::Tonnes(val) => invalid(format!(
+                    "tonnes of unit {unit} in scenario {sc} must be finite and >= 0; got {val}"
+                )),
+                Bad::Attr(a, val) => invalid(format!(
+                    "attribute {:?} of unit {unit} in scenario {sc} must be finite and >= 0; got {val}",
+                    names[a]
+                )),
+                Bad::Domain(code) => invalid(format!(
+                    "domain code of unit {unit} in scenario {sc} is {code}; codes are >= 0, or -1 for missing"
+                )),
+                Bad::NoFirstStage => invalid(format!(
+                    "unit {unit} has no destination its domains allow in every scenario, which a first-stage destination needs"
+                )),
+            }
+        }
+
         let s = self.s;
         if let Some(r) = &view.routed {
             if self.stage != DestinationStage::Recourse
@@ -603,10 +1038,10 @@ impl Model {
                     view.first_unit
                 )));
             }
-            let bad = |v: &&f64| !(v.is_finite() && **v >= 0.0);
-            if r.tonnes.iter().any(|v| bad(&v))
-                || r.metal.iter().any(|v| bad(&v))
-                || r.value.iter().any(|v| !v.is_finite())
+            let bad_nonneg = |v: &f64| !(*v >= 0.0 && v.is_finite());
+            if r.tonnes.par_iter().any(bad_nonneg)
+                || r.metal.par_iter().any(bad_nonneg)
+                || r.value.par_iter().any(|v| !v.is_finite())
             {
                 return Err(invalid(format!(
                     "the routed chunk at unit {} holds a negative or non-finite tonnage, attribute mass, or value",
@@ -614,35 +1049,54 @@ impl Model {
                 )));
             }
         }
-        for u in 0..view.num_units {
-            let unit = view.first_unit + u;
+
+        let na = names.len();
+        let check_fs = self.stage != DestinationStage::Recourse
+            && !self.domain_lut.is_empty()
+            && view.domains.is_some();
+        let per_scenario_tonnes = view.tonnes.len() != view.num_units;
+
+        let check_unit = |u: usize| -> Option<((usize, usize, usize), Bad)> {
+            let base = u * s;
             for sc in 0..s {
-                let idx = u * s + sc;
-                check_nonneg(
-                    view.tonnes(u, sc),
-                    &format!("tonnes of unit {unit} in scenario {sc}"),
-                )?;
-                for (a, name) in names.iter().enumerate() {
-                    check_nonneg(
-                        view.attributes[a][idx],
-                        &format!("attribute {name:?} of unit {unit} in scenario {sc}"),
-                    )?;
+                let idx = base + sc;
+                let t = if per_scenario_tonnes {
+                    view.tonnes[idx]
+                } else {
+                    view.tonnes[u]
+                };
+                if !(t >= 0.0 && t.is_finite()) {
+                    return Some(((u, sc, 0), Bad::Tonnes(t)));
                 }
-                if let Some(d) = view.domains
-                    && d[idx] < -1
-                {
-                    return Err(invalid(format!(
-                        "domain code of unit {unit} in scenario {sc} is {}; codes are >= 0, or -1 for missing",
-                        d[idx]
-                    )));
+                for a in 0..na {
+                    let v = view.attributes[a][idx];
+                    if !(v >= 0.0 && v.is_finite()) {
+                        return Some(((u, sc, 1 + a), Bad::Attr(a, v)));
+                    }
+                }
+                if let Some(d) = view.domains {
+                    let code = d[idx];
+                    if code < -1 {
+                        return Some(((u, sc, 1 + na), Bad::Domain(code)));
+                    }
                 }
             }
-            if self.stage != DestinationStage::Recourse && self.first_stage_dest(view, u).is_none()
-            {
-                return Err(invalid(format!(
-                    "unit {unit} has no destination its domains allow in every scenario, which a first-stage destination needs"
-                )));
+            if check_fs && !self.has_any_first_stage_dest(view, u) {
+                return Some(((u, s, 0), Bad::NoFirstStage));
             }
+            None
+        };
+
+        let first_err = if view.num_units * s >= 512 {
+            (0..view.num_units)
+                .into_par_iter()
+                .filter_map(check_unit)
+                .reduce_with(|a, b| if a.0 <= b.0 { a } else { b })
+        } else {
+            (0..view.num_units).find_map(check_unit)
+        };
+        if let Some(((u, sc, _), bad)) = first_err {
+            return Err(format_bad(view.first_unit, u, sc, bad, names));
         }
         Ok(())
     }
@@ -650,15 +1104,44 @@ impl Model {
     /// Best destination in expectation among those every scenario allows, with its value.
     fn first_stage_dest(&self, view: &RealizationChunkView<'_>, u: usize) -> Option<(usize, f64)> {
         let s = self.s;
+        let nd = self.dests.len();
+        let domains = view.domains;
+        let use_lut64 = !self.domain_lut.is_empty() && domains.is_some() && nd <= 64;
+        let common_mask = if use_lut64 {
+            let doms = domains.unwrap();
+            let all = self.domain_lut.all_mask(nd);
+            let mut m = all;
+            for sc in 0..s {
+                m &= self.domain_lut.mask_u64(doms[u * s + sc], all);
+                if m == 0 {
+                    return None;
+                }
+            }
+            m
+        } else {
+            u64::MAX
+        };
+        let use_wide = !self.domain_lut.is_empty() && domains.is_some() && nd > 64;
         let mut best: Option<(usize, f64)> = None;
-        for &d in &self.order {
-            if (0..s).any(|sc| self.mask(view, u * s + sc).is_some_and(|m| !m[d])) {
-                continue;
+        for &(d, aff) in &self.ordered_dests {
+            if use_lut64 {
+                if (common_mask & (1u64 << d)) == 0 {
+                    continue;
+                }
+            } else if use_wide {
+                let doms = domains.unwrap();
+                if (0..s).any(|sc| {
+                    self.domain_lut
+                        .wide_mask(doms[u * s + sc])
+                        .is_some_and(|m| !m[d])
+                }) {
+                    continue;
+                }
             }
             let mut ev = NeumaierSum::new();
             for sc in 0..s {
                 let idx = u * s + sc;
-                ev.add(self.probs[sc] * self.value(d, view, idx, view.tonnes(u, sc)));
+                ev.add(self.probs[sc] * self.value_affine(aff, view, idx, view.tonnes(u, sc)));
             }
             let ev = ev.total();
             if best.is_none_or(|(_, b)| ev > b) {
@@ -668,7 +1151,8 @@ impl Model {
         best
     }
 
-    /// Writes the `(a, b)` measure slots for scenario `sc` into `out`.
+    /// Writes the compact `(a, b_grade)` measure slots for scenario `sc` into `out`.
+    #[inline(always)]
     fn write_measures(
         &self,
         lay: &Layout,
@@ -680,25 +1164,85 @@ impl Model {
         dest_mass: impl Fn(usize, usize) -> f64,
         all_mass: impl Fn(usize) -> f64,
     ) {
+        let mut g = 0usize;
         for (r, m) in self.measure.iter().enumerate() {
-            let (a, b) = match *m {
-                Measure::Tonnes => (total_t, 0.0),
-                Measure::Dest(d0) => (dest_t(d0), 0.0),
-                Measure::Metal(at) => (proc_mass(at), 0.0),
-                Measure::Grade(d0, at) => (dest_mass(d0, at), dest_t(d0)),
-                Measure::Attr(at, Some(d0)) => (dest_mass(d0, at), 0.0),
-                Measure::Attr(at, None) => (all_mass(at), 0.0),
-            };
-            out[lay.a(r) + sc] = a;
-            out[lay.b(r) + sc] = b;
+            match *m {
+                Measure::Tonnes => {
+                    out[lay.a(r) + sc] = total_t;
+                }
+                Measure::Dest(d0) => {
+                    out[lay.a(r) + sc] = dest_t(d0);
+                }
+                Measure::Metal(at) => {
+                    out[lay.a(r) + sc] = proc_mass(at);
+                }
+                Measure::Grade(d0, at) => {
+                    out[lay.a(r) + sc] = dest_mass(d0, at);
+                    out[lay.b_grade(g) + sc] = dest_t(d0);
+                    g += 1;
+                }
+                Measure::Attr(at, Some(d0)) => {
+                    out[lay.a(r) + sc] = dest_mass(d0, at);
+                }
+                Measure::Attr(at, None) => {
+                    out[lay.a(r) + sc] = all_mass(at);
+                }
+            }
         }
     }
 
+    /// Best recourse destination and its value for local unit `u`, scenario `sc`.
+    #[inline(always)]
+    fn best_recourse(&self, view: &RealizationChunkView<'_>, idx: usize, t: f64) -> (usize, f64) {
+        let mut best = f64::NEG_INFINITY;
+        let mut rec = usize::MAX;
+        let has_domains = !self.domain_lut.is_empty() && view.domains.is_some();
+        if !has_domains {
+            for &(d, aff) in &self.ordered_dests {
+                let v = self.value_affine(aff, view, idx, t);
+                if v > best {
+                    best = v;
+                    rec = d;
+                }
+            }
+        } else if self.dests.len() <= 64 {
+            let code = view.domains.unwrap()[idx];
+            let mask = self
+                .domain_lut
+                .mask_u64(code, self.domain_lut.all_mask(self.dests.len()));
+            for &(d, aff) in &self.ordered_dests {
+                if (mask & (1u64 << d)) == 0 {
+                    continue;
+                }
+                let v = self.value_affine(aff, view, idx, t);
+                if v > best {
+                    best = v;
+                    rec = d;
+                }
+            }
+        } else {
+            let code = view.domains.unwrap()[idx];
+            let mask = self.domain_lut.wide_mask(code);
+            for &(d, aff) in &self.ordered_dests {
+                if mask.is_some_and(|m| !m[d]) {
+                    continue;
+                }
+                let v = self.value_affine(aff, view, idx, t);
+                if v > best {
+                    best = v;
+                    rec = d;
+                }
+            }
+        }
+        (rec, best)
+    }
+
     /// Fills the coefficient record and per-scenario destinations of local unit `u`.
-    pub fn unit(
+    pub fn unit_mode(
         &self,
         view: &RealizationChunkView<'_>,
         u: usize,
+        mode: ChunkMode,
         out: &mut [f64],
         dest: &mut [u32],
     ) {
@@ -707,7 +1251,12 @@ impl Model {
         }
         let s = self.s;
         let lay = self.layout();
-        let fs = self.first_stage_dest(view, u);
+        let need_fs = mode == ChunkMode::Report || self.stage == DestinationStage::FirstStage;
+        let fs = if need_fs {
+            self.first_stage_dest(view, u)
+        } else {
+            None
+        };
         // The unit cost is the same for every destination, so it never changes a routing.
         let cost = self
             .unit_cost
@@ -715,39 +1264,57 @@ impl Model {
             .copied()
             .unwrap_or(0.0);
         let (mut ev, mut ev_rec) = (NeumaierSum::new(), NeumaierSum::new());
+        let first_stage = self.stage == DestinationStage::FirstStage;
+        let fs_d = if first_stage {
+            fs.expect("validated").0
+        } else {
+            0
+        };
+        let fs_aff = if first_stage {
+            self.dest_affine[fs_d]
+        } else {
+            self.dest_affine[0]
+        };
+        let need_ev_rec = mode == ChunkMode::Report;
+        let per_scenario_tonnes = view.tonnes.len() != view.num_units;
         for sc in 0..s {
             let idx = u * s + sc;
-            let t = view.tonnes(u, sc);
-            let mask = self.mask(view, idx);
-            let (mut best, mut rec) = (f64::NEG_INFINITY, usize::MAX);
-            for &d in &self.order {
-                if mask.is_some_and(|m| !m[d]) {
-                    continue;
-                }
-                let v = self.value(d, view, idx, t);
-                if v > best {
-                    best = v;
-                    rec = d;
-                }
-            }
-            ev_rec.add(self.probs[sc] * (best - cost));
-            let d = match self.stage {
-                DestinationStage::FirstStage => fs.expect("validated").0,
-                _ => rec,
-            };
-            let v = if d == rec {
-                best
+            let t = if per_scenario_tonnes {
+                view.tonnes[idx]
             } else {
-                self.value(d, view, idx, t)
-            } - cost;
+                view.tonnes[u]
+            };
+            let (d, v) = if first_stage {
+                if need_ev_rec {
+                    let (rec, best) = self.best_recourse(view, idx, t);
+                    ev_rec.add(self.probs[sc] * (best - cost));
+                    let v = if fs_d == rec {
+                        best
+                    } else {
+                        self.value_affine(fs_aff, view, idx, t)
+                    } - cost;
+                    (fs_d, v)
+                } else {
+                    (fs_d, self.value_affine(fs_aff, view, idx, t) - cost)
+                }
+            } else {
+                let (rec, best) = self.best_recourse(view, idx, t);
+                let v = best - cost;
+                if need_ev_rec {
+                    ev_rec.add(self.probs[sc] * v);
+                }
+                (rec, v)
+            };
             ev.add(self.probs[sc] * v);
             dest[sc] = d as u32;
             out[lay.v() + sc] = v;
             out[lay.ton() + sc] = t;
-            let processing = self.dests[d].kind.is_processing();
-            out[lay.met() + sc] = match self.dest_attr[d] {
-                Some(a) if processing => t * view.attributes[a][idx],
-                _ => 0.0,
+            let aff = self.dest_affine[d];
+            let processing = aff.processing;
+            out[lay.met() + sc] = if processing && aff.attr != NONE {
+                t * view.attributes[aff.attr][idx]
+            } else {
+                0.0
             };
             self.write_measures(
                 &lay,
@@ -772,9 +1339,115 @@ impl Model {
                 |at| t * view.attributes[at][idx],
             );
         }
-        out[lay.ev()] = ev.total();
-        out[lay.ev() + 1] = ev_rec.total();
+        let ev_total = ev.total();
+        out[lay.ev()] = ev_total;
+        out[lay.ev() + 1] = if need_ev_rec {
+            ev_rec.total()
+        } else {
+            ev_total
+        };
         out[lay.ev() + 2] = fs.map_or(f64::NAN, |(_, v)| v - cost);
+    }
+
+    /// Fills ONLY the compact `[v | a | b_grade]` prefix (`M` floats) of local unit `u`, and
+    /// optionally its per-scenario tonnes and stockpile bin indices.
+    pub fn unit_compact(
+        &self,
+        view: &RealizationChunkView<'_>,
+        u: usize,
+        out: &mut [f64],
+        mut pile_out: Option<(&mut [f64], &mut [u32])>,
+    ) {
+        let s = self.s;
+        let lay = self.layout();
+        let cost = self
+            .unit_cost
+            .get(view.first_unit + u)
+            .copied()
+            .unwrap_or(0.0);
+        if let Some(r) = &view.routed {
+            let (nd, na) = (self.dests.len(), self.nq);
+            for sc in 0..s {
+                let k = (u * s + sc) * nd;
+                let ton = &r.tonnes[k..k + nd];
+                let mass = |d: usize, a: usize| r.metal[(k + d) * na + a];
+                let v = r.value[u * s + sc] - cost;
+                let total_t: f64 = ton.iter().sum();
+                out[lay.v() + sc] = v;
+                self.write_measures(
+                    &lay,
+                    sc,
+                    out,
+                    total_t,
+                    |d0| ton[d0],
+                    |at| {
+                        (0..nd)
+                            .filter(|&d| self.dest_affine[d].processing)
+                            .map(|d| mass(d, at))
+                            .sum()
+                    },
+                    mass,
+                    |at| (0..nd).map(|d| mass(d, at)).sum(),
+                );
+            }
+            return;
+        }
+        let first_stage = self.stage == DestinationStage::FirstStage;
+        let fs_d = if first_stage {
+            self.first_stage_dest(view, u).expect("validated").0
+        } else {
+            0
+        };
+        let fs_aff = if first_stage {
+            self.dest_affine[fs_d]
+        } else {
+            self.dest_affine[0]
+        };
+        let per_scenario_tonnes = view.tonnes.len() != view.num_units;
+        for sc in 0..s {
+            let idx = u * s + sc;
+            let t = if per_scenario_tonnes {
+                view.tonnes[idx]
+            } else {
+                view.tonnes[u]
+            };
+            let (d, v) = if first_stage {
+                (fs_d, self.value_affine(fs_aff, view, idx, t) - cost)
+            } else {
+                let (rec, best) = self.best_recourse(view, idx, t);
+                (rec, best - cost)
+            };
+            out[lay.v() + sc] = v;
+            let processing = self.dest_affine[d].processing;
+            self.write_measures(
+                &lay,
+                sc,
+                out,
+                t,
+                |d0| if d == d0 { t } else { 0.0 },
+                |at| {
+                    if processing {
+                        t * view.attributes[at][idx]
+                    } else {
+                        0.0
+                    }
+                },
+                |d0, at| {
+                    if d == d0 {
+                        t * view.attributes[at][idx]
+                    } else {
+                        0.0
+                    }
+                },
+                |at| t * view.attributes[at][idx],
+            );
+            if let Some((ref mut ton_out, ref mut bin_out)) = pile_out {
+                ton_out[sc] = t;
+                bin_out[sc] = self
+                    .bin(view, u, sc)
+                    .map_or(u32::MAX, |(pk, j)| (pk * self.jmax + j) as u32);
+            }
+        }
     }
 
     /// Tonnes and metal (the mass of the destination's metal attribute, 0 at waste) that
@@ -787,9 +1460,11 @@ impl Model {
         d: usize,
     ) -> (f64, f64) {
         let k = (u * self.s + sc) * self.dests.len() + d;
-        let metal = match self.dest_attr[d] {
-            Some(a) if self.dests[d].kind.is_processing() => r.metal[k * self.nq + a],
-            _ => 0.0,
+        let aff = self.dest_affine[d];
+        let metal = if aff.processing && aff.attr != NONE {
+            r.metal[k * self.nq + aff.attr]
+        } else {
+            0.0
         };
         (r.tonnes[k], metal)
     }
@@ -828,7 +1503,7 @@ impl Model {
                 |d0| ton[d0],
                 |at| {
                     (0..nd)
-                        .filter(|&d| self.dests[d].kind.is_processing())
+                        .filter(|&d| self.dest_affine[d].processing)
                         .map(|d| mass(d, at))
                         .sum()
                 },
@@ -843,17 +1518,20 @@ impl Model {
 
     /// Coefficient records and destinations of every unit of a chunk, computed in parallel
     /// over units; each record depends on its unit alone, so the thread count does not matter.
-    pub fn chunk(&self, view: &RealizationChunkView<'_>, coef: &mut Vec<f64>, dest: &mut Vec<u32>) {
-        use rayon::prelude::*;
+    pub fn chunk_mode(
+        &self,
+        view: &RealizationChunkView<'_>,
+        mode: ChunkMode,
+        coef: &mut Vec<f64>,
+        dest: &mut Vec<u32>,
+    ) {
         let k = self.layout().k();
         let s = self.s.max(1);
-        coef.clear();
-        coef.resize(view.num_units * k, 0.0);
-        dest.clear();
-        dest.resize(view.num_units * self.s, 0);
-        coef.par_chunks_mut(k)
-            .zip(dest.par_chunks_mut(s))
+        resize_par_fast(coef, view.num_units * k, 0.0);
+        resize_par_fast(dest, view.num_units * self.s, 0);
+        coef.par_chunks_exact_mut(k)
+            .zip(dest.par_chunks_exact_mut(s))
             .enumerate()
-            .for_each(|(u, (out, d))| self.unit(view, u, out, d));
+            .for_each(|(u, (out, d))| self.unit_mode(view, u, mode, out, d));
     }
 }

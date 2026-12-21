@@ -2,6 +2,7 @@
 
 use minescheduling_core::Result;
 use minescheduling_core::error::{check_len, invalid};
+use rayon::prelude::*;
 
 /// Realizations of a run of consecutive units. Per-scenario arrays are block-major:
 /// the value of local unit `u` in scenario `s` sits at `u * num_scenarios + s`.
@@ -206,8 +207,10 @@ impl ChunkedRealizationSource for ScenarioSubset<'_> {
     ) -> Result<()> {
         let s_in = self.inner.num_scenarios();
         let keep = &self.keep;
+        let k_len = keep.len();
+        let na = self.attribute_names().len();
         let mut tonnes = Vec::new();
-        let mut attrs: Vec<Vec<f64>> = vec![Vec::new(); self.attribute_names().len()];
+        let mut attrs: Vec<Vec<f64>> = vec![Vec::new(); na];
         let mut domains = Vec::new();
         // `stream` checks the lengths of the inner chunks before they are indexed here.
         stream(self.inner, chunk_units, &mut |view| {
@@ -217,29 +220,66 @@ impl ChunkedRealizationSource for ScenarioSubset<'_> {
                 ));
             }
             let n = view.num_units;
-            fn pick<T: Copy>(src: &[T], n: usize, s_in: usize, keep: &[usize], out: &mut Vec<T>) {
-                out.clear();
-                for u in 0..n {
-                    out.extend(keep.iter().map(|&k| src[u * s_in + k]));
+            fn pick<T: Copy + Send + Sync>(
+                src: &[T],
+                n: usize,
+                s_in: usize,
+                keep: &[usize],
+                out: &mut Vec<T>,
+                default_val: T,
+            ) {
+                let k_len = keep.len();
+                let need = n * k_len;
+                if out.len() < need {
+                    out.resize(need, default_val);
+                } else {
+                    out.truncate(need);
+                }
+                if need >= 4096 {
+                    out.par_chunks_exact_mut(k_len)
+                        .enumerate()
+                        .for_each(|(u, dst)| {
+                            let row = &src[u * s_in..];
+                            for (dst_slot, &k) in dst.iter_mut().zip(keep) {
+                                *dst_slot = row[k];
+                            }
+                        });
+                } else {
+                    for (u, dst) in out.chunks_exact_mut(k_len).enumerate() {
+                        let row = &src[u * s_in..];
+                        for (dst_slot, &k) in dst.iter_mut().zip(keep) {
+                            *dst_slot = row[k];
+                        }
+                    }
                 }
             }
             let per_scenario = view.tonnes.len() != n;
             if per_scenario {
-                pick(view.tonnes, n, s_in, keep, &mut tonnes);
+                pick(view.tonnes, n, s_in, keep, &mut tonnes, 0.0);
             }
             for (out, src) in attrs.iter_mut().zip(view.attributes) {
-                pick(src, n, s_in, keep, out);
+                pick(src, n, s_in, keep, out, 0.0);
             }
             if let Some(d) = view.domains {
-                pick(d, n, s_in, keep, &mut domains);
+                pick(d, n, s_in, keep, &mut domains, 0);
             }
-            let slices: Vec<&[f64]> = attrs.iter().map(Vec::as_slice).collect();
+            let mut slices_stack = [&[][..]; 8];
+            let slices_heap: Vec<&[f64]>;
+            let slices: &[&[f64]] = if na <= 8 {
+                for (dst, src) in slices_stack.iter_mut().zip(&attrs) {
+                    *dst = src.as_slice();
+                }
+                &slices_stack[..na]
+            } else {
+                slices_heap = attrs.iter().map(Vec::as_slice).collect();
+                &slices_heap
+            };
             f(RealizationChunkView {
                 first_unit: view.first_unit,
                 num_units: n,
-                num_scenarios: keep.len(),
+                num_scenarios: k_len,
                 tonnes: if per_scenario { &tonnes } else { view.tonnes },
-                attributes: &slices,
+                attributes: slices,
                 domains: view.domains.map(|_| domains.as_slice()),
                 routed: None,
             })

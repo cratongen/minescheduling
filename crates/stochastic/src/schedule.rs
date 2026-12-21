@@ -22,9 +22,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::bz::{self, EtaBox};
-use crate::eval::{Agg, PeriodEval, total};
+use crate::eval::{Agg, EvalScratch, PeriodEval, total};
 use crate::exact;
-use crate::model::{DestinationStage, Measure, Model, PeriodCvar, TargetRow};
+use crate::model::{
+    ChunkMode, CompactCache, DestinationStage, Measure, Model, NONE, PeriodCvar, TargetRow,
+};
 use crate::search::{State, aggregate, improve};
 use crate::stockpile::{self, BinSums, Pile, plan_scenario};
 use crate::store::{ChunkedRealizationSource, ScenarioSubset, stream};
@@ -577,8 +579,10 @@ pub(crate) fn prepare(
     let lay = m.layout();
     let k = lay.k();
     let nr = m.nr;
+    let need_eta = time_expanded && m.cvar_rows;
+    let any_default_edges = m.piles.iter().any(|p| p.default_edges);
 
-    // Pass 1: validation, expected values, expected tonnes, and the cash-flow box of eta.
+    // Pass 1: validation, expected values, expected tonnes, and (when needed) the cash-flow box of eta.
     let mut ev = vec![0.0; n];
     let mut tbar = if time_expanded {
         vec![0.0; n]
@@ -587,8 +591,18 @@ pub(crate) fn prepare(
     };
     let mut vpos = NeumaierSum::new();
     let mut vneg = NeumaierSum::new();
-    let mut dmax_up = vec![0.0; nr * tt];
-    let mut dmax_lo = vec![0.0; nr * tt];
+    let mut dmax_ng_up = if need_eta { vec![0.0; nr] } else { Vec::new() };
+    let mut dmax_ng_lo = if need_eta { vec![0.0; nr] } else { Vec::new() };
+    let mut dmax_up = if need_eta {
+        vec![0.0; nr * tt]
+    } else {
+        Vec::new()
+    };
+    let mut dmax_lo = if need_eta {
+        vec![0.0; nr * tt]
+    } else {
+        Vec::new()
+    };
     // Eligible grades and their weights, probability times tonnes, for default bin edges.
     let mut pooled: Vec<(Vec<f64>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); m.piles.len()];
     {
@@ -596,48 +610,69 @@ pub(crate) fn prepare(
         let mut dest = Vec::new();
         stream(source, chunk, &mut |view| {
             m.validate_chunk(&view, &names)?;
-            m.chunk(&view, &mut coef, &mut dest);
-            for u in 0..view.num_units {
-                if time_expanded {
-                    let mut acc = NeumaierSum::new();
-                    for sc in 0..s {
-                        acc.add(m.probs[sc] * view.tonnes(u, sc));
-                    }
-                    tbar[view.first_unit + u] = acc.total();
-                }
-                for (k, p) in m.piles.iter().enumerate() {
-                    if !p.default_edges {
-                        continue;
-                    }
-                    for sc in 0..s {
-                        if m.eligible(k, &view, u, sc) {
-                            pooled[k].0.push(view.attributes[p.q][u * s + sc]);
-                            pooled[k].1.push(m.probs[sc] * view.tonnes(u, sc));
+            m.chunk_mode(&view, ChunkMode::Schedule, &mut coef, &mut dest);
+            let nu = view.num_units;
+            let first = view.first_unit;
+            if time_expanded {
+                tbar[first..first + nu]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(u, slot)| {
+                        let mut acc = NeumaierSum::new();
+                        for sc in 0..s {
+                            acc.add(m.probs[sc] * view.tonnes(u, sc));
+                        }
+                        *slot = acc.total();
+                    });
+            }
+            for u in 0..nu {
+                if any_default_edges {
+                    for (pk, p) in m.piles.iter().enumerate() {
+                        if !p.default_edges {
+                            continue;
+                        }
+                        for sc in 0..s {
+                            if m.eligible(pk, &view, u, sc) {
+                                pooled[pk].0.push(view.attributes[p.q][u * s + sc]);
+                                pooled[pk].1.push(m.probs[sc] * view.tonnes(u, sc));
+                            }
                         }
                     }
                 }
                 let rec = &coef[u * k..(u + 1) * k];
-                ev[view.first_unit + u] = rec[lay.ev()];
-                let v = &rec[lay.v()..lay.v() + s];
-                vpos.add(v.iter().fold(0.0f64, |a, &x| a.max(x)));
-                vneg.add(v.iter().fold(0.0f64, |a, &x| a.min(x)));
-                for r in 0..nr {
-                    for t in 0..tt {
-                        let q = r * tt + t;
-                        let (mut up, mut lo) = (0.0f64, 0.0f64);
-                        for sc in 0..s {
-                            let (a, b) = (rec[lay.a(r) + sc], rec[lay.b(r) + sc]);
-                            if m.smooth[r] {
-                                // a >= 0, so a unit moves the change between periods by at most a.
-                                up = up.max(a);
-                                lo = lo.max(a);
-                            } else {
-                                up = up.max(a - m.gu[q] * b);
-                                lo = lo.max(-(a - m.gl[q] * b));
+                ev[first + u] = rec[lay.ev()];
+                if need_eta {
+                    let v = &rec[lay.v()..lay.v() + s];
+                    vpos.add(v.iter().fold(0.0f64, |a, &x| a.max(x)));
+                    vneg.add(v.iter().fold(0.0f64, |a, &x| a.min(x)));
+                    for r in 0..nr {
+                        let gs = m.grade_slot[r];
+                        let a_row = &rec[lay.a(r)..lay.a(r) + s];
+                        if gs == NONE {
+                            // Non-grade row: gu = gl = 0 for every period, hoist outside `t`.
+                            let mut max_a = 0.0f64;
+                            let mut min_a = 0.0f64;
+                            for &av in a_row {
+                                max_a = max_a.max(av);
+                                min_a = min_a.min(av);
+                            }
+                            dmax_ng_up[r] += max_a;
+                            dmax_ng_lo[r] += if m.smooth[r] { max_a } else { -min_a };
+                        } else {
+                            let b_row = &rec[lay.b_grade(gs)..lay.b_grade(gs) + s];
+                            for t in 0..tt {
+                                let q = r * tt + t;
+                                let (gu, gl) = (m.gu[q], m.gl[q]);
+                                let (mut up, mut lo) = (0.0f64, 0.0f64);
+                                for sc in 0..s {
+                                    let (a, b) = (a_row[sc], b_row[sc]);
+                                    up = up.max(a - gu * b);
+                                    lo = lo.max(gl * b - a);
+                                }
+                                dmax_up[q] += up;
+                                dmax_lo[q] += lo;
                             }
                         }
-                        dmax_up[q] += up;
-                        dmax_lo[q] += lo;
                     }
                 }
             }
@@ -651,19 +686,27 @@ pub(crate) fn prepare(
     }
     m.jmax = m.piles.iter().map(Pile::bins).max().unwrap_or(0);
     let resolved_penalties = resolve_penalties(&mut m, rows, &ev)?;
-    let (vpos, vneg) = (vpos.total(), vneg.total());
     let mut eta = EtaBox {
         lo: vec![0.0; tt],
         hi: vec![0.0; tt],
     };
-    for t in 0..tt {
-        let mut pen = 0.0;
+    if need_eta {
         for r in 0..nr {
-            let q = r * tt + t;
-            pen += m.c_plus[r] * dmax_up[q] + m.c_minus[r] * (m.lc[q] + dmax_lo[q]);
+            if m.grade_slot[r] == NONE {
+                dmax_up[r * tt..(r + 1) * tt].fill(dmax_ng_up[r]);
+                dmax_lo[r * tt..(r + 1) * tt].fill(dmax_ng_lo[r]);
+            }
         }
-        eta.hi[t] = m.df[t] * vpos + 1.0;
-        eta.lo[t] = m.df[t] * vneg - m.rf[t] * pen - 1.0;
+        let (vpos, vneg) = (vpos.total(), vneg.total());
+        for t in 0..tt {
+            let mut pen = 0.0;
+            for r in 0..nr {
+                let q = r * tt + t;
+                pen += m.c_plus[r] * dmax_up[q] + m.c_minus[r] * (m.lc[q] + dmax_lo[q]);
+            }
+            eta.hi[t] = m.df[t] * vpos + 1.0;
+            eta.lo[t] = m.df[t] * vneg - m.rf[t] * pen - 1.0;
+        }
     }
 
     let mut p = Problem::new(
@@ -918,6 +961,8 @@ pub(crate) fn schedule_with(
         stockpile::widen_eta(&m, &rel, &mut eta.lo, &mut eta.hi);
         Some(rel)
     };
+    let mut cache =
+        CompactCache::try_build(&m, source, chunk, settings.max_memory_bytes, rel.is_some())?;
     probe::emit("prepare", &[("seconds", clock.elapsed().as_secs_f64())]);
     let te = TimeExpandedGraph::build(&p)?;
     let clock = Instant::now();
@@ -931,7 +976,11 @@ pub(crate) fn schedule_with(
         &settings.bz,
         settings.max_memory_bytes,
         rel.as_ref(),
+        cache.as_ref(),
     )?;
+    if let Some(c) = cache.as_mut() {
+        c.drop_piles();
+    }
     drop(rel);
     drop(te);
     probe::emit("bz", &[("seconds", clock.elapsed().as_secs_f64())]);
@@ -949,10 +998,15 @@ pub(crate) fn schedule_with(
     // TopoSort rounding against the exact objective: per-unit thresholds, and the units in
     // order of LP expected extraction time filled into the LP's expected period tonnage.
     // Cone orders dig what pays most, in expected value, per share of the LP's tonnage.
+    let lp_tonnage = period_tonnage(&y, tt, &tbar);
+    let mut cum_lp_tonnage = lp_tonnage.clone();
+    for t in 1..tt {
+        cum_lp_tonnage[t] += cum_lp_tonnage[t - 1];
+    }
     p.value = ev;
     p.rows = vec![SideRow {
         name: "lp_tonnage".into(),
-        upper: period_tonnage(&y, tt, &tbar),
+        upper: lp_tonnage,
         lower: vec![0.0; tt],
         q: tbar.clone(),
     }];
@@ -964,23 +1018,41 @@ pub(crate) fn schedule_with(
     let fills = |orders: &[Vec<u32>], beta: f64| -> Vec<Vec<i32>> {
         orders
             .par_iter()
-            .map(|order| fill_expected_tonnage(&p, &y, tt, &tbar, order, beta))
+            .map(|order| fill_expected_tonnage(&p, &y, tt, &tbar, &cum_lp_tonnage, order, beta))
             .filter(|fill| p.precedence_feasible(fill))
             .collect()
     };
-    let mut best: Option<(State, f64)> = None;
+    // Batch all alpha_points candidates into ONE streaming/cached `aggregate` pass.
+    let mut all_cands: Vec<(f64, Vec<i32>)> = Vec::new();
     let mut last = None;
     for &beta in &settings.alpha_points {
-        let mut rounded = vec![threshold_round(&p, &y, beta)];
+        all_cands.push((beta, threshold_round(&p, &y, beta)));
         // The sets mined at the thresholds are nested: the same count is the same set.
         let mined = (0..n).filter(|&i| y[i * tt + tt - 1] >= beta).count();
         if last.replace(mined) != Some(mined) {
-            rounded.extend(fills(&orders, beta));
+            for fill in fills(&orders, beta) {
+                all_cands.push((beta, fill));
+            }
         }
-        let refs: Vec<&[i32]> = rounded.iter().map(Vec::as_slice).collect();
-        let aggs = aggregate(&m, source, chunk, &refs)?;
-        for (period, agg) in rounded.into_iter().zip(aggs) {
-            let st = State::new(&m, period, agg);
+    }
+    let agg_bytes = (m.layout().m() * tt * 8).max(1) as u64;
+    let batch_cap = match settings.max_memory_bytes {
+        Some(limit) => ((limit / 4) / agg_bytes).max(1) as usize,
+        None => all_cands.len().max(1),
+    };
+    let mut best: Option<(State, f64)> = None;
+    let mut offset = 0usize;
+    while offset < all_cands.len() {
+        let end = (offset + batch_cap).min(all_cands.len());
+        let batch = &mut all_cands[offset..end];
+        let refs: Vec<&[i32]> = batch.iter().map(|(_, p)| p.as_slice()).collect();
+        let aggs = aggregate(&m, source, chunk, &refs, cache.as_ref())?;
+        let evaluated: Vec<(State, f64)> = batch
+            .par_iter_mut()
+            .zip(aggs.into_par_iter())
+            .map(|((beta, period), agg)| (State::new(&m, std::mem::take(period), agg), *beta))
+            .collect();
+        for (st, beta) in evaluated {
             if best
                 .as_ref()
                 .is_none_or(|(b, _)| better(b.score(), st.score()))
@@ -988,6 +1060,7 @@ pub(crate) fn schedule_with(
                 best = Some((st, beta));
             }
         }
+        offset = end;
     }
     let (mut state, beta) = best.expect("alpha_points is not empty");
     probe::emit(
@@ -1021,7 +1094,7 @@ pub(crate) fn schedule_with(
         if let Some(cand) = out.period
             && p.precedence_feasible(&cand)
         {
-            let agg = aggregate(&m, source, chunk, &[&cand])?.remove(0);
+            let agg = aggregate(&m, source, chunk, &[&cand], cache.as_ref())?.remove(0);
             let cand = State::new(&m, cand, agg);
             if better(state.score(), cand.score()) {
                 state = cand;
@@ -1041,8 +1114,9 @@ pub(crate) fn schedule_with(
     }
     if method != "exact" {
         let kicks = fills(&noisy, beta);
-        state = improve(&m, source, chunk, &p, state, &kicks)?;
+        state = improve(&m, source, chunk, &p, state, &kicks, cache.as_ref())?;
     }
+    drop(cache);
     probe::emit("improve", &[("seconds", clock.elapsed().as_secs_f64())]);
     probe::phase("report");
     if !p.precedence_feasible(&state.period) {
@@ -1142,49 +1216,128 @@ pub fn evaluate_fixed_schedule(
         max_memory_bytes,
         ..Default::default()
     };
-    let Prepared {
-        m,
-        resolved_penalties,
-        ..
-    } = prepare(
-        source,
-        scenario_probabilities,
-        &[],
-        None,
-        horizon,
-        dests,
-        rows,
-        stockpiles,
-        period_cvar,
-        stage,
-        domain_destinations,
-        &settings,
-        false,
-        &UnitTerms::default(),
-    )?;
-    let provenance = echo(
-        &m,
-        m.s,
-        &(0..m.s).collect::<Vec<_>>(),
-        0,
-        false,
-        horizon,
-        rows,
-        stockpiles,
-        domain_destinations,
-        chunk_units,
-        max_memory_bytes,
-        None,
-    );
-    let (mut out, per) = report(
-        &m,
-        source,
-        chunk_units,
-        horizon,
-        period.to_vec(),
-        resolved_penalties,
-        provenance,
-    )?;
+    let need_default_edges = stockpiles.iter().any(|s| s.bin_edges.is_none());
+    let (m_floor, mut out, per) = if !need_default_edges {
+        // Single-pass fused validate + report + resolve_penalties: 0-ULP bit-identical to 2-pass!
+        check_settings(&settings)?;
+        let s = source.num_scenarios();
+        if n == 0 {
+            return Err(invalid("num_units must be at least 1"));
+        }
+        if s == 0 {
+            return Err(invalid("num_scenarios must be at least 1"));
+        }
+        let probs = probabilities(scenario_probabilities, s)?;
+        let names = source.attribute_names().to_vec();
+        let mut m = Model::new(
+            n,
+            s,
+            horizon,
+            dests,
+            &names,
+            rows,
+            probs,
+            period_cvar,
+            stage,
+            domain_destinations,
+        )?;
+        m.piles = stockpile::compile(stockpiles, dests, &m.dest_attr, &names)?;
+        if !m.piles.is_empty() {
+            if stage == DestinationStage::FirstStage {
+                return Err(invalid(
+                    "stockpiles take each realization's grades, so they need destination_stage \"recourse\" or \"both\"",
+                ));
+            }
+            if m.floor.iter().any(Option::is_some) {
+                return Err(invalid(
+                    "CVaR floors are not supported with stockpiles; use the CVaR weight",
+                ));
+            }
+            if let Some(r) = m.smooth.iter().position(|&x| x) {
+                return Err(invalid(format!(
+                    "smooth target row {:?} is not supported with stockpiles",
+                    m.row_names[r]
+                )));
+            }
+        }
+        m.jmax = m.piles.iter().map(Pile::bins).max().unwrap_or(0);
+        ensure_budget(
+            estimate_bytes(&m, 0, &settings, false),
+            max_memory_bytes,
+            "the stochastic schedule",
+        )?;
+        let provenance = echo(
+            &m,
+            m.s,
+            &(0..m.s).collect::<Vec<_>>(),
+            0,
+            false,
+            horizon,
+            rows,
+            stockpiles,
+            domain_destinations,
+            chunk_units,
+            max_memory_bytes,
+            None,
+        );
+        let (out, per) = report_inner(
+            &mut m,
+            source,
+            chunk_units,
+            horizon,
+            period.to_vec(),
+            None,
+            Some((&names, rows)),
+            provenance,
+        )?;
+        (m.floor, out, per)
+    } else {
+        let Prepared {
+            mut m,
+            resolved_penalties,
+            ..
+        } = prepare(
+            source,
+            scenario_probabilities,
+            &[],
+            None,
+            horizon,
+            dests,
+            rows,
+            stockpiles,
+            period_cvar,
+            stage,
+            domain_destinations,
+            &settings,
+            false,
+            &UnitTerms::default(),
+        )?;
+        let provenance = echo(
+            &m,
+            m.s,
+            &(0..m.s).collect::<Vec<_>>(),
+            0,
+            false,
+            horizon,
+            rows,
+            stockpiles,
+            domain_destinations,
+            chunk_units,
+            max_memory_bytes,
+            None,
+        );
+        let (out, per) = report_inner(
+            &mut m,
+            source,
+            chunk_units,
+            horizon,
+            period.to_vec(),
+            Some(resolved_penalties),
+            None,
+            provenance,
+        )?;
+        (m.floor, out, per)
+    };
     for (t, e) in per.iter().enumerate() {
         if e.violation > 0.0 {
             out.warnings.push((
@@ -1193,7 +1346,7 @@ pub fn evaluate_fixed_schedule(
                 format!(
                     "the period CVaR {} is below its floor {}",
                     e.cvar,
-                    m.floor[t].unwrap_or(0.0)
+                    m_floor[t].unwrap_or(0.0)
                 ),
             ));
         }
@@ -1222,83 +1375,358 @@ fn report(
     resolved_penalties: Vec<(String, f64, f64)>,
     provenance: Provenance,
 ) -> Result<(StochasticSchedule, Vec<PeriodEval>)> {
-    let (n, s, tt) = (m.n, m.s, m.tt);
+    // Pass `&Model` without mutating penalties (already resolved).
+    report_readonly(
+        m,
+        source,
+        chunk,
+        horizon,
+        period,
+        resolved_penalties,
+        provenance,
+    )
+}
+
+fn report_readonly(
+    m: &Model,
+    source: &dyn ChunkedRealizationSource,
+    chunk: usize,
+    horizon: &Horizon,
+    period: Vec<i32>,
+    resolved_penalties: Vec<(String, f64, f64)>,
+    provenance: Provenance,
+) -> Result<(StochasticSchedule, Vec<PeriodEval>)> {
+    let acc = report_stream(m, source, chunk, &period, None)?;
+    report_finish(m, horizon, period, resolved_penalties, provenance, acc)
+}
+
+fn report_inner(
+    m: &mut Model,
+    source: &dyn ChunkedRealizationSource,
+    chunk: usize,
+    horizon: &Horizon,
+    period: Vec<i32>,
+    resolved_penalties: Option<Vec<(String, f64, f64)>>,
+    validate_and_resolve: Option<(&[String], &[TargetRow])>,
+    provenance: Provenance,
+) -> Result<(StochasticSchedule, Vec<PeriodEval>)> {
+    let validate_names = validate_and_resolve.map(|(names, _)| names);
+    let acc = report_stream(m, source, chunk, &period, validate_names)?;
+    let resolved = match (resolved_penalties, validate_and_resolve) {
+        (Some(rp), _) => rp,
+        (None, Some((_, rows))) => resolve_penalties(m, rows, &acc.expected_value)?,
+        (None, None) => unreachable!("penalties must be resolved"),
+    };
+    report_finish(m, horizon, period, resolved, provenance, acc)
+}
+
+struct ReportAccum {
+    agg: Agg,
+    destination: Vec<i32>,
+    expected_value: Vec<f64>,
+    recourse_value: Vec<f64>,
+    first_stage_value: Vec<Option<f64>>,
+    mined_tonnes: Vec<f64>,
+    destination_tonnes: Vec<f64>,
+    destination_metal: Vec<f64>,
+    vri: f64,
+    sums: BinSums,
+}
+
+/// Scenario-parallel report accumulation preserving exact ascending `0..N` unit summation
+/// order per scenario (including smooth rows) for 0-ULP bit-for-bit determinism.
+fn report_stream(
+    m: &Model,
+    source: &dyn ChunkedRealizationSource,
+    chunk: usize,
+    period: &[i32],
+    validate_names: Option<&[String]>,
+) -> Result<ReportAccum> {
+    let (n, s, tt, nr, ng, nd) = (m.n, m.s, m.tt, m.nr, m.ng, m.dests.len());
     let lay = m.layout();
     let k = lay.k();
-    let (nr, nd) = (m.nr, m.dests.len());
-    let mut agg = Agg::new(m);
+    let piles = !m.piles.is_empty();
+
     let mut destination = vec![-1i32; n * s];
     let mut expected_value = vec![0.0; n];
     let mut recourse_value = vec![0.0; n];
     let mut first_stage_value = vec![None; n];
-    let mut mined_tonnes = vec![0.0; tt * s];
-    let mut destination_tonnes = vec![0.0; nd * tt * s];
-    let mut destination_metal = vec![0.0; nd * tt * s];
     let mut vri = NeumaierSum::new();
-    let piles = !m.piles.is_empty();
+
+    // Scenario-major accumulators: each scenario `sc` owns disjoint contiguous memory and
+    // accumulates units in exact ascending `0..N` order.
+    let mut agg_v_s = vec![0.0; s * tt];
+    let mut agg_a_s = vec![0.0; s * tt * nr];
+    let mut agg_b_s = vec![0.0; s * tt * ng];
+    let mut mined_s = vec![0.0; s * tt];
+    let mut dest_t_s = vec![0.0; s * nd * tt];
+    let mut dest_m_s = vec![0.0; s * nd * tt];
     let mut sums = BinSums::new(m);
-    {
-        let mut coef = Vec::new();
-        let mut dest = Vec::new();
-        stream(source, chunk, &mut |view| {
-            m.chunk(&view, &mut coef, &mut dest);
-            for u in 0..view.num_units {
-                let i = view.first_unit + u;
-                let rec = &coef[u * k..(u + 1) * k];
-                expected_value[i] = rec[lay.ev()];
-                recourse_value[i] = rec[lay.ev() + 1];
-                let fs = rec[lay.ev() + 2];
-                first_stage_value[i] = (!fs.is_nan()).then_some(fs);
-                let pi = period[i];
-                if pi < 0 {
-                    continue;
-                }
+
+    let mut coef = Vec::new();
+    let mut dest = Vec::new();
+    let mut mined_units: Vec<(usize, usize)> = Vec::new();
+    let tr = tt * nr;
+    let tg = tt * ng;
+    let dt = nd * tt;
+
+    stream(source, chunk, &mut |view| {
+        if let Some(names) = validate_names {
+            m.validate_chunk(&view, names)?;
+        }
+        m.chunk_mode(&view, ChunkMode::Report, &mut coef, &mut dest);
+        let first = view.first_unit;
+        let nu = view.num_units;
+        mined_units.clear();
+        for u in 0..nu {
+            let i = first + u;
+            let rec = &coef[u * k..(u + 1) * k];
+            expected_value[i] = rec[lay.ev()];
+            recourse_value[i] = rec[lay.ev() + 1];
+            let fs = rec[lay.ev() + 2];
+            first_stage_value[i] = (!fs.is_nan()).then_some(fs);
+            let pi = period[i];
+            if pi >= 0 {
                 let t = pi as usize;
-                agg.add(m, &lay, rec, t, 1.0);
+                mined_units.push((u, t));
                 if m.stage == DestinationStage::Both {
                     vri.add(m.df[t] * (rec[lay.ev() + 1] - fs));
                 }
-                for sc in 0..s {
-                    let d = dest[u * s + sc] as usize;
-                    destination[i * s + sc] = d as i32;
-                    let ton = rec[lay.ton() + sc];
-                    mined_tonnes[t * s + sc] += ton;
-                    if let Some(r) = &view.routed {
-                        for d in 0..nd {
-                            let (ton, metal) = m.routed_to(r, u, sc, d);
-                            destination_tonnes[(d * tt + t) * s + sc] += ton;
-                            destination_metal[(d * tt + t) * s + sc] += metal;
-                        }
-                        continue;
-                    }
-                    destination_tonnes[(d * tt + t) * s + sc] += ton;
-                    destination_metal[(d * tt + t) * s + sc] += rec[lay.met() + sc];
-                    if piles && let Some((pk, j)) = m.bin(&view, u, sc) {
-                        sums.add(m, &view, u, (pk, j, t, sc), rec, d);
+            }
+        }
+        if mined_units.is_empty() {
+            return Ok(());
+        }
+        // Copy destinations of mined units in parallel over units.
+        let dest_slice = &mut destination[first * s..(first + nu) * s];
+        let dest_ref = dest.as_slice();
+        dest_slice
+            .par_chunks_exact_mut(s)
+            .enumerate()
+            .for_each(|(u, out_d)| {
+                if period[first + u] >= 0 {
+                    let src_d = &dest_ref[u * s..(u + 1) * s];
+                    for (dst_slot, &d) in out_d.iter_mut().zip(src_d) {
+                        *dst_slot = d as i32;
                     }
                 }
-            }
-            Ok(())
-        })?;
-    }
-    let mut per: Vec<PeriodEval> = Vec::with_capacity(tt);
-    let mut period_cash_flow = vec![0.0; tt * s];
+            });
+
+        // Accumulate per-scenario totals in parallel across `sc in 0..s`.
+        let coef_ref = coef.as_slice();
+        let mined_ref = mined_units.as_slice();
+        let mut bin_handles = sums.scenario_handles();
+        let routed = view.routed;
+
+        let sc_v = agg_v_s.par_chunks_exact_mut(tt);
+        let sc_mined = mined_s.par_chunks_exact_mut(tt);
+        let sc_dt = dest_t_s.par_chunks_exact_mut(dt);
+        let sc_dm = dest_m_s.par_chunks_exact_mut(dt);
+
+        if tr == 0 {
+            sc_v.zip(sc_mined)
+                .zip(sc_dt)
+                .zip(sc_dm)
+                .zip(bin_handles.par_iter_mut())
+                .enumerate()
+                .for_each(|(sc, ((((v_sc, m_sc), dt_sc), dm_sc), bin_sc))| {
+                    for &(u, t) in mined_ref {
+                        let rec = &coef_ref[u * k..];
+                        v_sc[t] += rec[lay.v() + sc];
+                        let ton = rec[lay.ton() + sc];
+                        m_sc[t] += ton;
+                        if let Some(r) = &routed {
+                            for d in 0..nd {
+                                let (t_d, met_d) = m.routed_to(r, u, sc, d);
+                                dt_sc[d * tt + t] += t_d;
+                                dm_sc[d * tt + t] += met_d;
+                            }
+                        } else {
+                            let d = dest_ref[u * s + sc] as usize;
+                            dt_sc[d * tt + t] += ton;
+                            dm_sc[d * tt + t] += rec[lay.met() + sc];
+                            if piles && let Some((pk, j)) = m.bin(&view, u, sc) {
+                                bin_sc.add(m, &view, u, (pk, j, t, sc), rec, d);
+                            }
+                        }
+                    }
+                });
+        } else if tg == 0 {
+            let sc_a = agg_a_s.par_chunks_exact_mut(tr);
+            sc_v.zip(sc_a)
+                .zip(sc_mined)
+                .zip(sc_dt)
+                .zip(sc_dm)
+                .zip(bin_handles.par_iter_mut())
+                .enumerate()
+                .for_each(|(sc, (((((v_sc, a_sc), m_sc), dt_sc), dm_sc), bin_sc))| {
+                    for &(u, t) in mined_ref {
+                        let rec = &coef_ref[u * k..];
+                        v_sc[t] += rec[lay.v() + sc];
+                        for r in 0..nr {
+                            let av = rec[lay.a(r) + sc];
+                            a_sc[t * nr + r] += av;
+                            if m.smooth[r] && t + 1 < tt {
+                                a_sc[(t + 1) * nr + r] -= av;
+                            }
+                        }
+                        let ton = rec[lay.ton() + sc];
+                        m_sc[t] += ton;
+                        if let Some(r) = &routed {
+                            for d in 0..nd {
+                                let (t_d, met_d) = m.routed_to(r, u, sc, d);
+                                dt_sc[d * tt + t] += t_d;
+                                dm_sc[d * tt + t] += met_d;
+                            }
+                        } else {
+                            let d = dest_ref[u * s + sc] as usize;
+                            dt_sc[d * tt + t] += ton;
+                            dm_sc[d * tt + t] += rec[lay.met() + sc];
+                            if piles && let Some((pk, j)) = m.bin(&view, u, sc) {
+                                bin_sc.add(m, &view, u, (pk, j, t, sc), rec, d);
+                            }
+                        }
+                    }
+                });
+        } else {
+            let sc_a = agg_a_s.par_chunks_exact_mut(tr);
+            let sc_b = agg_b_s.par_chunks_exact_mut(tg);
+            sc_v.zip(sc_a)
+                .zip(sc_b)
+                .zip(sc_mined)
+                .zip(sc_dt)
+                .zip(sc_dm)
+                .zip(bin_handles.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(sc, ((((((v_sc, a_sc), b_sc), m_sc), dt_sc), dm_sc), bin_sc))| {
+                        for &(u, t) in mined_ref {
+                            let rec = &coef_ref[u * k..];
+                            v_sc[t] += rec[lay.v() + sc];
+                            for r in 0..nr {
+                                let av = rec[lay.a(r) + sc];
+                                a_sc[t * nr + r] += av;
+                                if m.smooth[r] && t + 1 < tt {
+                                    a_sc[(t + 1) * nr + r] -= av;
+                                }
+                            }
+                            for g in 0..ng {
+                                b_sc[t * ng + g] += rec[lay.b_grade(g) + sc];
+                            }
+                            let ton = rec[lay.ton() + sc];
+                            m_sc[t] += ton;
+                            if let Some(r) = &routed {
+                                for d in 0..nd {
+                                    let (t_d, met_d) = m.routed_to(r, u, sc, d);
+                                    dt_sc[d * tt + t] += t_d;
+                                    dm_sc[d * tt + t] += met_d;
+                                }
+                            } else {
+                                let d = dest_ref[u * s + sc] as usize;
+                                dt_sc[d * tt + t] += ton;
+                                dm_sc[d * tt + t] += rec[lay.met() + sc];
+                                if piles && let Some((pk, j)) = m.bin(&view, u, sc) {
+                                    bin_sc.add(m, &view, u, (pk, j, t, sc), rec, d);
+                                }
+                            }
+                        }
+                    },
+                );
+        }
+        Ok(())
+    })?;
+
+    // Transpose scenario-major accumulators into output block/period layouts.
+    let mut agg = Agg::new(m);
+    let mut mined_tonnes = vec![0.0; tt * s];
+    let mut destination_tonnes = vec![0.0; nd * tt * s];
+    let mut destination_metal = vec![0.0; nd * tt * s];
     for t in 0..tt {
-        let (v, a, b) = agg.period(m, t);
-        per.push(m.period_eval(t, v, a, b, &mut period_cash_flow[t * s..(t + 1) * s]));
+        for sc in 0..s {
+            agg.v[t * s + sc] = agg_v_s[sc * tt + t];
+            mined_tonnes[t * s + sc] = mined_s[sc * tt + t];
+            for r in 0..nr {
+                agg.a[(t * nr + r) * s + sc] = agg_a_s[sc * tr + t * nr + r];
+            }
+            for g in 0..ng {
+                agg.b[(t * ng + g) * s + sc] = agg_b_s[sc * tg + t * ng + g];
+            }
+            for d in 0..nd {
+                destination_tonnes[(d * tt + t) * s + sc] = dest_t_s[sc * dt + d * tt + t];
+                destination_metal[(d * tt + t) * s + sc] = dest_m_s[sc * dt + d * tt + t];
+            }
+        }
     }
+
+    Ok(ReportAccum {
+        agg,
+        destination,
+        expected_value,
+        recourse_value,
+        first_stage_value,
+        mined_tonnes,
+        destination_tonnes,
+        destination_metal,
+        vri: vri.total(),
+        sums,
+    })
+}
+
+fn report_finish(
+    m: &Model,
+    horizon: &Horizon,
+    period: Vec<i32>,
+    resolved_penalties: Vec<(String, f64, f64)>,
+    provenance: Provenance,
+    acc: ReportAccum,
+) -> Result<(StochasticSchedule, Vec<PeriodEval>)> {
+    let (n, s, tt, nr, ng, nd) = (m.n, m.s, m.tt, m.nr, m.ng, m.dests.len());
+    let piles = !m.piles.is_empty();
+    let ReportAccum {
+        agg,
+        destination,
+        expected_value,
+        recourse_value,
+        first_stage_value,
+        mined_tonnes,
+        mut destination_tonnes,
+        mut destination_metal,
+        vri,
+        sums,
+    } = acc;
+
+    let mut period_cash_flow = vec![0.0; tt * s];
+    let mut per: Vec<PeriodEval> = period_cash_flow
+        .par_chunks_exact_mut(s)
+        .enumerate()
+        .map_init(
+            || EvalScratch::new(s),
+            |scratch, (t, cf_t)| {
+                let (v, a, b) = agg.period(m, t);
+                m.period_eval_into(t, v, a, b, cf_t, &mut scratch.pen, &mut scratch.cvar_order)
+            },
+        )
+        .collect();
+
     let mut row_a = vec![0.0; nr * tt * s];
     let mut row_b = vec![0.0; nr * tt * s];
     let mut surplus = vec![0.0; nr * tt * s];
     let mut shortfall = vec![0.0; nr * tt * s];
     for r in 0..nr {
+        let gs = m.grade_slot[r];
         for t in 0..tt {
             for sc in 0..s {
                 let j = (r * tt + t) * s + sc;
                 let g = (t * nr + r) * s + sc;
-                row_a[j] = agg.a[g];
-                row_b[j] = agg.b[g];
-                let (up, lo) = m.deviation(r, t, agg.a[g], agg.b[g]);
+                let av = agg.a[g];
+                let bv = if gs != NONE {
+                    agg.b[(t * ng + gs) * s + sc]
+                } else {
+                    0.0
+                };
+                row_a[j] = av;
+                row_b[j] = bv;
+                let (up, lo) = m.deviation(r, t, av, bv);
                 surplus[j] = up;
                 shortfall[j] = lo;
                 // The aggregate of a smooth row is the change; report the period quantity.
@@ -1367,12 +1795,12 @@ fn report(
         v_true.clone_from(&v_bin);
     }
     let (_, objective) = total(&per);
-    let mut sums = [NeumaierSum::new(), NeumaierSum::new(), NeumaierSum::new()];
+    let mut obj_sums = [NeumaierSum::new(), NeumaierSum::new(), NeumaierSum::new()];
     for e in &per {
-        sums[0].add(e.expected_value);
-        sums[1].add(e.expected_penalty);
+        obj_sums[0].add(e.expected_value);
+        obj_sums[1].add(e.expected_penalty);
         if m.cvar.is_some() {
-            sums[2].add(m.lambda * e.cvar);
+            obj_sums[2].add(m.lambda * e.cvar);
         }
     }
     let mut warnings = Vec::new();
@@ -1411,9 +1839,9 @@ fn report(
         first_stage_value,
         y_lp: Vec::new(),
         objective,
-        expected_npv: sums[0].total(),
-        expected_deviation_penalty: sums[1].total(),
-        cvar_term: sums[2].total(),
+        expected_npv: obj_sums[0].total(),
+        expected_deviation_penalty: obj_sums[1].total(),
+        cvar_term: obj_sums[2].total(),
         period_objective: per.iter().map(|e| e.objective).collect(),
         period_cash_flow,
         period_cvar: if has_cvar {
@@ -1437,7 +1865,7 @@ fn report(
         master_lower_bound: None,
         bz_iterations: 0,
         bz_cells: 0,
-        value_of_recourse_information: (m.stage == DestinationStage::Both).then(|| vri.total()),
+        value_of_recourse_information: (m.stage == DestinationStage::Both).then_some(vri),
         resolved_penalties,
         warnings,
         method: "fixed".to_string(),
@@ -1479,21 +1907,18 @@ fn period_tonnage(y: &[f64], tt: usize, tbar: &[f64]) -> Vec<f64> {
 }
 
 /// Mines the units with `y_{i,T-1} >= beta` in `order`, each in the period where the midpoint
-/// of its expected tonnes falls on the LP's cumulative expected tonnage, scaled to the units
-/// mined, while respecting earliest periods and lagged predecessors.
+/// of its expected tonnes falls on the LP's cumulative expected tonnage `cum`, scaled to the
+/// units mined, while respecting earliest periods and lagged predecessors.
 fn fill_expected_tonnage(
     p: &Problem,
     y: &[f64],
     tt: usize,
     tbar: &[f64],
+    cum: &[f64],
     order: &[u32],
     beta: f64,
 ) -> Vec<i32> {
     let n = tbar.len();
-    let mut cum = period_tonnage(y, tt, tbar);
-    for t in 1..tt {
-        cum[t] += cum[t - 1];
-    }
     let mined = |i: usize| y[i * tt + tt - 1] >= beta;
     let total: f64 = (0..n).filter(|&i| mined(i)).map(|i| tbar[i]).sum();
     let scale = if cum[tt - 1] > 0.0 {
@@ -1722,6 +2147,7 @@ mod tests {
             &settings.bz,
             None,
             rel.as_ref(),
+            None,
         )
         .unwrap();
         let lp = exact::build(&prep.m, src, 3, &prep.p, &prep.eta, rel.as_ref()).unwrap();
@@ -1917,6 +2343,116 @@ mod tests {
         assert!(a.value_of_recourse_information.unwrap() >= 0.0);
         let back = StochasticSchedule::from_json(&a.to_json().unwrap()).unwrap();
         assert_eq!(back, a);
+
+        // Verify CompactCache vs streaming fallback (`cache = None`) are 0-ULP bit-identical
+        // in both `bz::solve` and `search::improve` across chunk sizes.
+        let settings = StochasticSettings {
+            chunk_units: 2,
+            exact_threshold: 0,
+            ..Default::default()
+        };
+        let prep = prepare(
+            &src,
+            None,
+            &c.arcs,
+            None,
+            &horizon,
+            &dests(),
+            &rows,
+            &[],
+            Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
+            DestinationStage::Both,
+            &BTreeMap::new(),
+            &settings,
+            true,
+            &UnitTerms::default(),
+        )
+        .unwrap();
+        let cache = CompactCache::try_build(&prep.m, &src, 2, None, false)
+            .unwrap()
+            .expect("small case fits in CompactCache");
+        let te = TimeExpandedGraph::build(&prep.p).unwrap();
+        let bz_cached = bz::solve(
+            &prep.m,
+            &src,
+            2,
+            &te,
+            &prep.ev,
+            &prep.eta,
+            &settings.bz,
+            None,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        let bz_stream_1 = bz::solve(
+            &prep.m,
+            &src,
+            1,
+            &te,
+            &prep.ev,
+            &prep.eta,
+            &settings.bz,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let bz_stream_big = bz::solve(
+            &prep.m,
+            &src,
+            1000,
+            &te,
+            &prep.ev,
+            &prep.eta,
+            &settings.bz,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bz_cached.y_lp, bz_stream_1.y_lp);
+        assert_eq!(bz_cached.y_lp, bz_stream_big.y_lp);
+        assert_eq!(
+            bz_cached.upper_bound.to_bits(),
+            bz_stream_1.upper_bound.to_bits()
+        );
+        assert_eq!(
+            bz_cached.upper_bound.to_bits(),
+            bz_stream_big.upper_bound.to_bits()
+        );
+        let init_period = threshold_round(&prep.p, &bz_cached.y_lp, 0.5);
+        let agg_c = aggregate(&prep.m, &src, 1, &[init_period.as_slice()], Some(&cache))
+            .unwrap()
+            .remove(0);
+        let agg_s = aggregate(&prep.m, &src, 1, &[init_period.as_slice()], None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(agg_c, agg_s);
+        let kicks = vec![threshold_round(&prep.p, &bz_cached.y_lp, 0.25)];
+        let imp_c = improve(
+            &prep.m,
+            &src,
+            1,
+            &prep.p,
+            State::new(&prep.m, init_period.clone(), agg_c),
+            &kicks,
+            Some(&cache),
+        )
+        .unwrap();
+        let imp_s = improve(
+            &prep.m,
+            &src,
+            1,
+            &prep.p,
+            State::new(&prep.m, init_period, agg_s),
+            &kicks,
+            None,
+        )
+        .unwrap();
+        assert_eq!(imp_c.period, imp_s.period);
+        assert_eq!(imp_c.score().0.to_bits(), imp_s.score().0.to_bits());
+        assert_eq!(imp_c.score().1.to_bits(), imp_s.score().1.to_bits());
     }
 
     #[test]

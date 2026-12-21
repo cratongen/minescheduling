@@ -36,10 +36,11 @@ use mineplanning_solver::{LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
 use minescheduling_core::error::invalid;
 use minescheduling_core::{DestinationRule, Result, SchedulingError};
 use minescheduling_openpit::stockpile::{EdgeMethod, StockpileSpec, bin_of};
+use rayon::prelude::*;
 
 use crate::bz::RowIndex;
 use crate::eval::Agg;
-use crate::model::{Measure, Model};
+use crate::model::{ChunkMode, Measure, Model, NONE};
 use crate::store::{ChunkedRealizationSource, RealizationChunkView, stream};
 
 /// A validated stockpile.
@@ -60,6 +61,8 @@ pub(crate) struct Pile {
     pub holding: f64,
     pub reclaim_cost: f64,
     pub reclaim: Vec<usize>,
+    /// Bitmask of `reclaim` destinations when `D <= 64`.
+    pub reclaim_mask: u64,
     pub mine_cost: f64,
 }
 
@@ -104,6 +107,12 @@ pub(crate) fn compile(
                 ))
             })?;
         let reclaim = spec.resolve_reclaim(dests)?;
+        let mut reclaim_mask = 0u64;
+        if dests.len() <= 64 {
+            for &d in &reclaim {
+                reclaim_mask |= 1u64 << d;
+            }
+        }
         let floor = spec.default_floor(dests, &reclaim, dest_attr, q);
         out.push(Pile {
             name: name.clone(),
@@ -119,20 +128,24 @@ pub(crate) fn compile(
             reclaim_cost: spec.reclaim_cost_per_t,
             mine_cost: dests[reclaim[0]].mining_cost_per_t,
             reclaim,
+            reclaim_mask,
         });
     }
     Ok(out)
 }
 
 /// Value per tonne of metal grade at a processing destination.
+#[inline(always)]
 fn payable(d: &DestinationRule) -> f64 {
     d.recovery * d.net_price
 }
 
-/// Offsets of a bin record: tonnes, value, row `a` and `b` contributions, tonnes and metal by
+/// Offsets of a compact bin record: tonnes, value, row `a`, grade-row `b`, tonnes and metal by
 /// destination, and attribute mass, summed over the members mined in one period.
+#[derive(Clone, Copy)]
 struct Rec {
     nr: usize,
+    ng: usize,
     nd: usize,
     nq: usize,
 }
@@ -140,73 +153,61 @@ struct Rec {
 impl Rec {
     const E: usize = 0;
     const V: usize = 1;
+    #[inline(always)]
     fn a(&self, r: usize) -> usize {
         2 + r
     }
-    fn b(&self, r: usize) -> usize {
-        2 + self.nr + r
+    #[inline(always)]
+    fn b_grade(&self, g: usize) -> usize {
+        2 + self.nr + g
     }
+    #[inline(always)]
     fn dt(&self, d: usize) -> usize {
-        2 + 2 * self.nr + d
+        2 + self.nr + self.ng + d
     }
+    #[inline(always)]
     fn dm(&self, d: usize) -> usize {
-        2 + 2 * self.nr + self.nd + d
+        2 + self.nr + self.ng + self.nd + d
     }
+    #[inline(always)]
     fn mass(&self, q: usize) -> usize {
-        2 + 2 * self.nr + 2 * self.nd + q
+        2 + self.nr + self.ng + 2 * self.nd + q
     }
+    #[inline(always)]
     fn width(&self) -> usize {
-        2 + 2 * self.nr + 2 * self.nd + self.nq
+        2 + self.nr + self.ng + 2 * self.nd + self.nq
     }
 }
 
 /// Sums over the mined members of every bin, per period and realization, and the attribute
-/// range of those members per realization.
+/// range of those members per realization, stored **scenario-major** so each scenario `sc`
+/// owns a contiguous slice for lock-free parallel accumulation and cache-local LP solves.
 pub(crate) struct BinSums {
     rec: Rec,
+    nkj: usize,
     jj: usize,
     tt: usize,
     s: usize,
-    /// Record of bin `(k, j)`, period `t`, realization `s` at `(((k J + j) T + t) S + s) W`.
+    /// Record of realization `sc`, bin `(k, j)`, period `t` at `((sc * nkj + kj) * T + t) * W`.
     sums: Vec<f64>,
-    /// At `((k J + j) S + s) Q + q`.
+    /// At `(sc * nkj + kj) * Q + q`.
     lo: Vec<f64>,
     hi: Vec<f64>,
 }
 
-impl BinSums {
-    pub fn new(m: &Model) -> Self {
-        let rec = Rec {
-            nr: m.nr,
-            nd: m.dests.len(),
-            nq: m.nq,
-        };
-        let nkj = m.piles.len() * m.jmax;
-        Self {
-            sums: vec![0.0; nkj * m.tt * m.s * rec.width()],
-            lo: vec![f64::INFINITY; nkj * m.s * m.nq],
-            hi: vec![f64::NEG_INFINITY; nkj * m.s * m.nq],
-            jj: m.jmax,
-            tt: m.tt,
-            s: m.s,
-            rec,
-        }
-    }
+/// Mutable view of one scenario's slice inside [`BinSums`].
+pub(crate) struct ScenarioBinSumsMut<'a> {
+    rec: Rec,
+    jj: usize,
+    tt: usize,
+    sums: &'a mut [f64],
+    lo: &'a mut [f64],
+    hi: &'a mut [f64],
+}
 
-    fn at(&self, kj: usize, t: usize, sc: usize) -> &[f64] {
-        let w = self.rec.width();
-        let o = ((kj * self.tt + t) * self.s + sc) * w;
-        &self.sums[o..o + w]
-    }
-
-    fn range(&self, kj: usize, sc: usize) -> (&[f64], &[f64]) {
-        let nq = self.rec.nq;
-        let o = (kj * self.s + sc) * nq;
-        (&self.lo[o..o + nq], &self.hi[o..o + nq])
-    }
-
-    /// Adds local unit `u`, mined in period `t`, to bin `(k, j)` in realization `sc`; `unit` is
-    /// its coefficient record and `d` its destination in that realization.
+impl ScenarioBinSumsMut<'_> {
+    /// Adds local unit `u`, mined in period `t`, to bin `(k, j)` in realization `sc`.
+    #[inline]
     pub fn add(
         &mut self,
         m: &Model,
@@ -217,11 +218,11 @@ impl BinSums {
         d: usize,
     ) {
         let lay = m.layout();
-        let idx = u * self.s + sc;
+        let idx = u * m.s + sc;
         let ton = unit[lay.ton() + sc];
         let kj = k * self.jj + j;
         let w = self.rec.width();
-        let o = ((kj * self.tt + t) * self.s + sc) * w;
+        let o = (kj * self.tt + t) * w;
         let rec = &self.rec;
         let x = &mut self.sums[o..o + w];
         x[Rec::E] += ton;
@@ -230,12 +231,15 @@ impl BinSums {
             // Diverted tonnes are still mined, so they stay in a row over every mined unit.
             if !matches!(meas, Measure::Tonnes | Measure::Attr(_, None)) {
                 x[rec.a(r)] += unit[lay.a(r) + sc];
-                x[rec.b(r)] += unit[lay.b(r) + sc];
+                let gs = m.grade_slot[r];
+                if gs != NONE {
+                    x[rec.b_grade(gs)] += unit[lay.b_grade(gs) + sc];
+                }
             }
         }
         x[rec.dt(d)] += ton;
         x[rec.dm(d)] += unit[lay.met() + sc];
-        let ob = (kj * self.s + sc) * rec.nq;
+        let ob = kj * rec.nq;
         for q in 0..rec.nq {
             let g = view.attributes[q][idx];
             x[rec.mass(q)] += ton * g;
@@ -245,9 +249,79 @@ impl BinSums {
     }
 }
 
+impl BinSums {
+    pub fn new(m: &Model) -> Self {
+        let rec = Rec {
+            nr: m.nr,
+            ng: m.ng,
+            nd: m.dests.len(),
+            nq: m.nq,
+        };
+        let nkj = m.piles.len() * m.jmax;
+        Self {
+            sums: vec![0.0; m.s * nkj * m.tt * rec.width()],
+            lo: vec![f64::INFINITY; m.s * nkj * m.nq],
+            hi: vec![f64::NEG_INFINITY; m.s * nkj * m.nq],
+            nkj,
+            jj: m.jmax,
+            tt: m.tt,
+            s: m.s,
+            rec,
+        }
+    }
+
+    #[inline(always)]
+    fn at(&self, kj: usize, t: usize, sc: usize) -> &[f64] {
+        let w = self.rec.width();
+        let o = ((sc * self.nkj + kj) * self.tt + t) * w;
+        &self.sums[o..o + w]
+    }
+
+    #[inline(always)]
+    fn range(&self, kj: usize, sc: usize) -> (&[f64], &[f64]) {
+        let nq = self.rec.nq;
+        let o = (sc * self.nkj + kj) * nq;
+        (&self.lo[o..o + nq], &self.hi[o..o + nq])
+    }
+
+    /// Splits `BinSums` into `S` disjoint per-scenario mutable handles for parallel filling.
+    pub fn scenario_handles(&mut self) -> Vec<ScenarioBinSumsMut<'_>> {
+        let w_sc = self.nkj * self.tt * self.rec.width();
+        let q_sc = self.nkj * self.rec.nq;
+        let rec = self.rec;
+        let (jj, tt) = (self.jj, self.tt);
+        if w_sc == 0 || q_sc == 0 {
+            return (0..self.s)
+                .map(|_| ScenarioBinSumsMut {
+                    rec,
+                    jj,
+                    tt,
+                    sums: &mut [],
+                    lo: &mut [],
+                    hi: &mut [],
+                })
+                .collect();
+        }
+        self.sums
+            .chunks_exact_mut(w_sc)
+            .zip(self.lo.chunks_exact_mut(q_sc))
+            .zip(self.hi.chunks_exact_mut(q_sc))
+            .map(|((sums, lo), hi)| ScenarioBinSumsMut {
+                rec,
+                jj,
+                tt,
+                sums,
+                lo,
+                hi,
+            })
+            .collect()
+    }
+}
+
 impl Model {
     /// Whether local unit `u` may enter pile `k` in realization `sc`: positive tonnes, a binning
     /// grade inside the pile's window, and a domain that allows every reclaim destination.
+    #[inline]
     pub(crate) fn eligible(
         &self,
         k: usize,
@@ -258,33 +332,42 @@ impl Model {
         let idx = u * self.s + sc;
         let p = &self.piles[k];
         let g = view.attributes[p.q][idx];
-        view.tonnes(u, sc) > 0.0
-            && g >= p.floor
-            && g <= p.ceiling
-            && self
-                .mask(view, idx)
-                .is_none_or(|m| p.reclaim.iter().all(|&d| m[d]))
+        if !(view.tonnes(u, sc) > 0.0 && g >= p.floor && g <= p.ceiling) {
+            return false;
+        }
+        if self.domain_lut.is_empty() {
+            return true;
+        }
+        let Some(domains) = view.domains else {
+            return true;
+        };
+        self.domain_lut
+            .allows_all(domains[idx], self.dests.len(), p.reclaim_mask, &p.reclaim)
     }
 
     /// Bin `(k, j)` of local unit `u` in realization `sc`: the first eligible pile whose edges hold
     /// its binning grade.
+    #[inline]
     pub(crate) fn bin(
         &self,
         view: &RealizationChunkView<'_>,
         u: usize,
         sc: usize,
     ) -> Option<(usize, usize)> {
-        (0..self.piles.len()).find_map(|k| {
-            let p = &self.piles[k];
+        for (k, p) in self.piles.iter().enumerate() {
             if p.edges.len() < 2 || !self.eligible(k, view, u, sc) {
-                return None;
+                continue;
             }
-            bin_of(&p.edges, view.attributes[p.q][u * self.s + sc]).map(|j| (k, j))
-        })
+            if let Some(j) = bin_of(&p.edges, view.attributes[p.q][u * self.s + sc]) {
+                return Some((k, j));
+            }
+        }
+        None
     }
 
     /// `(a, b)` coefficients of one reclaimed tonne to destination `d` in target row `r`, at
     /// the attribute grades `g`.
+    #[inline]
     fn reclaim_terms(&self, r: usize, d: usize, g: &[f64]) -> (f64, f64) {
         match self.measure[r] {
             Measure::Tonnes | Measure::Attr(_, None) => (0.0, 0.0),
@@ -302,6 +385,7 @@ impl Model {
     }
 
     /// Metal attribute index of processing destination `d`.
+    #[inline(always)]
     fn dest_grade_attr(&self, d: usize) -> usize {
         self.dest_attr[d].expect("processing destinations have a metal attribute")
     }
@@ -317,12 +401,14 @@ impl Model {
 
     /// Value of one reclaimed tonne to destination `d` from pile `k` at metal grade `g`; mining was
     /// paid when the tonne entered the pile.
+    #[inline(always)]
     fn reclaim_value(&self, k: usize, d: usize, g: f64) -> f64 {
         let dest = &self.dests[d];
         payable(dest) * g - dest.processing_cost_per_t - self.piles[k].reclaim_cost
     }
 
     /// The conservative metal grade of destination `d`'s attribute `q`.
+    #[inline(always)]
     fn value_edge(&self, d: usize, q: usize, lo: &[f64], hi: &[f64]) -> f64 {
         if payable(&self.dests[d]) >= 0.0 {
             lo[q]
@@ -353,15 +439,183 @@ pub(crate) struct Relaxation {
     pub dn: Vec<f64>,
 }
 
-/// One streamed pass over the realizations for the relaxation data of every bin.
+/// One streamed pass over the realizations for the relaxation data of every bin,
+/// parallelized across scenarios with non-grade `T`-loops hoisted out.
 pub(crate) fn relaxation(
     m: &Model,
     src: &dyn ChunkedRealizationSource,
     chunk_units: usize,
 ) -> Result<Relaxation> {
-    let (s, nq, nr, tt) = (m.s, m.nq, m.nr, m.tt);
-    let nks = m.piles.len() * m.jmax * s;
+    let (s, nq, nr, ng, tt) = (m.s, m.nq, m.nr, m.ng, m.tt);
+    let nkj = m.piles.len() * m.jmax;
     let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
+    // Scenario-major accumulators for lock-free per-scenario parallel accumulation.
+    let mut tonnes_s = vec![0.0; s * nkj];
+    let mut v_lo_s = vec![inf; s * nkj];
+    let mut v_hi_s = vec![ninf; s * nkj];
+    let mut lo_s = vec![inf; s * nkj * nq];
+    let mut hi_s = vec![ninf; s * nkj * nq];
+    // Non-grade rows have gu = gl = 0 for all t, so track one (max, min) per (sc, kj, r).
+    let mut up_ng_s = vec![ninf; s * nkj * nr];
+    let mut dn_ng_s = vec![inf; s * nkj * nr];
+    // Grade rows depend on (gu[r*T+t], gl[r*T+t]).
+    let mut up_gr_s = vec![ninf; s * nkj * ng * tt];
+    let mut dn_gr_s = vec![inf; s * nkj * ng * tt];
+
+    let lay = m.layout();
+    let k_stride = lay.k();
+    let (mut coef, mut dest) = (Vec::new(), Vec::new());
+    stream(src, chunk_units, &mut |view| {
+        m.chunk_mode(&view, ChunkMode::Schedule, &mut coef, &mut dest);
+        let n_u = view.num_units;
+        if nkj == 0 {
+            return Ok(());
+        }
+        let sc_ton = tonnes_s.par_chunks_exact_mut(nkj);
+        let sc_vlo = v_lo_s.par_chunks_exact_mut(nkj);
+        let sc_vhi = v_hi_s.par_chunks_exact_mut(nkj);
+        let sc_lo = lo_s.par_chunks_exact_mut(nkj * nq);
+        let sc_hi = hi_s.par_chunks_exact_mut(nkj * nq);
+        let sc_up_ng = up_ng_s.par_chunks_exact_mut((nkj * nr).max(1));
+        let sc_dn_ng = dn_ng_s.par_chunks_exact_mut((nkj * nr).max(1));
+        let sc_up_gr = up_gr_s.par_chunks_exact_mut((nkj * ng * tt).max(1));
+        let sc_dn_gr = dn_gr_s.par_chunks_exact_mut((nkj * ng * tt).max(1));
+
+        let coef_ref = coef.as_slice();
+        if nr == 0 {
+            sc_ton
+                .zip(sc_vlo)
+                .zip(sc_vhi)
+                .zip(sc_lo)
+                .zip(sc_hi)
+                .enumerate()
+                .for_each(|(sc, ((((t_sc, vlo_sc), vhi_sc), lo_sc), hi_sc))| {
+                    for u in 0..n_u {
+                        let Some((pk, j)) = m.bin(&view, u, sc) else {
+                            continue;
+                        };
+                        let rec = &coef_ref[u * k_stride..(u + 1) * k_stride];
+                        let kj = pk * m.jmax + j;
+                        let ton = rec[lay.ton() + sc];
+                        t_sc[kj] += ton;
+                        let v = rec[lay.v() + sc] / ton;
+                        vlo_sc[kj] = vlo_sc[kj].min(v);
+                        vhi_sc[kj] = vhi_sc[kj].max(v);
+                        for q in 0..nq {
+                            let g = view.attributes[q][u * s + sc];
+                            lo_sc[kj * nq + q] = lo_sc[kj * nq + q].min(g);
+                            hi_sc[kj * nq + q] = hi_sc[kj * nq + q].max(g);
+                        }
+                    }
+                });
+        } else if ng == 0 {
+            sc_ton
+                .zip(sc_vlo)
+                .zip(sc_vhi)
+                .zip(sc_lo)
+                .zip(sc_hi)
+                .zip(sc_up_ng)
+                .zip(sc_dn_ng)
+                .enumerate()
+                .for_each(
+                    |(sc, ((((((t_sc, vlo_sc), vhi_sc), lo_sc), hi_sc), up_ng), dn_ng))| {
+                        for u in 0..n_u {
+                            let Some((pk, j)) = m.bin(&view, u, sc) else {
+                                continue;
+                            };
+                            let rec = &coef_ref[u * k_stride..(u + 1) * k_stride];
+                            let kj = pk * m.jmax + j;
+                            let ton = rec[lay.ton() + sc];
+                            t_sc[kj] += ton;
+                            let v = rec[lay.v() + sc] / ton;
+                            vlo_sc[kj] = vlo_sc[kj].min(v);
+                            vhi_sc[kj] = vhi_sc[kj].max(v);
+                            for q in 0..nq {
+                                let g = view.attributes[q][u * s + sc];
+                                lo_sc[kj * nq + q] = lo_sc[kj * nq + q].min(g);
+                                hi_sc[kj * nq + q] = hi_sc[kj * nq + q].max(g);
+                            }
+                            for (r, meas) in m.measure.iter().enumerate() {
+                                let a = if matches!(meas, Measure::Tonnes | Measure::Attr(_, None))
+                                {
+                                    0.0
+                                } else {
+                                    rec[lay.a(r) + sc] / ton
+                                };
+                                let o = kj * nr + r;
+                                up_ng[o] = up_ng[o].max(a);
+                                dn_ng[o] = dn_ng[o].min(a);
+                            }
+                        }
+                    },
+                );
+        } else {
+            sc_ton
+                .zip(sc_vlo)
+                .zip(sc_vhi)
+                .zip(sc_lo)
+                .zip(sc_hi)
+                .zip(sc_up_ng)
+                .zip(sc_dn_ng)
+                .zip(sc_up_gr)
+                .zip(sc_dn_gr)
+                .enumerate()
+                .for_each(
+                    |(
+                        sc,
+                        (
+                            (((((((t_sc, vlo_sc), vhi_sc), lo_sc), hi_sc), up_ng), dn_ng), up_gr),
+                            dn_gr,
+                        ),
+                    )| {
+                        for u in 0..n_u {
+                            let Some((pk, j)) = m.bin(&view, u, sc) else {
+                                continue;
+                            };
+                            let rec = &coef_ref[u * k_stride..(u + 1) * k_stride];
+                            let kj = pk * m.jmax + j;
+                            let ton = rec[lay.ton() + sc];
+                            t_sc[kj] += ton;
+                            let v = rec[lay.v() + sc] / ton;
+                            vlo_sc[kj] = vlo_sc[kj].min(v);
+                            vhi_sc[kj] = vhi_sc[kj].max(v);
+                            for q in 0..nq {
+                                let g = view.attributes[q][u * s + sc];
+                                lo_sc[kj * nq + q] = lo_sc[kj * nq + q].min(g);
+                                hi_sc[kj * nq + q] = hi_sc[kj * nq + q].max(g);
+                            }
+                            for (r, meas) in m.measure.iter().enumerate() {
+                                let gs = m.grade_slot[r];
+                                if gs == NONE {
+                                    let a =
+                                        if matches!(meas, Measure::Tonnes | Measure::Attr(_, None))
+                                        {
+                                            0.0
+                                        } else {
+                                            rec[lay.a(r) + sc] / ton
+                                        };
+                                    let o = kj * nr + r;
+                                    up_ng[o] = up_ng[o].max(a);
+                                    dn_ng[o] = dn_ng[o].min(a);
+                                } else {
+                                    let a = rec[lay.a(r) + sc] / ton;
+                                    let bb = rec[lay.b_grade(gs) + sc] / ton;
+                                    let base = (kj * ng + gs) * tt;
+                                    for t in 0..tt {
+                                        let q_rt = r * tt + t;
+                                        up_gr[base + t] = up_gr[base + t].max(a - m.gu[q_rt] * bb);
+                                        dn_gr[base + t] = dn_gr[base + t].min(a - m.gl[q_rt] * bb);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+        }
+        Ok(())
+    })?;
+
+    let nks = nkj * s;
     let mut x = Relaxation {
         tonnes: vec![0.0; nks],
         v_lo: vec![inf; nks],
@@ -371,45 +625,35 @@ pub(crate) fn relaxation(
         up: vec![ninf; nks * nr * tt],
         dn: vec![inf; nks * nr * tt],
     };
-    let lay = m.layout();
-    let k = lay.k();
-    let (mut coef, mut dest) = (Vec::new(), Vec::new());
-    stream(src, chunk_units, &mut |view| {
-        m.chunk(&view, &mut coef, &mut dest);
-        for u in 0..view.num_units {
-            let rec = &coef[u * k..(u + 1) * k];
-            for sc in 0..s {
-                let Some((pk, j)) = m.bin(&view, u, sc) else {
-                    continue;
-                };
-                let b = (pk * m.jmax + j) * s + sc;
-                // Eligibility needs positive tonnes.
-                let ton = rec[lay.ton() + sc];
-                x.tonnes[b] += ton;
-                let v = rec[lay.v() + sc] / ton;
-                x.v_lo[b] = x.v_lo[b].min(v);
-                x.v_hi[b] = x.v_hi[b].max(v);
-                for q in 0..nq {
-                    let g = view.attributes[q][u * s + sc];
-                    x.lo[b * nq + q] = x.lo[b * nq + q].min(g);
-                    x.hi[b * nq + q] = x.hi[b * nq + q].max(g);
-                }
-                for (r, meas) in m.measure.iter().enumerate() {
-                    let (a, bb) = if matches!(meas, Measure::Tonnes | Measure::Attr(_, None)) {
-                        (0.0, 0.0)
-                    } else {
-                        (rec[lay.a(r) + sc] / ton, rec[lay.b(r) + sc] / ton)
-                    };
-                    for t in 0..tt {
-                        let (o, q) = ((b * nr + r) * tt + t, r * tt + t);
-                        x.up[o] = x.up[o].max(a - m.gu[q] * bb);
-                        x.dn[o] = x.dn[o].min(a - m.gl[q] * bb);
-                    }
+    for kj in 0..nkj {
+        for sc in 0..s {
+            let b = kj * s + sc;
+            let src_idx = sc * nkj + kj;
+            x.tonnes[b] = tonnes_s[src_idx];
+            x.v_lo[b] = v_lo_s[src_idx];
+            x.v_hi[b] = v_hi_s[src_idx];
+            for q in 0..nq {
+                x.lo[b * nq + q] = lo_s[src_idx * nq + q];
+                x.hi[b * nq + q] = hi_s[src_idx * nq + q];
+            }
+            for r in 0..nr {
+                let gs = m.grade_slot[r];
+                let dst_base = (b * nr + r) * tt;
+                if gs == NONE {
+                    let u_val = up_ng_s[src_idx * nr + r];
+                    let d_val = dn_ng_s[src_idx * nr + r];
+                    x.up[dst_base..dst_base + tt].fill(u_val);
+                    x.dn[dst_base..dst_base + tt].fill(d_val);
+                } else {
+                    let src_base = (src_idx * ng + gs) * tt;
+                    x.up[dst_base..dst_base + tt]
+                        .copy_from_slice(&up_gr_s[src_base..src_base + tt]);
+                    x.dn[dst_base..dst_base + tt]
+                        .copy_from_slice(&dn_gr_s[src_base..src_base + tt]);
                 }
             }
         }
-        Ok(())
-    })?;
+    }
     Ok(x)
 }
 
@@ -423,14 +667,40 @@ pub(crate) struct PileRows {
     pub cap: Vec<usize>,
 }
 
-/// A stockpile column of the relaxation: objective, upper bound, and entries.
-pub(crate) struct PileCol {
-    pub obj: f64,
-    pub ub: f64,
-    pub entries: Vec<(usize, f64)>,
+/// Flat CSR storage of the stockpile columns of the relaxation: objective, upper bound, and
+/// row-coefficient entries without per-column heap allocations.
+pub(crate) struct PileCols {
+    pub obj: Vec<f64>,
+    pub ub: Vec<f64>,
+    pub offsets: Vec<usize>,
+    pub rows: Vec<usize>,
+    pub vals: Vec<f64>,
 }
 
-pub(crate) const NONE: usize = usize::MAX;
+impl PileCols {
+    fn with_capacity(ncols: usize, nnz: usize) -> Self {
+        let mut offsets = Vec::with_capacity(ncols + 1);
+        offsets.push(0);
+        Self {
+            obj: Vec::with_capacity(ncols),
+            ub: Vec::with_capacity(ncols),
+            offsets,
+            rows: Vec::with_capacity(nnz),
+            vals: Vec::with_capacity(nnz),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, obj: f64, ub: f64, entries: &[(usize, f64)]) {
+        self.obj.push(obj);
+        self.ub.push(ub);
+        for &(r, v) in entries {
+            self.rows.push(r);
+            self.vals.push(v);
+        }
+        self.offsets.push(self.rows.len());
+    }
+}
 
 /// Adds the stockpile rows. `link` holds the entries of the first-stage columns in each link
 /// row when those columns already exist; otherwise they come later.
@@ -506,9 +776,11 @@ pub(crate) fn pile_columns(
     lp: &mut LpModel,
     rows: &PileRows,
     idx: &RowIndex,
-) -> Result<Vec<PileCol>> {
+) -> Result<PileCols> {
     let (tt, s, nr, nq) = (m.tt, m.s, m.nr, m.nq);
-    let mut cols = Vec::new();
+    let est_cols = m.piles.len() * m.jmax * tt * s * 3;
+    let mut cols = PileCols::with_capacity(est_cols, est_cols * (nr + 3));
+    let mut e: Vec<(usize, f64)> = Vec::with_capacity(2 * nr + 5);
     for (k, p, kj) in m.pile_bins() {
         for sc in 0..s {
             let b = kj * s + sc;
@@ -519,17 +791,10 @@ pub(crate) fn pile_columns(
             let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
             for t in 0..tt {
                 let i = (kj * tt + t) * s + sc;
-                let mut add = |cash: f64, mut entries: Vec<(usize, f64)>| -> Result<()> {
-                    if m.cvar_rows {
-                        entries.push((idx.cv[t * s + sc], -cash));
-                    }
-                    let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
-                    lp.add_col_with(obj, 0.0, ub, &entries)?;
-                    cols.push(PileCol { obj, ub, entries });
-                    Ok(())
-                };
                 // Diverted tonnes: the least value and the row terms that help most.
-                let mut e = vec![(rows.link[i], 1.0), (rows.stock[i], -1.0)];
+                e.clear();
+                e.push((rows.link[i], 1.0));
+                e.push((rows.stock[i], -1.0));
                 for r in 0..nr {
                     let (q, o) = (r * tt + t, (b * nr + r) * tt + t);
                     if m.has_up[q] {
@@ -539,11 +804,19 @@ pub(crate) fn pile_columns(
                         e.push((idx.lo[q * s + sc], rel.dn[o]));
                     }
                 }
-                add(m.df[t] * (-p.mine_cost - rel.v_lo[b]), e)?;
+                let cash = m.df[t] * (-p.mine_cost - rel.v_lo[b]);
+                if m.cvar_rows {
+                    e.push((idx.cv[t * s + sc], -cash));
+                }
+                let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
+                lp.add_col_with(obj, 0.0, ub, &e)?;
+                cols.push(obj, ub, &e);
+
                 for &d in &p.reclaim {
                     let q = m.dest_grade_attr(d);
                     let g = m.value_edge(d, q, ghi, glo);
-                    let mut e = vec![(rows.stock[i], 1.0)];
+                    e.clear();
+                    e.push((rows.stock[i], 1.0));
                     for r in 0..nr {
                         let qr = r * tt + t;
                         if m.has_up[qr] {
@@ -555,9 +828,17 @@ pub(crate) fn pile_columns(
                             e.push((idx.lo[qr * s + sc], -(ca - m.gl[qr] * cb)));
                         }
                     }
-                    add(m.df[t] * m.reclaim_value(k, d, g), e)?;
+                    let cash = m.df[t] * m.reclaim_value(k, d, g);
+                    if m.cvar_rows {
+                        e.push((idx.cv[t * s + sc], -cash));
+                    }
+                    let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
+                    lp.add_col_with(obj, 0.0, ub, &e)?;
+                    cols.push(obj, ub, &e);
                 }
-                let mut e = vec![(rows.stock[i], 1.0)];
+
+                e.clear();
+                e.push((rows.stock[i], 1.0));
                 if t + 1 < tt {
                     e.push((rows.stock[i + s], -1.0));
                 }
@@ -565,7 +846,13 @@ pub(crate) fn pile_columns(
                 if cap != NONE {
                     e.push((cap, 1.0));
                 }
-                add(-m.df[t] * p.holding, e)?;
+                let cash = -m.df[t] * p.holding;
+                if m.cvar_rows {
+                    e.push((idx.cv[t * s + sc], -cash));
+                }
+                let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
+                lp.add_col_with(obj, 0.0, ub, &e)?;
+                cols.push(obj, ub, &e);
             }
         }
     }
@@ -575,11 +862,17 @@ pub(crate) fn pile_columns(
 /// Lagrangian value of the stockpile columns at the row multipliers `y` (non-negative on the
 /// link and capacity rows): each column sits at its upper bound when its reduced cost is
 /// positive, plus the capacity terms. Valid for any such multipliers.
-pub(crate) fn pile_lagrangian(m: &Model, rows: &PileRows, cols: &[PileCol], y: &[f64]) -> f64 {
+pub(crate) fn pile_lagrangian(m: &Model, rows: &PileRows, cols: &PileCols, y: &[f64]) -> f64 {
     let mut out = 0.0;
-    for c in cols {
-        let rc = c.obj - c.entries.iter().map(|&(r, a)| y[r] * a).sum::<f64>();
-        out += rc.max(0.0) * c.ub;
+    for j in 0..cols.obj.len() {
+        let start = cols.offsets[j];
+        let end = cols.offsets[j + 1];
+        let mut dot = 0.0;
+        for (&r, &a) in cols.rows[start..end].iter().zip(&cols.vals[start..end]) {
+            dot += y[r] * a;
+        }
+        let rc = cols.obj[j] - dot;
+        out += rc.max(0.0) * cols.ub[j];
     }
     for (kt, &row) in rows.cap.iter().enumerate() {
         if row != NONE {
@@ -662,13 +955,15 @@ pub(crate) struct ScenarioPlan {
 }
 
 fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>, Vec<f64>)> {
-    let (tt, s, nr, nd, jj) = (m.tt, m.s, m.nr, m.dests.len(), m.jmax);
+    let (tt, s, nr, ng, nd, jj) = (m.tt, m.s, m.nr, m.ng, m.dests.len(), m.jmax);
     let rec = &sums.rec;
     let nkj = m.piles.len() * jj;
     let inf = f64::INFINITY;
     let mut lp = LpModel::new(Sense::Maximize);
     let mut th: Vec<Option<usize>> = vec![None; nkj * tt];
     let mut rc: Vec<Option<usize>> = vec![None; nkj * nd * tt];
+    let mut row: Vec<(usize, f64)> = Vec::with_capacity(nd + 4);
+    let mut terms: Vec<(usize, f64)> = Vec::new();
     for (k, p) in m.piles.iter().enumerate() {
         let mut cap: Vec<Vec<(usize, f64)>> = vec![Vec::new(); tt];
         for j in 0..p.bins() {
@@ -681,7 +976,7 @@ fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>
             for t in 0..tt {
                 let x = sums.at(kj, t, sc);
                 let e = x[Rec::E];
-                let mut row = Vec::with_capacity(p.reclaim.len() + 3);
+                row.clear();
                 if e > 0.0 {
                     let c = lp.add_col(m.df[t] * (-e * p.mine_cost - x[Rec::V]), 0.0, 1.0)?;
                     th[kj * tt + t] = Some(c);
@@ -706,15 +1001,21 @@ fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>
             }
         }
         if p.capacity.is_finite() {
-            for row in cap.iter().filter(|r| !r.is_empty()) {
-                lp.add_row(f64::NEG_INFINITY, p.capacity, row)?;
+            for cap_row in cap.iter().filter(|r| !r.is_empty()) {
+                lp.add_row(f64::NEG_INFINITY, p.capacity, cap_row)?;
             }
         }
     }
     for r in 0..nr {
+        let gs = m.grade_slot[r];
         for t in 0..tt {
             let key = r * tt + t;
-            let (a0, b0) = (agg.a[(t * nr + r) * s + sc], agg.b[(t * nr + r) * s + sc]);
+            let a0 = agg.a[(t * nr + r) * s + sc];
+            let b0 = if gs != NONE {
+                agg.b[(t * ng + gs) * s + sc]
+            } else {
+                0.0
+            };
             for upper in [true, false] {
                 let (has, pen, g) = if upper {
                     (m.has_up[key], m.c_plus[r], m.gu[key])
@@ -725,11 +1026,12 @@ fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>
                     continue;
                 }
                 // Terms of the row quantity A - g B in the stockpile columns.
-                let mut terms = Vec::new();
+                terms.clear();
                 for (_, p, kj) in m.pile_bins() {
                     if let Some(c) = th[kj * tt + t] {
                         let x = sums.at(kj, t, sc);
-                        let v = -(x[rec.a(r)] - g * x[rec.b(r)]);
+                        let xb = if gs != NONE { x[rec.b_grade(gs)] } else { 0.0 };
+                        let v = -(x[rec.a(r)] - g * xb);
                         if v != 0.0 {
                             terms.push((c, v));
                         }
@@ -756,7 +1058,8 @@ fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>
                     (-1.0, m.lc[key] - q0)
                 };
                 let dev = lp.add_col(-m.rf[t] * pen, 0.0, inf)?;
-                let mut row = vec![(dev, 1.0)];
+                row.clear();
+                row.push((dev, 1.0));
                 row.extend(terms.iter().map(|&(c, v)| (c, -sign * v)));
                 lp.add_row(rhs, inf, &row)?;
             }
@@ -793,7 +1096,7 @@ pub(crate) fn plan_scenario(
     sc: usize,
 ) -> Result<ScenarioPlan> {
     let (theta, mut reclaim) = solve_lp(m, sums, agg, sc)?;
-    let (tt, s, nr, nd, nq, jj) = (m.tt, m.s, m.nr, m.dests.len(), m.nq, m.jmax);
+    let (tt, s, nr, ng, nd, nq, jj) = (m.tt, m.s, m.nr, m.ng, m.dests.len(), m.nq, m.jmax);
     let rec = &sums.rec;
     let nkj = m.piles.len() * jj;
     let mut inflow = vec![0.0; nkj * tt];
@@ -808,9 +1111,12 @@ pub(crate) fn plan_scenario(
     let mut a_up = vec![0.0; nr * tt];
     let mut b = vec![0.0; nr * tt];
     for r in 0..nr {
+        let gs = m.grade_slot[r];
         for t in 0..tt {
             a_up[r * tt + t] = agg.a[(t * nr + r) * s + sc];
-            b[r * tt + t] = agg.b[(t * nr + r) * s + sc];
+            if gs != NONE {
+                b[r * tt + t] = agg.b[(t * ng + gs) * s + sc];
+            }
         }
     }
     let (mut a_lo, mut a_true) = (a_up.clone(), a_up.clone());
@@ -833,7 +1139,13 @@ pub(crate) fn plan_scenario(
             v_bin[t] += diverted;
             v_true[t] += diverted;
             for r in 0..nr {
-                let (da, db) = (th * x[rec.a(r)], th * x[rec.b(r)]);
+                let da = th * x[rec.a(r)];
+                let gs = m.grade_slot[r];
+                let db = if gs != NONE {
+                    th * x[rec.b_grade(gs)]
+                } else {
+                    0.0
+                };
                 a_up[r * tt + t] -= da;
                 a_lo[r * tt + t] -= da;
                 a_true[r * tt + t] -= da;

@@ -6,7 +6,7 @@ use minescheduling_core::{Problem, Result, UNMINED};
 
 use crate::bz::{EtaBox, RowIndex, first_stage_entries, second_stage_columns};
 use crate::eval::{Agg, PeriodEval};
-use crate::model::Model;
+use crate::model::{ChunkMode, Model, NONE};
 use crate::stockpile::{Relaxation, pile_columns, pile_rows};
 use crate::store::{ChunkedRealizationSource, stream};
 
@@ -27,7 +27,7 @@ pub(crate) fn build(
     eta: &EtaBox,
     rel: Option<&Relaxation>,
 ) -> Result<LpModel> {
-    let (n, tt, s, nr) = (m.n, m.tt, m.s, m.nr);
+    let (n, tt, s, nr, ng) = (m.n, m.tt, m.s, m.nr, m.ng);
     let lay = m.layout();
     let k = lay.k();
     let mut lp = LpModel::new(Sense::Maximize);
@@ -66,7 +66,7 @@ pub(crate) fn build(
         None => Vec::new(),
     };
     stream(src, chunk_units, &mut |view| {
-        m.chunk(&view, &mut coef, &mut dest);
+        m.chunk_mode(&view, ChunkMode::Schedule, &mut coef, &mut dest);
         for u in 0..view.num_units {
             let i = view.first_unit + u;
             let rec = &coef[u * k..(u + 1) * k];
@@ -93,7 +93,7 @@ pub(crate) fn build(
                     t,
                     v,
                     &ab[..nr * s],
-                    &ab[nr * s..2 * nr * s],
+                    &ab[nr * s..(nr + ng) * s],
                     &mut e,
                 );
                 for &(row, val) in &e {
@@ -148,11 +148,13 @@ pub(crate) fn solve(
         }
     }
     for r in 0..nr {
+        let gs = m.grade_slot[r];
         for t in 0..tt {
             let q = r * tt + t;
             let (_, a, b) = start_agg.period(m, t);
             for sc in 0..s {
-                let (dp, dm) = m.deviation(r, t, a[r * s + sc], b[r * s + sc]);
+                let bv = if gs != NONE { b[gs * s + sc] } else { 0.0 };
+                let (dp, dm) = m.deviation(r, t, a[r * s + sc], bv);
                 if m.has_up[q] {
                     x0.push(dp);
                 }
