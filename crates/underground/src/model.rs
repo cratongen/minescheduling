@@ -26,12 +26,30 @@
 use mineplanning_solver::{LpModel, Sense};
 use minescheduling_core::Result;
 
-use crate::cpm::backward_duration;
+use crate::cpm::DONE_TOL;
 use crate::order::{add_le, positions};
 use crate::plan::{Instance, Plan};
 
 /// Progress in one period below which a solver's tolerance explains it.
 const PROFILE_TOL: f64 = 1e-5;
+
+/// Fewest active periods in `es..=t` whose rates sum to at least `1 - DONE_TOL`.
+///
+/// Progress may pause between active periods (`0 <= W[a,s] - W[a,s-1] <= rho[a,s] u[a,s]`),
+/// so any subset of `es..=t` is valid; summing the largest rates in `rho[es..=t]` gives the
+/// exact minimum number of active periods needed to finish by period `t`.
+fn fewest_active_periods(rho: &[f64], es: usize, t: usize) -> Option<usize> {
+    let mut rates: Vec<f64> = rho[es..=t].to_vec();
+    rates.sort_by(|a, b| b.total_cmp(a));
+    let mut cum = 0.0;
+    for (k, r) in rates.into_iter().enumerate() {
+        cum += r;
+        if cum >= 1.0 - DONE_TOL {
+            return Some(k + 1);
+        }
+    }
+    None
+}
 
 pub(crate) struct ActivityModel {
     pub lp: LpModel,
@@ -118,12 +136,13 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
             }
         }
         let rho = &inst.rho[a * tt..(a + 1) * tt];
-        let mut fewest = usize::MAX;
         for t in ef..tt {
             let ct = c[a * tt + t].expect("completion column");
             add_le(&mut lp, ct, w[a * tt + t].expect("progress column"))?;
-            fewest = fewest.min(backward_duration(rho, t).unwrap_or(usize::MAX));
-            if u[a * tt + t].is_some() && (2..=tt).contains(&fewest) {
+            if u[a * tt + t].is_some()
+                && let Some(fewest) = fewest_active_periods(rho, es, t)
+                && (2..=tt).contains(&fewest)
+            {
                 let mut e: Vec<(usize, f64)> = (es..=t)
                     .map(|s| (u[a * tt + s].expect("active column"), -1.0))
                     .collect();

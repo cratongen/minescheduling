@@ -90,7 +90,7 @@ py_class!(PyParentPeriodTarget, "ParentPeriodTarget", ParentPeriodTarget, {
             strict_reconciliation: bool,
         ) -> PyResult<Self> {
             wrap(ParentPeriodTarget::new(
-                parent_period, unit_mask.as_slice()?.to_vec(),
+                parent_period, unit_mask.as_array().iter().copied().collect(),
                 target_ore_tonnes.unwrap_or_default(), target_metal.unwrap_or_default(), strict_reconciliation,
             ))
         }

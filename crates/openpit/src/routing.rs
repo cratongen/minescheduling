@@ -1120,6 +1120,7 @@ impl StockpileSchedule {
     /// Worst relative error of the bin mass and metal balances, the period mass balance, and
     /// the routing fractions. `SolverError` above `1e-9`.
     pub fn verify_balance(&self) -> Result<f64> {
+        let fail = |msg: String| SchedulingError::SolverError(format!("stockpile balance: {msg}"));
         let (n, tt, nd) = (
             self.num_blocks(),
             self.num_periods(),
@@ -1128,48 +1129,92 @@ impl StockpileSchedule {
         let (nk, jj, nq) = (self.stockpiles.len(), self.max_bins, self.attributes.len());
         let ns = nd + nk;
         let attrs: Vec<&Vec<f64>> = self.attributes.values().collect();
+        if self.tonnes.iter().any(|v| !v.is_finite())
+            || self.routing.iter().any(|v| !v.is_finite())
+            || self.bin_inflow_tonnes.iter().any(|v| !v.is_finite())
+            || self.bin_reclaim_tonnes.iter().any(|v| !v.is_finite())
+            || self.bin_closing_tonnes.iter().any(|v| !v.is_finite())
+        {
+            return Err(fail("non-finite tonnes or routing value".into()));
+        }
+        let total_tonnes: f64 = self.tonnes.iter().sum();
+        if !total_tonnes.is_finite() {
+            return Err(fail("non-finite total tonnes".into()));
+        }
+        let scale = total_tonnes.max(1.0);
         let mut worst: f64 = 0.0;
-        let scale = self.tonnes.iter().sum::<f64>().max(1.0);
+        let mut see = |v: f64| -> Result<()> {
+            if !v.is_finite() {
+                return Err(fail("non-finite balance residual".into()));
+            }
+            worst = worst.max(v);
+            Ok(())
+        };
         for i in 0..n {
-            let sum: f64 = self.routing[i * ns..(i + 1) * ns].iter().sum();
+            let row = &self.routing[i * ns..(i + 1) * ns];
+            for &f in row {
+                see((-f).max(0.0))?;
+            }
+            let sum: f64 = row.iter().sum();
             let want = if self.period[i] >= 0 { 1.0 } else { 0.0 };
-            worst = worst.max((sum - want).abs());
+            see((sum - want).abs())?;
         }
         for k in 0..nk {
             for j in 0..jj {
+                let mut bin_tonnes = 0.0;
                 let mut tons = vec![0.0; tt];
                 let mut mass = vec![vec![0.0; nq]; tt];
                 for i in 0..n {
-                    if self.bin_of[k * n + i] == j as i32 && self.period[i] >= 0 {
-                        let f = self.routing[i * ns + nd + k] * self.tonnes[i];
-                        tons[self.period[i] as usize] += f;
-                        for q in 0..nq {
-                            mass[self.period[i] as usize][q] += f * attrs[q][i];
+                    if self.bin_of[k * n + i] == j as i32 {
+                        bin_tonnes += self.tonnes[i];
+                        if self.period[i] >= 0 {
+                            let f = self.routing[i * ns + nd + k] * self.tonnes[i];
+                            tons[self.period[i] as usize] += f;
+                            for q in 0..nq {
+                                if !attrs[q][i].is_finite() {
+                                    return Err(fail(format!(
+                                        "non-finite attribute {q} on block {i}"
+                                    )));
+                                }
+                                mass[self.period[i] as usize][q] += f * attrs[q][i];
+                            }
                         }
                     }
                 }
                 let (mut close, mut close_mass) = (0.0, vec![0.0; nq]);
                 for t in 0..tt {
                     let si = (k * jj + j) * tt + t;
-                    let out: f64 = (0..nd)
-                        .map(|d| self.bin_reclaim_tonnes[((k * jj + j) * nd + d) * tt + t])
-                        .sum();
+                    let mut out = 0.0;
+                    for d in 0..nd {
+                        let r = self.bin_reclaim_tonnes[((k * jj + j) * nd + d) * tt + t];
+                        see((-r).max(0.0) / scale)?;
+                        out += r;
+                    }
+                    see((tons[t] - self.bin_inflow_tonnes[si]).abs() / scale)?;
                     let expect = close + tons[t] - out;
-                    worst = worst.max((expect - self.bin_closing_tonnes[si]).abs() / scale);
-                    worst = worst.max((-expect).max(0.0) / scale);
-                    for q in 0..nq {
-                        let g = self.mixed_grade[si * nq + q];
-                        let m = close_mass[q] + mass[t][q] - g * out;
-                        let mscale = (close_mass[q] + mass[t][q]).abs().max(1.0);
-                        worst = worst.max((-m).max(0.0) / mscale);
-                        worst = worst.max((m - g * self.bin_closing_tonnes[si]).abs() / mscale);
-                        close_mass[q] = m;
+                    see((expect - self.bin_closing_tonnes[si]).abs() / scale)?;
+                    see((-expect).max(0.0) / scale)?;
+                    see((-self.bin_closing_tonnes[si]).max(0.0) / scale)?;
+                    if bin_tonnes > 0.0 {
+                        for q in 0..nq {
+                            let g = self.mixed_grade[si * nq + q];
+                            if !g.is_finite() {
+                                return Err(fail(format!(
+                                    "non-finite mixed_grade at pile {k}, bin {j}, period {t}, attr {q}"
+                                )));
+                            }
+                            let m = close_mass[q] + mass[t][q] - g * out;
+                            let mscale = (close_mass[q] + mass[t][q]).abs().max(1.0);
+                            see((-m).max(0.0) / mscale)?;
+                            see((m - g * self.bin_closing_tonnes[si]).abs() / mscale)?;
+                            close_mass[q] = m;
+                        }
                     }
                     close = self.bin_closing_tonnes[si];
                 }
             }
         }
-        if worst > 1e-9 {
+        if !(worst <= 1e-9) {
             return Err(SchedulingError::SolverError(format!(
                 "stockpile schedule balance is off by {worst:e} (relative)"
             )));
@@ -1186,13 +1231,28 @@ impl StockpileSchedule {
             self.attributes.len(),
         );
         let ok = self.period.len() == n
+            && self.period.iter().all(|&p| p >= -1 && p < tt as i32)
+            && self.attributes.values().all(|c| c.len() == n)
             && self.routing.len() == n * (nd + nk)
             && self.bin_of.len() == nk * n
+            && self
+                .bin_of
+                .iter()
+                .all(|&b| b == -1 || (b >= 0 && (b as usize) < jj))
+            && self.bin_edges.len() == nk
+            && self.bin_edges.iter().all(|e| {
+                e.is_empty()
+                    || (e.len() >= 2
+                        && e.len() - 1 <= jj
+                        && e.iter().all(|v| v.is_finite())
+                        && e.windows(2).all(|w| w[0] < w[1]))
+            })
             && self.bin_inflow_tonnes.len() == nk * jj * tt
             && self.bin_closing_tonnes.len() == nk * jj * tt
             && self.bin_reclaim_tonnes.len() == nk * jj * nd * tt
             && self.mixed_grade.len() == nk * jj * tt * nq
             && self.bin_lower.len() == nk * jj * nq
+            && self.bin_upper.len() == nk * jj * nq
             && self.cash_flow.len() == tt;
         if !ok {
             return Err(invalid(

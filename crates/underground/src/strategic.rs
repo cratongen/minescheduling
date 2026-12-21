@@ -893,9 +893,11 @@ impl<'a> Builder<'a> {
     }
 
     /// Routes the stopes of every period again under the blending bounds, those that make most
-    /// room for others first. What no destination takes earns nothing.
-    fn blend(&mut self) {
+    /// room for others first. What no destination takes earns nothing. Returns whether every
+    /// mined stope was routed under all limits.
+    fn blend(&mut self) -> bool {
         let (inst, nd) = (self.inst, self.inst.nd);
+        let mut all_routed = true;
         for t in 0..inst.tt {
             let need = |k: usize| -> f64 {
                 inst.limits[inst.tonnages..]
@@ -909,16 +911,18 @@ impl<'a> Builder<'a> {
                 .map(|k| (need(k), k))
                 .collect();
             here.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            for &(_, k) in &here {
-                self.ship(k, t, -1.0);
+            for c in 0..inst.limits.len() {
+                self.load[c * inst.tt + t] = 0.0;
             }
             for &(_, k) in &here {
                 if self.send(k, t, inst.limits.len()).is_none() {
                     self.route[k * nd..(k + 1) * nd].fill(0.0);
+                    all_routed = false;
                 }
                 self.ship(k, t, 1.0);
             }
         }
+        all_routed
     }
 
     /// Adds (`sign` 1) or removes (-1) what stope `k` uses in its periods.
@@ -1090,42 +1094,91 @@ impl<'a> Builder<'a> {
         inst.df[p] * (self.routed_value(k) - inst.stope_cost[k]) - inst.df[f] * inst.fill_cost[k]
     }
 
+    fn current_value(&self) -> f64 {
+        let inst = self.inst;
+        let stopes: f64 = (0..inst.m)
+            .filter(|&k| self.s.p[k] >= 0)
+            .map(|k| self.stope_value(k))
+            .sum();
+        let levels: f64 = (0..inst.nl)
+            .filter(|&l| self.s.o[l] >= 0)
+            .map(|l| inst.df[self.s.o[l] as usize] * inst.capital[l])
+            .sum();
+        stopes - levels
+    }
+
     /// Drops the stopes and levels that lose value together, then puts off the openings and
     /// fills nothing waits for. Returns the value with the routing of `send`.
     fn finish(&mut self) -> f64 {
         let inst = self.inst;
         let (m, nl, tt) = (inst.m, inst.nl, inst.tt);
-        if inst.tonnages < inst.limits.len() {
-            self.blend();
+        let has_blend = inst.tonnages < inst.limits.len();
+        let mut routed = if has_blend { self.blend() } else { true };
+        let saved = (has_blend && routed).then(|| {
+            (
+                self.current_value(),
+                self.s.clone(),
+                self.dev.clone(),
+                self.fill.clone(),
+                self.opened.clone(),
+                self.route.clone(),
+            )
+        });
+        loop {
+            let (mut node, mut weight) = (vec![u32::MAX; m + nl], Vec::new());
+            for k in (0..m).filter(|&k| self.s.p[k] >= 0) {
+                node[k] = weight.len() as u32;
+                weight.push(self.stope_value(k));
+            }
+            if weight.is_empty() {
+                for l in 0..nl {
+                    if self.s.o[l] >= 0 {
+                        self.move_level(l, -1);
+                    }
+                }
+                routed = true;
+                break;
+            }
+            for l in (0..nl).filter(|&l| self.s.o[l] >= 0) {
+                node[m + l] = weight.len() as u32;
+                weight.push(-inst.df[self.s.o[l] as usize] * inst.capital[l]);
+            }
+            let mut arcs = Vec::new();
+            for k in (0..m).filter(|&k| node[k] != u32::MAX) {
+                arcs.push((node[k], node[m + inst.level_of[k]]));
+                arcs.extend(inst.preds[k].iter().map(|&(j, _)| (node[k], node[j])));
+            }
+            for l in (0..nl).filter(|&l| node[m + l] != u32::MAX) {
+                arcs.extend(
+                    inst.level_preds[l]
+                        .iter()
+                        .map(|&p| (node[m + l], node[m + p])),
+                );
+            }
+            let keep = closure(weight, arcs);
+            let mut dropped = false;
+            for k in (0..m).filter(|&k| node[k] != u32::MAX && !keep[node[k] as usize]) {
+                self.book(k, -1.0);
+                dropped = true;
+            }
+            for l in (0..nl).filter(|&l| node[m + l] != u32::MAX && !keep[node[m + l] as usize]) {
+                self.move_level(l, -1);
+            }
+            if !has_blend || !dropped {
+                break;
+            }
+            routed = self.blend();
         }
-        let (mut node, mut weight) = (vec![u32::MAX; m + nl], Vec::new());
-        for k in (0..m).filter(|&k| self.s.p[k] >= 0) {
-            node[k] = weight.len() as u32;
-            weight.push(self.stope_value(k));
+        if let Some((v_before, s, dev, fill, opened, route)) = saved {
+            let v_after = self.current_value();
+            if !routed || v_before > v_after + 1e-9 * v_before.abs().max(1.0) {
+                (self.s, self.dev, self.fill, self.opened, self.route) =
+                    (s, dev, fill, opened, route);
+            }
         }
-        if weight.is_empty() {
+        if self.s.p.iter().all(|&p| p < 0) {
             self.s = inst.empty();
             return 0.0;
-        }
-        for l in (0..nl).filter(|&l| self.s.o[l] >= 0) {
-            node[m + l] = weight.len() as u32;
-            weight.push(-inst.df[self.s.o[l] as usize] * inst.capital[l]);
-        }
-        let mut arcs = Vec::new();
-        for k in (0..m).filter(|&k| node[k] != u32::MAX) {
-            arcs.push((node[k], node[m + inst.level_of[k]]));
-            arcs.extend(inst.preds[k].iter().map(|&(j, _)| (node[k], node[j])));
-        }
-        for l in (0..nl).filter(|&l| node[m + l] != u32::MAX) {
-            arcs.extend(
-                inst.level_preds[l]
-                    .iter()
-                    .map(|&p| (node[m + l], node[m + p])),
-            );
-        }
-        let keep = closure(weight, arcs);
-        for k in (0..m).filter(|&k| node[k] != u32::MAX && !keep[node[k] as usize]) {
-            self.book(k, -1.0);
         }
         let mut due = vec![None; nl];
         for k in (0..m).filter(|&k| self.s.p[k] >= 0) {
@@ -1171,15 +1224,7 @@ impl<'a> Builder<'a> {
                 self.s.f[k] = f as i32;
             }
         }
-        let stopes: f64 = (0..m)
-            .filter(|&k| self.s.p[k] >= 0)
-            .map(|k| self.stope_value(k))
-            .sum();
-        let levels: f64 = (0..nl)
-            .filter(|&l| self.s.o[l] >= 0)
-            .map(|l| inst.df[self.s.o[l] as usize] * inst.capital[l])
-            .sum();
-        stopes - levels
+        self.current_value()
     }
 }
 
@@ -1766,8 +1811,7 @@ impl Strat {
             let s = best.0.clone();
             let anchor = |p: i32| usize::try_from(p).unwrap_or(tt);
             let mut fams: Vec<(usize, u8, usize)> = (0..inst.nl)
-                .filter(|&l| anchor(s.o[l]) >= a)
-                .map(|l| (0, 0, l))
+                .filter_map(|l| anchor(s.o[l]).checked_sub(a).map(|d| (d, 0u8, l)))
                 .chain((0..inst.m).flat_map(|k| {
                     [(1u8, s.p[k]), (2u8, s.f[k])]
                         .into_iter()
@@ -1777,22 +1821,26 @@ impl Strat {
             fams.sort_unstable();
             let mut free = vec![false; self.lp.num_cols()];
             let mut count = 0usize;
-            for t in a..b {
-                for l in 0..inst.nl {
-                    if let Some(j) = self.v[l * tt + t] {
-                        free[j] = true;
-                        count += 1;
-                    }
-                }
-            }
             let mut chosen = Vec::new();
             for &(_, kind, i) in &fams {
                 let cols: Vec<usize> = (a..b).filter_map(|t| self.col(kind, i, t)).collect();
-                if cols.is_empty() || count + cols.len() > settings.max_window_free_vars {
+                if cols.is_empty() {
                     continue;
                 }
-                count += cols.len();
-                for j in cols {
+                let vcols: Vec<usize> = if kind == 1 {
+                    let l = inst.level_of[i];
+                    (a..b)
+                        .filter_map(|t| self.v[l * tt + t])
+                        .filter(|&j| !free[j])
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if count + cols.len() + vcols.len() > settings.max_window_free_vars {
+                    continue;
+                }
+                count += cols.len() + vcols.len();
+                for j in cols.into_iter().chain(vcols) {
                     free[j] = true;
                 }
                 chosen.push((kind, i));

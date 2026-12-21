@@ -9,7 +9,7 @@ import numpy as np
 
 from minescheduling import _minescheduling as _ext
 from minescheduling._containers import OpenPitScheduleResult, Table, _RustWrapper, _TableView
-from minescheduling.errors import InvalidInput
+from minescheduling.errors import InvalidInput, SolverError
 
 
 class PeriodReport(_TableView, _RustWrapper):
@@ -101,7 +101,7 @@ class _Flows:
 
     def add(self, period: Any, source: Any, sink: Any, tonnes: Any, metal: Any) -> None:
         t = np.asarray(tonnes, dtype=np.float64).reshape(-1)
-        keep, k = t > 0, len(t)
+        keep, k = t != 0, len(t)
         self.rows.append(
             (
                 np.broadcast_to(np.asarray(period, dtype=np.int64), (k,))[keep],
@@ -276,7 +276,9 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
     hz, nt, nd, p = res.horizon, res.num_periods, len(dests), np.asarray(res.scenario_probabilities)
     names = sorted({d.metal_attribute for d in dests if d.metal_attribute is not None and d.kind != "waste"})
     piles = list(res.stockpile_names)
-    direct_t, direct_m = np.asarray(res.destination_tonnes).copy(), np.asarray(res.destination_metal).copy()
+    dest_t = np.asarray(res.destination_tonnes)
+    dest_m = np.asarray(res.destination_metal)
+    direct_t, direct_m = dest_t.copy(), dest_m.copy()
     flows, pile_cols, closing = _Flows(nt, names), [], []
     t_idx = np.arange(nt)
     if piles:
@@ -285,6 +287,8 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
         out = reclaim.sum(axis=2)
         prev_m = np.concatenate([np.zeros_like(close_m[..., :1, :]), close_m[..., :-1, :]], axis=-2)
         reclaimed_m = prev_m + in_m - close_m
+        rm_scale = np.maximum(1.0, np.abs(prev_m) + np.abs(in_m))
+        reclaimed_m = np.where((reclaimed_m < 0.0) & (reclaimed_m >= -1e-9 * rm_scale), 0.0, reclaimed_m)
         share = np.divide(reclaim, out[:, :, None], out=np.zeros_like(reclaim), where=out[:, :, None] > 0)
         inflow = res.bin_inflow_tonnes
         for k, name in enumerate(piles):
@@ -308,6 +312,12 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
                 (f"{name}_reclaim_tonnes", reclaim[k].sum(axis=(0, 1))),
                 (f"{name}_closing_tonnes", res.bin_closing_tonnes[k].sum(axis=0)),
             ]
+        t_scale = np.maximum(1.0, np.abs(dest_t))
+        m_scale = np.maximum(1.0, np.abs(dest_m))
+        direct_t = np.where((direct_t < 0.0) & (direct_t >= -1e-9 * t_scale), 0.0, direct_t)
+        direct_m = np.where((direct_m < 0.0) & (direct_m >= -1e-9 * m_scale), 0.0, direct_m)
+        if np.any(direct_t < 0.0) or np.any(direct_m < 0.0):
+            raise SolverError("stockpile reclaim exceeds destination tonnes or metal")
     for d, rule in enumerate(dests):
         m = np.zeros((nt, len(names)))
         if rule.metal_attribute in names and rule.kind != "waste":
@@ -479,11 +489,16 @@ def activity_gantt_table(schedule: Any) -> Table:
         )
     elif isinstance(schedule, ShortTermScheduleResult):
         t = schedule.table()
-        level = (
-            _i64(np.round(schedule.attribute("level")))
-            if "level" in schedule.attribute_names
-            else np.zeros(len(t), dtype=np.int64)
-        )
+        if "level" in schedule.attribute_names:
+            raw_level = np.asarray(schedule.attribute("level"), dtype=np.float64)
+            if np.any(np.isinf(raw_level)):
+                raise InvalidInput("level attribute must not contain inf")
+            rounded = np.round(np.where(np.isnan(raw_level), 0.0, raw_level))
+            if np.any((rounded < -(2**62)) | (rounded > 2**62)):
+                raise InvalidInput("level attribute values do not fit in int64")
+            level = _i64(rounded)
+        else:
+            level = np.zeros(len(t), dtype=np.int64)
         args = (
             np.arange(len(t), dtype=np.int64),
             ["unit"] * len(t),

@@ -151,19 +151,20 @@ fn lane_cutoffs(cfg: &LaneConfig, step: &Step, value: f64) -> ([f64; 6], f64) {
     let gmh = deepest(&|c| step.ore[c] / rock <= h_cap / m_cap);
     let ghk = deepest(&|c| c > 0 && y * step.metal[c] / step.ore[c] * h_cap >= k_cap);
     let gmk = deepest(&|c| y * step.metal[c] / rock <= k_cap / m_cap);
-    // The median of (limit, limit, balance) clamps the balance between the limits in either
-    // order; gk can fall below gh when refining is loose.
+    // The median of (limit, limit, balance) clamps each balancing cut-off between its two
+    // limiting cut-offs (gk can fall below gh when refining is loose, so a plain clamp would
+    // see lo > hi). Lane's closed-form optimum is the median of the three clamped cut-offs;
+    // `cutoff_dp` solves the exact Bellman DP over all candidate grades without assuming
+    // `gh >= gk` (unimodal V_hk).
     let median = |a: f64, b: f64, c: f64| {
         let mut v = [a, b, c];
         v.sort_by(f64::total_cmp);
         v[1]
     };
-    let opt = median(
-        median(gm, gh, gmh),
-        median(gh, gk, ghk),
-        median(gm, gk, gmk),
-    );
-    ([gm, gh, gk, gmh, ghk, gmk], opt)
+    let g_mh = median(gm, gh, gmh);
+    let g_hk = median(gh, gk, ghk);
+    let g_mk = median(gm, gk, gmk);
+    ([gm, gh, gk, gmh, ghk, gmk], median(g_mh, g_hk, g_mk))
 }
 
 /// Exact backward DP, Lane's fixed point, and the breakeven policy, step by step.

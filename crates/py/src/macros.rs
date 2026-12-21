@@ -93,7 +93,11 @@ macro_rules! __py_acc {
     (@clauses $py:ident, $inner:ty, [$($acc:tt)*] eq(or_json); $($rest:tt)*) => {
         __py_acc! { @clauses $py, $inner, [$($acc)*
             fn __eq__(&self, other: &pyo3::Bound<'_, pyo3::PyAny>) -> bool {
-                other.cast::<Self>().is_ok_and(|o| { let o = o.get(); o.inner == self.inner || o.inner.to_json().ok() == self.inner.to_json().ok() })
+                other.cast::<Self>().is_ok_and(|o| {
+                    let o = o.get();
+                    o.inner == self.inner
+                        || matches!((o.inner.to_json(), self.inner.to_json()), (Ok(a), Ok(b)) if a == b)
+                })
             }
         ] $($rest)* }
     };

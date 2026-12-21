@@ -161,7 +161,16 @@ pub fn bin_edges(
         EdgeMethod::Quantile => quantile_starts(&s, bins),
     };
     let mut edges: Vec<f64> = starts.iter().map(|&a| v[a]).collect();
-    edges.push(v[n - 1]);
+    let mut top = v[n - 1];
+    if let Some(&last_start) = edges.last()
+        && !(last_start < top)
+    {
+        top = last_start.next_up();
+        if !top.is_finite() {
+            return Err(invalid("top bin edge overflows f64"));
+        }
+    }
+    edges.push(top);
     let mut cost = 0.0;
     for j in 0..bins {
         let b = if j + 1 < bins { starts[j + 1] } else { n };
@@ -172,6 +181,9 @@ pub fn bin_edges(
 
 /// Bin of grade `g` under `edges`, or None outside `[a_0, a_J]`.
 pub fn bin_of(edges: &[f64], g: f64) -> Option<usize> {
+    if edges.len() < 2 {
+        return None;
+    }
     let jmax = edges.len() - 1;
     if !(g >= edges[0] && g <= edges[jmax]) {
         return None;

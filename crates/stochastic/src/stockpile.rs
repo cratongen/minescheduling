@@ -19,6 +19,18 @@
 //! grade where a higher grade pays or on a shortfall side, the highest on a surplus side. Perfect
 //! mixing keeps the true reclaimed grade between the two, so the true value of the plan is at
 //! least its binned value and exceeds it by at most `delta`.
+//!
+//! ## Recourse LP optimality scope under `PeriodCvar`
+//!
+//! Each realization's recourse LP maximizes `sum_t CF_{t,s}` independently of the other
+//! realizations, so `v_bin[s] >= sum_t CF_{t,s}^{no-stockpile}` holds scenario by scenario and
+//! the stockpile BZ relaxation remains a valid upper bound (`objective <= lp_upper_bound`).
+//! When `PeriodCvar` has weight `lambda > 0`, maximizing unweighted `sum_t CF_{t,s}` per
+//! realization can move cash out of a lower-tail period `t1` into a non-tail period `t2`,
+//! raising `v_bin[s]` while lowering the scenario-coupled objective
+//! `(1 - lambda) E[sum_t CF_t] + lambda sum_t CVaR_alpha(CF_t)` relative to zero stockpile use.
+//! Period CVaR is therefore measured on the per-realization cash-flow-optimal recourse plan
+//! rather than jointly coupling scenarios inside the stockpile LP.
 
 use mineplanning_solver::{LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
 use minescheduling_core::error::invalid;

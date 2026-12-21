@@ -323,7 +323,7 @@ fn side_rows(p: &Problem) -> Rows {
         // Phase-I weight: far above the value any unit of consumption can buy.
         let mut ratio: f64 = 1.0;
         for i in 0..p.n() {
-            if row.q[i] > 0.0 {
+            if p.earliest[i] < tt && row.q[i] > 0.0 {
                 ratio = ratio.max(p.value[i].abs() / row.q[i]);
             }
         }

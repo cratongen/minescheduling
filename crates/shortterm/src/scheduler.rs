@@ -387,8 +387,12 @@ impl Prepared<'_> {
             }
         }
         if elastic {
-            for p in (0..n).filter(|&p| self.win.strict[p] && inp.tonnes[p] > 0.0) {
-                let m = inp.tonnes[p];
+            for p in (0..n).filter(|&p| self.win.strict[p]) {
+                let m = if inp.tonnes[p] > 0.0 {
+                    inp.tonnes[p]
+                } else {
+                    1.0
+                };
                 let row = ctx
                     .lp
                     .add_row(m, f64::INFINITY, &[(y(p, self.win.end[p]), m)])?;
@@ -696,8 +700,13 @@ fn extract(
             }
             // Cumulative fractions never fall; the max removes solver noise.
             y = y.max(prev);
-            let xb = if y - prev < 1e-12 { 0.0 } else { y - prev };
-            prev = y;
+            let diff = y - prev;
+            let xb = if diff >= 1e-12 || (k + 1 == len && y >= 1.0 - 1e-12 && diff > 0.0) {
+                diff
+            } else {
+                0.0
+            };
+            prev += xb;
             let b = s + k;
             extraction[p * nb + b] = xb;
             if xb == 0.0 {
@@ -861,7 +870,11 @@ impl ShortTermSchedule {
             let mined = |p: usize| -> f64 { (s..=e).map(|b| self.extraction[p * nb + b]).sum() };
             let masked_err = |weight: &dyn Fn(usize) -> f64| {
                 let want = sum_neumaier((0..n).filter(|&p| tg.unit_mask[p]).map(weight));
-                let got = sum_neumaier((0..n).map(|p| weight(p) * mined(p)));
+                let got = sum_neumaier(
+                    (0..n)
+                        .filter(|&p| tg.unit_mask[p])
+                        .map(|p| weight(p) * mined(p)),
+                );
                 rel_err(got, want)
             };
             out.insert(format!("{t}:rock_tonnes"), masked_err(&|p| inp.tonnes[p]));
@@ -929,12 +942,12 @@ impl ShortTermSchedule {
                 }
                 let routed: f64 = (0..nd).map(|d| self.route(p, d, b)).sum();
                 let e = (routed - xb).abs();
-                worst = worst.max(e);
-                if e > BALANCE_TOL {
+                if !e.is_finite() || e > BALANCE_TOL {
                     return Err(solver_error(format!(
                         "unit {p} routes {routed} of its {xb} extracted in bucket {b}"
                     )));
                 }
+                worst = worst.max(e);
             }
             let total = cum(p, nb as isize - 1);
             if total > 1.0 + BALANCE_TOL || (win.strict[p] && (total - 1.0).abs() > BALANCE_TOL) {
@@ -1006,17 +1019,31 @@ impl ShortTermSchedule {
             }
         }
         for (key, &err) in &self.reconciliation {
-            let is_target = key.ends_with("_ore_tonnes") || key.ends_with("_processed_metal");
-            let strict = inp.targets.iter().any(|t| {
-                t.strict_reconciliation && key.starts_with(&format!("{}:", t.parent_period))
+            let (tg, suffix) = match key.split_once(':') {
+                Some((p, suffix)) => (
+                    p.parse::<usize>()
+                        .ok()
+                        .and_then(|p| inp.targets.iter().find(|t| t.parent_period == p)),
+                    suffix,
+                ),
+                None => (None, ""),
+            };
+            let is_target = tg.is_some_and(|t| {
+                suffix
+                    .strip_suffix("_ore_tonnes")
+                    .is_some_and(|d| t.target_ore_tonnes.contains_key(d))
+                    || suffix
+                        .strip_suffix("_processed_metal")
+                        .is_some_and(|a| t.target_metal.contains_key(a))
             });
-            if is_target && err > ROW_TOL {
+            let strict = tg.is_some_and(|t| t.strict_reconciliation);
+            if is_target && (!err.is_finite() || err > ROW_TOL) {
                 return Err(solver_error(format!(
                     "target {key} is off by {err} relative"
                 )));
             }
             if !is_target && strict {
-                if err > BALANCE_TOL {
+                if !err.is_finite() || err > BALANCE_TOL {
                     return Err(solver_error(format!(
                         "parent-period balance {key} is off by {err} relative"
                     )));
@@ -1028,13 +1055,13 @@ impl ShortTermSchedule {
         for b in 0..nb {
             let sent: f64 = (0..nd).map(|d| dest[d * nb + b]).sum();
             let e = rel_err(mined[b], sent);
-            worst = worst.max(e);
-            if e > BALANCE_TOL {
+            if !e.is_finite() || e > BALANCE_TOL {
                 return Err(solver_error(format!(
                     "bucket {b} mines {} t but sends {sent} t",
                     mined[b]
                 )));
             }
+            worst = worst.max(e);
         }
         Ok(worst)
     }

@@ -10,13 +10,28 @@ use mineplanning_core::NeumaierSum;
 /// and mass is taken from the bottom until `alpha` is used; the boundary outcome gets the
 /// fractional weight that is left, so `alpha * S` is never rounded to a whole scenario.
 /// `VaR_alpha` is that boundary outcome, a maximizer `eta` of the formula above.
+///
+/// Returns `(0.0, 0.0)` when `x` or `p` is empty, and the worst-case positive-probability
+/// outcome `(min_x, min_x)` when `alpha <= 0.0` (the `alpha -> 0+` limit) without dividing
+/// by zero.
 pub fn lower_tail(x: &[f64], p: &[f64], alpha: f64) -> (f64, f64) {
     debug_assert_eq!(x.len(), p.len());
-    let mut order: Vec<usize> = (0..x.len()).collect();
+    if x.is_empty() || p.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut order: Vec<usize> = (0..x.len().min(p.len())).collect();
     order.sort_by(|&a, &b| x[a].total_cmp(&x[b]).then(a.cmp(&b)));
+    if alpha <= 0.0 {
+        let min_x = order
+            .iter()
+            .copied()
+            .find(|&k| p[k] > 0.0)
+            .map_or(x[order[0]], |k| x[k]);
+        return (min_x, min_x);
+    }
     let mut left = alpha;
     let mut acc = NeumaierSum::new();
-    let mut var = x.get(order[0]).copied().unwrap_or(0.0);
+    let mut var = x[order[0]];
     for &k in &order {
         if left <= 0.0 {
             break;

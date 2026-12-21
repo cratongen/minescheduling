@@ -69,6 +69,14 @@ def as_floats(
     return arr
 
 
+def _check_int_bounds(arr: np.ndarray, dtype: Any, what: str) -> tuple[int, int]:
+    lo, hi = int(arr.min()), int(arr.max())
+    info = np.iinfo(dtype)
+    if lo < int(info.min) or hi > int(info.max):
+        raise InvalidInput(f"{what} values [{lo}, {hi}] do not fit in {np.dtype(dtype).name}")
+    return lo, hi
+
+
 def as_ints(
     values: Any,
     what: str,
@@ -78,29 +86,37 @@ def as_ints(
     min_val: int | None = None,
     allow_empty: bool = True,
 ) -> np.ndarray:
-    arr = np.asarray(values)
+    if isinstance(values, (list, tuple)) and len(values) == 0:
+        arr = np.zeros(0, dtype=dtype)
+    else:
+        arr = np.asarray(values)
     if (not allow_empty and arr.size == 0) or arr.ndim != 1:
         raise InvalidInput(f"{what} must be a 1D integer array; got shape {arr.shape}, dtype {arr.dtype}")
     if shape is not None and arr.shape != shape:
         raise InvalidInput(f"{what} must be an integer array of shape {shape}; got {arr.shape} {arr.dtype}")
-    if arr.size and arr.dtype.kind not in "iu":
+    if arr.dtype.kind not in "iu":
         raise InvalidInput(f"{what} must be an integer array; got dtype {arr.dtype}")
-    if dtype == np.int32 and arr.size and (arr.min() < -(2**31) or arr.max() >= 2**31):
-        raise InvalidInput(f"{what} must fit in 32-bit integers")
-    if arr.size and min_val is not None and arr.min() < min_val:
-        raise InvalidInput(f"{what} must be non-negative" if min_val == 0 else f"{what} must be >= {min_val}")
+    if arr.size:
+        lo, _ = _check_int_bounds(arr, dtype, what)
+        if min_val is not None and lo < min_val:
+            raise InvalidInput(
+                f"{what} must be non-negative" if min_val == 0 else f"{what} must be >= {min_val}"
+            )
     return np.ascontiguousarray(arr, dtype=dtype)
 
 
 def as_arcs(arcs: Any, what: str = "precedence_arcs", *, n: int | None = None) -> np.ndarray:
-    if arcs is None:
+    if arcs is None or (isinstance(arcs, (list, tuple)) and len(arcs) == 0):
         return NO_ARCS
     arr = np.asarray(arcs)
-    if arr.size == 0:
+    if arr.shape == (0,) and arr.dtype.kind in "iu":
         return NO_ARCS
     if arr.ndim != 2 or arr.shape[1] != 2 or arr.dtype.kind not in "iu":
         raise InvalidInput(f"{what} must be an integer array of shape (E, 2); got {arr.shape} {arr.dtype}")
-    if n is not None and (arr.min() < 0 or arr.max() >= n):
+    if arr.size == 0:
+        return NO_ARCS
+    lo, hi = _check_int_bounds(arr, np.int64, what)
+    if n is not None and (lo < 0 or hi >= n):
         raise InvalidInput(f"{what} name blocks outside [0, {n})")
     return np.ascontiguousarray(arr, dtype=np.int64)
 
@@ -130,8 +146,11 @@ def as_codes(values: Any, what: str) -> np.ndarray:
         if np.any(arr[~missing] != np.round(arr[~missing])):
             raise InvalidInput(f"{what} must be integer codes")
         arr = np.where(missing, -1, arr)
-    elif arr.dtype.kind not in "iu":
+        if arr.size and (float(arr.min()) < -(2**31) or float(arr.max()) >= 2**31):
+            raise InvalidInput(f"{what} do not fit in int32")
+    elif arr.dtype.kind in "iu":
+        if arr.size:
+            _check_int_bounds(arr, np.int32, what)
+    else:
         raise InvalidInput(f"{what} must be integer codes; got dtype {arr.dtype}")
-    if arr.size and (arr.min() < -(2**31) or arr.max() >= 2**31):
-        raise InvalidInput(f"{what} do not fit in int32")
     return np.ascontiguousarray(arr, dtype=np.int32)

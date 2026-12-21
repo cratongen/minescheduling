@@ -57,6 +57,8 @@ def _pick(cols: Mapping[str, Any], names: Sequence[str]) -> Any:
 
 
 def _dev_kind_codes(values: Any, categories: Mapping[str, Any] | None) -> np.ndarray:
+    if isinstance(values, (list, tuple)) and len(values) == 0:
+        return np.zeros(0, dtype=np.int64)
     arr = np.asarray(values)
     if arr.dtype.kind in "US":
         names = [str(v) for v in arr]

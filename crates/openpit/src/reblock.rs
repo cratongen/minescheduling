@@ -212,6 +212,9 @@ pub fn reblock_smus(
 }
 
 fn residual(a: f64, b: f64, scale: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || !scale.is_finite() {
+        return f64::INFINITY;
+    }
     (a - b).abs() / scale.abs().max(1.0)
 }
 
@@ -275,13 +278,18 @@ impl ReblockedUnits {
         }
         let mut worst: f64 = 0.0;
         let mut check = |what: &str, u: usize, got: f64, want: f64, scale: f64| -> Result<()> {
+            if !got.is_finite() || !want.is_finite() || !scale.is_finite() {
+                return Err(fail(format!(
+                    "{what} of unit {u} has non-finite value ({got} vs {want})"
+                )));
+            }
             let r = residual(got, want, scale);
-            worst = worst.max(r);
-            if r > 1e-9 {
+            if !(r <= 1e-9) {
                 return Err(fail(format!(
                     "{what} of unit {u} is {got}; its SMUs sum to {want}"
                 )));
             }
+            worst = worst.max(r);
             Ok(())
         };
         for u in 0..nu {

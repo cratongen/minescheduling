@@ -71,7 +71,7 @@ fn _summarize_periods(
         .as_slice()?
         .iter()
         .map(|&x| {
-            if x < -1 || x > u32::MAX as i64 {
+            if x < -1 || x > i32::MAX as i64 {
                 Err(invalid(format!("flow_source holds {x}, outside its range")))
             } else {
                 Ok(x as i32)

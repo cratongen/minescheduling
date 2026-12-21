@@ -72,8 +72,11 @@ pub fn summarize_periods(
     }
 }
 
-/// Relative error `|a - b| / max(|a|, |b|, 1)`.
+/// Relative error `|a - b| / max(|a|, |b|, 1)`, or `+inf` if either input is non-finite.
 pub fn rel_err(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::INFINITY;
+    }
     (a - b).abs() / a.abs().max(b.abs()).max(1.0)
 }
 
@@ -97,12 +100,42 @@ pub fn verify_mass_and_metal_balance(
     num_periods: usize,
 ) -> Result<f64> {
     let fail = |msg: String| SchedulingError::SolverError(format!("mass balance: {msg}"));
+    if destination.len() != period.len() || tonnes.len() != period.len() {
+        return Err(fail(
+            "period, destination, and tonnes lengths disagree".into(),
+        ));
+    }
+    for (name, col) in attributes {
+        if col.len() != period.len() {
+            return Err(fail(format!(
+                "attribute {name:?} has {} entries; expected {}",
+                col.len(),
+                period.len()
+            )));
+        }
+    }
     for (i, (&p, &d)) in period.iter().zip(destination).enumerate() {
         if p >= num_periods as i32 || p < -1 {
             return Err(fail(format!("block {i} has period {p}")));
         }
         if (p >= 0) != (d >= 0) || d >= num_destinations as i32 {
             return Err(fail(format!("block {i} in period {p} has destination {d}")));
+        }
+        if p >= 0 && !tonnes[i].is_finite() {
+            return Err(fail(format!(
+                "block {i} has non-finite tonnes {}",
+                tonnes[i]
+            )));
+        }
+        if p >= 0 {
+            for (name, col) in attributes {
+                if !col[i].is_finite() {
+                    return Err(fail(format!(
+                        "block {i} has non-finite attribute {name:?} = {}",
+                        col[i]
+                    )));
+                }
+            }
         }
     }
     let names: Vec<String> = (0..num_destinations).map(|d| d.to_string()).collect();
@@ -118,11 +151,14 @@ pub fn verify_mass_and_metal_balance(
     let na = attributes.len();
     let mut worst: f64 = 0.0;
     let mut check = |what: String, a: f64, b: f64| -> Result<()> {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(fail(format!("{what}: non-finite value {a} against {b}")));
+        }
         let r = rel_err(a, b);
-        worst = worst.max(r);
-        if r > 1e-9 {
+        if !(r <= 1e-9) {
             return Err(fail(format!("{what}: {a} against {b}")));
         }
+        worst = worst.max(r);
         Ok(())
     };
     for t in 0..num_periods {

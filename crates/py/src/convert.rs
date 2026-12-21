@@ -105,7 +105,7 @@ pub(crate) fn read_arcs<T: TryFrom<i64>>(
 ) -> PyResult<Vec<(T, T)>> {
     let arr = arcs.as_array();
     let (rows, cols) = arr.dim();
-    if cols != 2 && rows != 0 {
+    if cols != 2 {
         return Err(invalid(format!(
             "{what} must have shape (E, 2); got ({rows}, {cols})"
         )));

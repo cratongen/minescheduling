@@ -197,7 +197,7 @@ pub fn cone_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
                 // The step past the horizon takes the unit out of the schedule.
                 (false, _) => cur as usize + 1..tt + 1,
             };
-            let mut best = (-1e-12, 1e-12 * p.value[i].abs().max(1.0));
+            let mut best = (0.0, 1e-12 * p.value[i].abs().max(1.0));
             let mut best_to = None;
             for to in options {
                 work += 1;
@@ -233,8 +233,12 @@ pub fn cone_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
                             - p.row_violation(a / tt, a % tt, usage[a])
                     })
                     .sum();
-                if violation < best.0 || (violation <= best.0.max(0.0) && npv > best.1) {
-                    best = (violation.min(0.0), npv);
+                if violation < best.0 - 1e-12 {
+                    best = (violation, npv);
+                    best_to = Some(target);
+                    std::mem::swap(&mut cone, &mut best_cone);
+                } else if violation <= best.0 && npv > best.1 {
+                    best.1 = npv;
                     best_to = Some(target);
                     std::mem::swap(&mut cone, &mut best_cone);
                 }
@@ -434,12 +438,14 @@ fn pair_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
         let stride = (count * count / 2.0 * size as f64 / budget as f64).sqrt();
         let moves: Vec<_> = moves.step_by((stride.ceil() as usize).max(1)).collect();
         let mut delta = vec![0.0; moves.len() * size];
-        for (&(i, to, earlier), delta) in moves.iter().zip(delta.chunks_exact_mut(size)) {
+        let mut valid = vec![true; moves.len()];
+        for (idx, (&(i, to, earlier), delta)) in
+            moves.iter().zip(delta.chunks_exact_mut(size)).enumerate()
+        {
             mark += 1;
             work += cone_of(p, period, i, to, earlier, &mut stamp, mark, &mut cone);
             if cone.len() > MAX_CONE {
-                // Never the better half of a pair.
-                delta.fill(f64::INFINITY);
+                valid[idx] = false;
                 continue;
             }
             let target = if to < tt { to as i32 } else { UNMINED };
@@ -449,8 +455,10 @@ fn pair_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
         let part = |a: usize| &delta[a * size..(a + 1) * size];
         let mut found: Vec<(f64, usize, usize)> = (0..moves.len())
             .into_par_iter()
+            .filter(|&a| valid[a])
             .filter_map(|a| {
                 let best = (0..a)
+                    .filter(|&b| valid[b])
                     .map(|b| (violation_with(usage, part(a), part(b)), b))
                     .filter(|&(v, _)| v < now - 1e-12)
                     .min_by(|x, y| x.0.total_cmp(&y.0))?;
@@ -465,6 +473,9 @@ fn pair_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
             for (i, to, earlier) in [moves[a], moves[b]] {
                 mark += 1;
                 cone_of(p, &next, i, to, earlier, &mut stamp, mark, &mut cone);
+                if cone.len() > MAX_CONE {
+                    return None;
+                }
                 for &u in &cone {
                     next[u] = if to < tt { to as i32 } else { UNMINED };
                 }

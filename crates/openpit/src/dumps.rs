@@ -616,29 +616,59 @@ impl DumpSchedule {
     pub fn verify(&self) -> Result<f64> {
         let p = &self.inputs;
         let (ns, nj, nt) = (p.num_sources, p.num_dumps, p.num_periods);
-        if self.flow.len() != p.distance.len() || self.rehandle.len() != p.rehandle_distance.len() {
+        if self.flow.len() != p.distance.len()
+            || self.rehandle.len() != p.rehandle_distance.len()
+            || self.work.len() != nt
+            || self.open_period.len() != nj
+        {
             return Err(invalid(
-                "dump schedule: flow arrays do not match the inputs",
+                "dump schedule: flow, work, or open_period arrays do not match the inputs",
+            ));
+        }
+        if p.volume
+            .iter()
+            .chain(&p.capacity)
+            .chain(&self.flow)
+            .chain(&self.rehandle)
+            .chain(&self.work)
+            .any(|v| !v.is_finite())
+        {
+            return Err(SchedulingError::SolverError(
+                "dump schedule: non-finite volume, capacity, flow, or haulage work".into(),
             ));
         }
         let scale = self.tol() / 1e-7;
+        if !scale.is_finite() {
+            return Err(SchedulingError::SolverError(
+                "dump schedule: non-finite scale".into(),
+            ));
+        }
         let mut worst: f64 = 0.0;
-        let mut see = |v: f64| worst = worst.max(v / scale);
+        let mut see = |v: f64| -> Result<()> {
+            let rel = v / scale;
+            if !rel.is_finite() {
+                return Err(SchedulingError::SolverError(
+                    "dump schedule: non-finite violation".into(),
+                ));
+            }
+            worst = worst.max(rel);
+            Ok(())
+        };
         for (&f, &d) in self
             .flow
             .iter()
             .zip(&p.distance)
             .chain(self.rehandle.iter().zip(&p.rehandle_distance))
         {
-            see(-f);
+            see(-f)?;
             if !admissible(d) {
-                see(f.abs());
+                see(f.abs())?;
             }
         }
         for s in 0..ns {
             for t in 0..nt {
                 let sent: f64 = (0..nj).map(|j| self.flow[p.d(s, j, t)]).sum();
-                see((sent - p.volume[s * nt + t]).abs());
+                see((sent - p.volume[s * nt + t]).abs())?;
             }
         }
         let (placed, content) = (self.placed(), self.content());
@@ -646,21 +676,21 @@ impl DumpSchedule {
             let c = p.capacity[j];
             for t in 0..nt {
                 let v = content[j * nt + t];
-                see(v - c);
-                see(-v);
+                see(v - c)?;
+                see(-v)?;
             }
             if p.stockpile[j] {
-                see(content[j * nt + nt - 1].abs());
+                see(content[j * nt + nt - 1].abs())?;
             }
             if p.full_by[j] >= 0 {
-                see(c - content[j * nt + p.full_by[j] as usize]);
+                see(c - content[j * nt + p.full_by[j] as usize])?;
             }
         }
         let open = self.open_periods();
         for j in 0..nj {
             let first = if open[j] < 0 { nt } else { open[j] as usize };
             for t in 0..first {
-                see(placed[j * nt + t]);
+                see(placed[j * nt + t])?;
             }
         }
         if open != self.open_period {
@@ -669,9 +699,9 @@ impl DumpSchedule {
             ));
         }
         for (a, b) in self.haulage_work().iter().zip(&self.work) {
-            see((a - b).abs() / (1.0 + a.abs()) * scale);
+            see((a - b).abs() / (1.0 + a.abs()) * scale)?;
         }
-        if worst > 1e-6 {
+        if !(worst <= 1e-6) {
             return Err(SchedulingError::SolverError(format!(
                 "dump schedule violates its rows by {worst:e} relative to the largest volume"
             )));

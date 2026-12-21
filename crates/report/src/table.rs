@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::NeumaierSum;
 use minescheduling_core::balance::rel_err;
-use minescheduling_core::error::{check_len, check_nonneg, invalid};
+use minescheduling_core::error::{
+    check_all_finite, check_all_nonneg, check_len, check_nonneg, invalid,
+};
 use minescheduling_core::{Result, SchedulingError, impl_json};
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +98,9 @@ fn check(inp: &ReportInput) -> Result<(usize, usize, usize, usize)> {
     ] {
         check_len(len, want, what)?;
     }
+    check_all_finite(&inp.mined_tonnes, "mined_tonnes")?;
+    check_all_finite(&inp.mined_metal, "mined_metal")?;
+    check_all_finite(&inp.flow_metal, "flow_metal")?;
     for (k, bins) in inp.stockpile_bin_closing.iter().enumerate() {
         if bins.is_empty() || !bins.len().is_multiple_of(tt) {
             return Err(invalid(format!(
@@ -103,6 +108,7 @@ fn check(inp: &ReportInput) -> Result<(usize, usize, usize, usize)> {
                 bins.len()
             )));
         }
+        check_all_nonneg(bins, &format!("stockpile_bin_closing[{k}]"))?;
     }
     for f in 0..nf {
         let (t, src, sink) = (
@@ -207,10 +213,10 @@ pub fn summarize(inp: &ReportInput) -> Result<PeriodReport> {
 
     let mut worst = 0.0f64;
     let mut check_bal = |e: f64, msg: &dyn Fn() -> String| -> Result<()> {
-        worst = worst.max(e);
-        if e > BALANCE_TOL {
+        if !e.is_finite() || e > BALANCE_TOL {
             return Err(SchedulingError::SolverError(msg()));
         }
+        worst = worst.max(e);
         Ok(())
     };
     for t in 0..tt {

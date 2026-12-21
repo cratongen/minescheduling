@@ -195,8 +195,10 @@ def tonnes_from_density(m: Model, density_column: str) -> np.ndarray:
     if m.units.get(density_column) not in _TONNES_PER_M3:
         raise InvalidInput(f"density column {density_column!r} is in {m.units[density_column]!r}; pass t/m3")
     rho = column(m, density_column, "density")
+    if np.any(np.isinf(rho)):
+        raise InvalidInput("density must be finite (use NaN or 0 for air)")
     # NaN or zero density marks air: zero tonnes.
-    rho = np.where(np.isfinite(rho), rho, 0.0)
+    rho = np.where(np.isnan(rho), 0.0, rho)
     if np.any(rho < 0):
         raise InvalidInput("density must be >= 0")
     return rho * float(np.prod(m.size))
@@ -254,7 +256,10 @@ def read_blocks(
             if name not in attrs and name in m.columns:
                 attrs[name] = column(m, name, f"attribute {name!r}")
         air = t == 0
-        attrs = {name: np.where(air & ~np.isfinite(values), 0.0, values) for name, values in attrs.items()}
+        for name, values in attrs.items():
+            if np.any(np.isinf(values)):
+                raise InvalidInput(f"attribute {name!r} must be finite (use NaN for air)")
+        attrs = {name: np.where(air & np.isnan(values), 0.0, values) for name, values in attrs.items()}
         return Blocks(centroids(m), t, attrs, m)
 
     if coords is None or tonnes is None:
@@ -272,6 +277,9 @@ def read_blocks(
 
 def lattice(coords: np.ndarray) -> tuple[tuple[int, int, int], tuple[float, float, float], np.ndarray]:
     """Parent grid count, block size, and linear cell index of centroids on a regular lattice."""
+    coords = as_floats(coords, "coords", ndim=2, finite=True)
+    if coords.shape[1] != 3 or coords.shape[0] == 0:
+        raise InvalidInput(f"coords must be a non-empty (N, 3) array; got {coords.shape}")
     count, size, ijk = [], [], []
     for axis in range(3):
         u = np.unique(coords[:, axis])
@@ -281,9 +289,13 @@ def lattice(coords: np.ndarray) -> tuple[tuple[int, int, int], tuple[float, floa
             ijk.append(np.zeros(len(coords), dtype=np.int64))
             continue
         step = float(np.min(np.diff(u)))
+        if not np.isfinite(step) or step <= 0.0:
+            raise InvalidInput(
+                f"centroids are not on a regular lattice along axis {'xyz'[axis]}; pass grid_dims and block_size"
+            )
         k = (coords[:, axis] - u[0]) / step
         rk = np.round(k)
-        if np.any(np.abs(k - rk) > 1e-6):
+        if not np.all(np.isfinite(k)) or np.any(np.abs(k - rk) > 1e-6):
             raise InvalidInput(
                 f"centroids are not on a regular lattice along axis {'xyz'[axis]}; pass grid_dims and block_size"
             )

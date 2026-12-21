@@ -145,7 +145,11 @@ impl<'a> Slab<'a> {
             .filter_map(|(r, row)| {
                 let finite = row.upper[t0..t0 + k].iter().filter(|u| u.is_finite());
                 let count = finite.clone().count();
-                (count > 0).then(|| (r, finite.sum::<f64>() / count as f64))
+                if count == 0 {
+                    return None;
+                }
+                let cap = finite.sum::<f64>() / count as f64;
+                (cap > 0.0).then_some((r, cap))
             })
             .collect();
         let nr = limited.len().max(1);
@@ -256,7 +260,7 @@ impl<'a> Slab<'a> {
                     break;
                 }
                 if phase % stride == 0 {
-                    if cap >= total {
+                    if !total.is_finite() || !cap.is_finite() || cap >= total {
                         break;
                     }
                     cap *= 2.0;

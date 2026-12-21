@@ -126,11 +126,14 @@ impl TransitionStudy {
         let mut worst: f64 = 0.0;
         let mut sched_worst: f64 = 0.0;
         let check = |worst: &mut f64, what: String, a: f64, b: f64| -> Result<()> {
+            if !a.is_finite() || !b.is_finite() {
+                return Err(fail(format!("{what}: non-finite value ({a} against {b})")));
+            }
             let r = rel_err(a, b);
-            *worst = worst.max(r);
-            if r > 1e-9 {
+            if !r.is_finite() || r > 1e-9 {
                 return Err(fail(format!("{what}: {a} against {b}")));
             }
+            *worst = worst.max(r);
             Ok(())
         };
         let check_sets = |worst: &mut f64,
@@ -142,6 +145,11 @@ impl TransitionStudy {
                           ug: f64|
          -> Result<()> {
             let [pit, pillar, stope, other] = sets;
+            if sets.iter().any(|v| !v.is_finite()) {
+                return Err(fail(format!(
+                    "{label} of the sets of candidate {z} contains a non-finite value"
+                )));
+            }
             check(
                 worst,
                 format!("{label} of the sets of candidate {z}"),
@@ -149,7 +157,7 @@ impl TransitionStudy {
                 total,
             )?;
             check(worst, format!("open-pit {label} of candidate {z}"), op, pit)?;
-            if ug - stope > 1e-9 * stope.abs().max(1.0) {
+            if !ug.is_finite() || !stope.is_finite() || ug - stope > 1e-9 * stope.abs().max(1.0) {
                 return Err(fail(format!(
                     "candidate {z} mines {ug} underground {label} from stopes of {stope}"
                 )));
@@ -239,7 +247,14 @@ impl TransitionStudy {
                 self.expected_npv[z],
             )?;
         }
-        if (0..w).any(|z| self.expected_npv[z] > self.expected_npv[self.best]) {
+        if w > 0
+            && (self.best >= w
+                || !self.expected_npv[self.best].is_finite()
+                || (0..w).any(|z| {
+                    !self.expected_npv[z].is_finite()
+                        || self.expected_npv[z] > self.expected_npv[self.best]
+                }))
+        {
             return Err(fail(format!("candidate {} is not the best", self.best)));
         }
         Ok(worst.max(sched_worst))

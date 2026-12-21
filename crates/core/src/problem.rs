@@ -104,6 +104,7 @@ impl Problem {
             )));
         }
         check_all_finite(&value, "value")?;
+        check_all_finite(&discount, "discount")?;
         for row in &rows {
             if row.q.len() != n || row.upper.len() != t || row.lower.len() != t {
                 return Err(invalid(format!(
@@ -112,6 +113,18 @@ impl Problem {
                 )));
             }
             check_all_nonneg(&row.q, &format!("row {:?} consumption", row.name))?;
+            if let Some((s, &u)) = row.upper.iter().enumerate().find(|(_, u)| !(**u >= 0.0)) {
+                return Err(invalid(format!(
+                    "row {:?} upper[{s}] must be >= 0 (or +inf); got {u}",
+                    row.name
+                )));
+            }
+            if let Some((s, &l)) = row.lower.iter().enumerate().find(|(_, l)| !l.is_finite()) {
+                return Err(invalid(format!(
+                    "row {:?} lower[{s}] must be finite; got {l}",
+                    row.name
+                )));
+            }
         }
         let (order, depth) = topo_order(&graph);
         let mut earliest = earliest;

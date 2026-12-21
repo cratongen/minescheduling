@@ -89,13 +89,11 @@ pub fn threshold_round(p: &Problem, y: &[f64], beta: f64) -> Vec<i32> {
 
 /// Pushes units out of periods that break an upper limit. In each period, units are taken in
 /// `reverse` order, and a unit that consumes an over-full row moves to the next period (or
-/// out of the schedule after the last) together with every dependent mined in the same
-/// period, so precedence holds throughout.
+/// out of the schedule after the last) together with every dependent whose period would break
+/// lagged precedence (`period[s] < period[u] + offset`), so precedence holds throughout.
 pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
     let (tt, nr) = (p.t(), p.rows.len());
-    let mut stamp = vec![0u32; p.n()];
-    let mut mark = 0u32;
-    let (mut stack, mut cone) = (Vec::new(), Vec::new());
+    let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut used = vec![0.0; nr];
     for t in 0..tt {
         used.fill(0.0);
@@ -110,7 +108,8 @@ pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
             let u = p.rows[r].upper[t];
             u.is_finite() && used[r] > u + CAP_TOL * u.max(1.0)
         };
-        let to = if t + 1 < tt { t as i32 + 1 } else { UNMINED };
+        let to_u = t + 1;
+        let to = if to_u < tt { to_u as i32 } else { UNMINED };
         for &i in reverse {
             if !(0..nr).any(|r| is_over(&used, r)) {
                 break;
@@ -120,24 +119,32 @@ pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
             {
                 continue;
             }
-            cone.clear();
-            mark += 1;
-            stack.push(i);
-            stamp[i] = mark;
-            while let Some(u) = stack.pop() {
-                cone.push(u);
+            period[i] = to;
+            for r in 0..nr {
+                used[r] -= p.rows[r].q[i];
+            }
+            stack.push((i, to_u));
+            while let Some((u, pu)) = stack.pop() {
                 for &s in p.graph.successors(u as u32) {
                     let s = s as usize;
-                    if period[s] == t as i32 && stamp[s] != mark {
-                        stamp[s] = mark;
-                        stack.push(s);
+                    let ps = period[s];
+                    if ps < 0 {
+                        continue;
                     }
-                }
-            }
-            for &u in &cone {
-                period[u] = to;
-                for r in 0..nr {
-                    used[r] -= p.rows[r].q[u];
+                    let req = if pu >= tt {
+                        tt
+                    } else {
+                        pu.saturating_add(p.arc_offset(s, u)).min(tt)
+                    };
+                    if req > ps as usize {
+                        if ps == t as i32 {
+                            for r in 0..nr {
+                                used[r] -= p.rows[r].q[s];
+                            }
+                        }
+                        period[s] = if req < tt { req as i32 } else { UNMINED };
+                        stack.push((s, req));
+                    }
                 }
             }
         }

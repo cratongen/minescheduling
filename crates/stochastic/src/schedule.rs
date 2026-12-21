@@ -208,20 +208,51 @@ impl StochasticSchedule {
         let nd = self.destination_names.len();
         let nkj = self.stockpile_names.len() * self.max_bins;
         let mut worst: f64 = 0.0;
+        let non_finite = |what: &str, v: f64| {
+            SchedulingError::SolverError(format!(
+                "the stochastic report has a non-finite {what}: {v}"
+            ))
+        };
+        let mut record = |what: &str, err: f64| -> Result<()> {
+            if !err.is_finite() {
+                return Err(non_finite(what, err));
+            }
+            worst = worst.max(err);
+            Ok(())
+        };
         for t in 0..tt {
             for sc in 0..s {
                 let mined = self.mined_tonnes[t * s + sc];
+                if !mined.is_finite() {
+                    return Err(non_finite("mined_tonnes", mined));
+                }
                 let mut held = 0.0;
                 for kj in 0..nkj {
-                    held += self.bin_inflow_tonnes[(kj * tt + t) * s + sc];
+                    let inflow = self.bin_inflow_tonnes[(kj * tt + t) * s + sc];
+                    if !inflow.is_finite() {
+                        return Err(non_finite("bin_inflow_tonnes", inflow));
+                    }
+                    held += inflow;
                     for d in 0..nd {
-                        held -= self.bin_reclaim_tonnes[((kj * nd + d) * tt + t) * s + sc];
+                        let rec = self.bin_reclaim_tonnes[((kj * nd + d) * tt + t) * s + sc];
+                        if !rec.is_finite() {
+                            return Err(non_finite("bin_reclaim_tonnes", rec));
+                        }
+                        held -= rec;
                     }
                 }
-                let routed: f64 = (0..nd)
-                    .map(|d| self.destination_tonnes[(d * tt + t) * s + sc])
-                    .sum();
-                worst = worst.max((routed - (mined - held)).abs() / mined.abs().max(1.0));
+                let mut routed = 0.0;
+                for d in 0..nd {
+                    let dt = self.destination_tonnes[(d * tt + t) * s + sc];
+                    if !dt.is_finite() {
+                        return Err(non_finite("destination_tonnes", dt));
+                    }
+                    routed += dt;
+                }
+                record(
+                    "tonnage balance residual",
+                    (routed - (mined - held)).abs() / mined.abs().max(1.0),
+                )?;
             }
         }
         for kj in 0..nkj {
@@ -232,39 +263,78 @@ impl StochasticSchedule {
                     let out: f64 = (0..nd)
                         .map(|d| self.bin_reclaim_tonnes[((kj * nd + d) * tt + t) * s + sc])
                         .sum();
-                    let avail = open + self.bin_inflow_tonnes[i];
+                    let inflow = self.bin_inflow_tonnes[i];
                     let close = self.bin_closing_tonnes[i];
+                    if !close.is_finite() {
+                        return Err(non_finite("bin_closing_tonnes", close));
+                    }
+                    let avail = open + inflow;
                     let scale = avail.max(1.0);
-                    worst = worst
-                        .max((close - (avail - out)).abs() / scale)
-                        .max(-close / scale);
+                    record(
+                        "stockpile balance residual",
+                        (close - (avail - out)).abs() / scale,
+                    )?;
+                    record("stockpile non-negativity residual", -close / scale)?;
                     open = close;
                 }
             }
         }
         for sc in 0..s {
-            let sum: f64 = (0..tt).map(|t| self.period_cash_flow[t * s + sc]).sum();
-            let scale = self.v_bin[sc].abs().max(1.0);
-            let gap = self.v_true[sc] - self.v_bin[sc];
-            worst = worst
-                .max((sum - self.v_bin[sc]).abs() / scale)
-                .max(-gap / scale)
-                .max((gap - self.delta_v_bound[sc]) / scale);
+            let mut sum = 0.0;
+            for t in 0..tt {
+                let cf = self.period_cash_flow[t * s + sc];
+                if !cf.is_finite() {
+                    return Err(non_finite("period_cash_flow", cf));
+                }
+                sum += cf;
+            }
+            let (vb, vt, db) = (self.v_bin[sc], self.v_true[sc], self.delta_v_bound[sc]);
+            if !vb.is_finite() || !vt.is_finite() || !db.is_finite() {
+                return Err(non_finite("stockpile scenario valuation", vb + vt + db));
+            }
+            let scale = vb.abs().max(1.0);
+            let gap = vt - vb;
+            record("scenario cash-flow residual", (sum - vb).abs() / scale)?;
+            record("stockpile lower bracket residual", -gap / scale)?;
+            record("stockpile upper bracket residual", (gap - db) / scale)?;
+        }
+        for &v in self
+            .period_objective
+            .iter()
+            .chain(&self.period_cvar)
+            .chain(&self.period_var)
+        {
+            if !v.is_finite() {
+                return Err(non_finite("period summary", v));
+            }
+        }
+        if !self.objective.is_finite()
+            || !self.expected_npv.is_finite()
+            || !self.expected_deviation_penalty.is_finite()
+            || !self.cvar_term.is_finite()
+        {
+            return Err(non_finite("objective summary", self.objective));
         }
         let sum: f64 = self.period_objective.iter().sum();
-        worst = worst.max((sum - self.objective).abs() / self.objective.abs().max(1.0));
-        if worst > 1e-9 {
+        record(
+            "objective residual",
+            (sum - self.objective).abs() / self.objective.abs().max(1.0),
+        )?;
+        if !worst.is_finite() || worst > 1e-9 {
             return Err(SchedulingError::SolverError(format!(
                 "the stochastic report does not balance: relative residual {worst}"
             )));
         }
-        if let Some(ub) = self.lp_upper_bound
-            && self.objective > ub + 1e-7 * ub.abs().max(1.0)
-        {
-            return Err(SchedulingError::SolverError(format!(
-                "the schedule objective {} exceeds the LP upper bound {ub}",
-                self.objective
-            )));
+        if let Some(ub) = self.lp_upper_bound {
+            if !ub.is_finite() {
+                return Err(non_finite("lp_upper_bound", ub));
+            }
+            if self.objective > ub + 1e-7 * ub.abs().max(1.0) {
+                return Err(SchedulingError::SolverError(format!(
+                    "the schedule objective {} exceeds the LP upper bound {ub}",
+                    self.objective
+                )));
+            }
         }
         Ok(worst)
     }
@@ -894,7 +964,7 @@ pub(crate) fn schedule_with(
     let fills = |orders: &[Vec<u32>], beta: f64| -> Vec<Vec<i32>> {
         orders
             .par_iter()
-            .map(|order| fill_expected_tonnage(&y, tt, &tbar, order, beta))
+            .map(|order| fill_expected_tonnage(&p, &y, tt, &tbar, order, beta))
             .filter(|fill| p.precedence_feasible(fill))
             .collect()
     };
@@ -943,7 +1013,6 @@ pub(crate) fn schedule_with(
             settings.seed,
         )?
     {
-        mip_status = Some(out.status.as_str().to_string());
         if out.status == MipStatus::Infeasible && state.score().0 == 0.0 {
             return Err(SchedulingError::SolverError(
                 "branch-and-bound reports no schedule although rounding found one".into(),
@@ -958,12 +1027,17 @@ pub(crate) fn schedule_with(
                 state = cand;
             }
         }
-        method = if out.status == MipStatus::Optimal {
-            "exact"
-        } else {
-            "exact_node_limit"
+        // `exact::solve` optimizes the stockpile-free first stage; when stockpiles are
+        // enabled, keep it as a warm-start candidate without claiming MIP optimality.
+        if m.piles.is_empty() {
+            mip_status = Some(out.status.as_str().to_string());
+            method = if out.status == MipStatus::Optimal {
+                "exact"
+            } else {
+                "exact_node_limit"
+            }
+            .into();
         }
-        .into();
     }
     if method != "exact" {
         let kicks = fills(&noisy, beta);
@@ -1406,8 +1480,15 @@ fn period_tonnage(y: &[f64], tt: usize, tbar: &[f64]) -> Vec<f64> {
 
 /// Mines the units with `y_{i,T-1} >= beta` in `order`, each in the period where the midpoint
 /// of its expected tonnes falls on the LP's cumulative expected tonnage, scaled to the units
-/// mined.
-fn fill_expected_tonnage(y: &[f64], tt: usize, tbar: &[f64], order: &[u32], beta: f64) -> Vec<i32> {
+/// mined, while respecting earliest periods and lagged predecessors.
+fn fill_expected_tonnage(
+    p: &Problem,
+    y: &[f64],
+    tt: usize,
+    tbar: &[f64],
+    order: &[u32],
+    beta: f64,
+) -> Vec<i32> {
     let n = tbar.len();
     let mut cum = period_tonnage(y, tt, tbar);
     for t in 1..tt {
@@ -1427,11 +1508,24 @@ fn fill_expected_tonnage(y: &[f64], tt: usize, tbar: &[f64], order: &[u32], beta
         if !mined(i) {
             continue;
         }
+        let mut min_t = p.earliest[i];
+        let mut feasible = true;
+        for (j, off) in p.lagged_predecessors(i) {
+            let pj = period[j];
+            if pj < 0 {
+                feasible = false;
+                break;
+            }
+            min_t = min_t.max(pj as usize + off);
+        }
+        if !feasible || min_t >= tt {
+            continue;
+        }
         let mid = acc + 0.5 * tbar[i];
         while t + 1 < tt && mid > cum[t] * scale {
             t += 1;
         }
-        period[i] = t as i32;
+        period[i] = t.max(min_t) as i32;
         acc += tbar[i];
     }
     period

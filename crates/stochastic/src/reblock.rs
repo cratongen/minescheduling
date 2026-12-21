@@ -214,6 +214,7 @@ impl<'a> RealizationAggregator<'a> {
                 let at = row * s + sc;
                 for a in 0..na {
                     grade[a] = match self.slot[a] {
+                        None if t == 0.0 => 0.0,
                         None => self.columns[a][i],
                         Some(_) if t == 0.0 => 0.0,
                         Some(q) => {
@@ -296,8 +297,13 @@ impl<'a> RealizationAggregator<'a> {
             sv.add(v);
             sabs.add(v.abs());
             for a in 0..na {
-                metal[(u * nd + d) * na + a] += t * self.columns[a][i];
-                sm[d * na + a].add(t * self.columns[a][i]);
+                let mass = if t == 0.0 {
+                    0.0
+                } else {
+                    t * self.columns[a][i]
+                };
+                metal[(u * nd + d) * na + a] += mass;
+                sm[d * na + a].add(mass);
             }
         }
         for u in 0..nu {
@@ -342,13 +348,18 @@ impl UnitRealizations {
         let na = self.attribute_names.len();
         let mut worst: f64 = 0.0;
         let mut check = |what: String, got: f64, want: f64, scale: f64| -> Result<()> {
+            if !got.is_finite() || !want.is_finite() || !scale.is_finite() {
+                return Err(SchedulingError::SolverError(format!(
+                    "reblock balance: {what} is non-finite ({got} over the units, {want} over the SMUs)"
+                )));
+            }
             let r = (got - want).abs() / scale.abs().max(1.0);
-            worst = worst.max(r);
-            if r > 1e-9 {
+            if !r.is_finite() || r > 1e-9 {
                 return Err(SchedulingError::SolverError(format!(
                     "reblock balance: {what} is {got} over the units and {want} over the SMUs"
                 )));
             }
+            worst = worst.max(r);
             Ok(())
         };
         let sum_u = |f: &dyn Fn(usize) -> f64| {

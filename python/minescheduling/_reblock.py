@@ -576,8 +576,10 @@ def aggregate_smu_realizations(
                     num_scenarios = vals.shape[1]
                 else:
                     raise InvalidInput("chunk 0 needs a (K, S) attribute array or (K, S, D) values")
-            if list(cols) != names:
-                raise InvalidInput(f"chunk {k} carries attributes {list(cols)}; chunk 0 carries {names}")
+            if set(cols) != set(names):
+                raise InvalidInput(
+                    f"chunk {k} carries attributes {sorted(cols)}; chunk 0 carries {sorted(names)}"
+                )
             for name, a in cols.items():
                 if a.shape != (smu.size, num_scenarios):
                     raise InvalidInput(
@@ -587,7 +589,7 @@ def aggregate_smu_realizations(
                 raise InvalidInput(
                     f"chunk {k} values have shape {vals.shape}; expected ({smu.size}, {num_scenarios}, D)"
                 )
-            yield smu, list(cols.values()), vals
+            yield smu, [cols[n] for n in names], vals
 
     # The first chunk names the attributes and the number of realizations.
     stream = iter(rows())

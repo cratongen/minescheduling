@@ -67,6 +67,15 @@ class _ForwardingTableView(_TableView, _RustWrapper):
         return getattr(object.__getattribute__(self, "_inner"), name)
 
 
+def _has_writable_base(arr: np.ndarray) -> bool:
+    cur: Any = arr
+    while isinstance(cur, np.ndarray):
+        if cur.flags.writeable:
+            return True
+        cur = cur.base
+    return False
+
+
 class Table:
     """Equal-length named columns, protocol kind ``table``. Columns are read-only."""
 
@@ -76,13 +85,14 @@ class Table:
         cols: dict[str, np.ndarray] = {}
         rows = None
         for name, values in columns.items():
-            arr = np.asarray(values).view()
-            if arr.ndim != 1:
+            src = np.asarray(values)
+            if src.ndim != 1:
                 raise InvalidInput(f"column {name!r} is not 1D")
             if rows is None:
-                rows = len(arr)
-            elif len(arr) != rows:
-                raise InvalidInput(f"column {name!r} has {len(arr)} rows; the table has {rows}")
+                rows = len(src)
+            elif len(src) != rows:
+                raise InvalidInput(f"column {name!r} has {len(src)} rows; the table has {rows}")
+            arr = src.copy() if _has_writable_base(src) else src.view()
             arr.flags.writeable = False
             cols[str(name)] = arr
         units = dict(units or {})
