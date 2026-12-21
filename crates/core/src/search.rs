@@ -10,9 +10,140 @@ use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::probe;
-use crate::problem::{Problem, UNMINED};
+use crate::problem::{CAP_TOL, Problem, UNMINED};
 use crate::sequence::Slab;
 use crate::toposort::{FILLS, lp_mined, tbar_rank, whole_slab};
+
+/// Precomputed division-free, branchless row-violation parameters:
+/// `viol(used) = max(used - u_hi, 0) * inv_su + max(l_lo - used, 0) * inv_sl`.
+struct SlotBounds {
+    u_hi: Vec<f64>,
+    inv_su: Vec<f64>,
+    l_lo: Vec<f64>,
+    inv_sl: Vec<f64>,
+}
+
+impl SlotBounds {
+    fn row_major(p: &Problem) -> Self {
+        let (nr, tt) = (p.rows.len(), p.t());
+        let size = nr * tt;
+        let mut u_hi = vec![f64::INFINITY; size];
+        let mut inv_su = vec![0.0; size];
+        let mut l_lo = vec![f64::NEG_INFINITY; size];
+        let mut inv_sl = vec![0.0; size];
+        for (r, row) in p.rows.iter().enumerate() {
+            for t in 0..tt {
+                let c = r * tt + t;
+                let u = row.upper[t];
+                if u.is_finite() {
+                    let s = u.max(1.0);
+                    u_hi[c] = u + CAP_TOL * s;
+                    inv_su[c] = 1.0 / s;
+                }
+                let l = row.lower[t];
+                if l > 0.0 {
+                    let s = l.max(1.0);
+                    l_lo[c] = l - CAP_TOL * s;
+                    inv_sl[c] = 1.0 / s;
+                }
+            }
+        }
+        Self {
+            u_hi,
+            inv_su,
+            l_lo,
+            inv_sl,
+        }
+    }
+
+    fn period_major(p: &Problem) -> Self {
+        let (nr, tt) = (p.rows.len(), p.t());
+        let size = tt * nr;
+        let mut u_hi = vec![f64::INFINITY; size];
+        let mut inv_su = vec![0.0; size];
+        let mut l_lo = vec![f64::NEG_INFINITY; size];
+        let mut inv_sl = vec![0.0; size];
+        for t in 0..tt {
+            let base = t * nr;
+            for (r, row) in p.rows.iter().enumerate() {
+                let c = base + r;
+                let u = row.upper[t];
+                if u.is_finite() {
+                    let s = u.max(1.0);
+                    u_hi[c] = u + CAP_TOL * s;
+                    inv_su[c] = 1.0 / s;
+                }
+                let l = row.lower[t];
+                if l > 0.0 {
+                    let s = l.max(1.0);
+                    l_lo[c] = l - CAP_TOL * s;
+                    inv_sl[c] = 1.0 / s;
+                }
+            }
+        }
+        Self {
+            u_hi,
+            inv_su,
+            l_lo,
+            inv_sl,
+        }
+    }
+
+    #[inline]
+    fn slot_viol(&self, c: usize, used: f64) -> f64 {
+        let over = (used - self.u_hi[c]).max(0.0);
+        let under = (self.l_lo[c] - used).max(0.0);
+        over.mul_add(self.inv_su[c], under * self.inv_sl[c])
+    }
+
+    fn eval_all(&self, usage: &[f64], out: &mut [f64]) -> f64 {
+        #[cfg(target_arch = "x86_64")]
+        if usage.len() >= 4 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA detected at runtime and `usage.len() == out.len() == self.u_hi.len()`.
+            return unsafe { slot_viol_slice_avx2(self, usage, out) };
+        }
+        let mut total = 0.0;
+        for c in 0..usage.len() {
+            let v = self.slot_viol(c, usage[c]);
+            out[c] = v;
+            total += v;
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn slot_viol_slice_avx2(bounds: &SlotBounds, usage: &[f64], out: &mut [f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let len = usage.len();
+    let zero = _mm256_setzero_pd();
+    let mut sum_v = zero;
+    let mut c = 0;
+    while c + 4 <= len {
+        let u = unsafe { _mm256_loadu_pd(usage.as_ptr().add(c)) };
+        let u_hi = unsafe { _mm256_loadu_pd(bounds.u_hi.as_ptr().add(c)) };
+        let inv_su = unsafe { _mm256_loadu_pd(bounds.inv_su.as_ptr().add(c)) };
+        let l_lo = unsafe { _mm256_loadu_pd(bounds.l_lo.as_ptr().add(c)) };
+        let inv_sl = unsafe { _mm256_loadu_pd(bounds.inv_sl.as_ptr().add(c)) };
+        let over = _mm256_max_pd(_mm256_sub_pd(u, u_hi), zero);
+        let under = _mm256_max_pd(_mm256_sub_pd(l_lo, u), zero);
+        let v = _mm256_fmadd_pd(over, inv_su, _mm256_mul_pd(under, inv_sl));
+        unsafe { _mm256_storeu_pd(out.as_mut_ptr().add(c), v) };
+        sum_v = _mm256_add_pd(sum_v, v);
+        c += 4;
+    }
+    let mut lanes = [0.0f64; 4];
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), sum_v) };
+    let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    while c < len {
+        let v = bounds.slot_viol(c, usage[c]);
+        out[c] = v;
+        total += v;
+        c += 1;
+    }
+    total
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchSettings {
@@ -148,126 +279,314 @@ fn cone_of(
     head as u64
 }
 
-/// Adds the row-usage change of moving every unit in `cone` from its current period to `target`
-/// (`UNMINED` to remove it) into `delta` (indexed `r * T + t`).
-fn apply_cone_delta(p: &Problem, cone: &[usize], period: &[i32], target: i32, delta: &mut [f64]) {
-    let tt = p.t();
-    for &u in cone {
-        let from = period[u];
-        for (r, row) in p.rows.iter().enumerate() {
-            let q = row.q[u];
-            if from != UNMINED {
-                delta[r * tt + from as usize] -= q;
-            }
-            if target != UNMINED {
-                delta[r * tt + target as usize] += q;
-            }
-        }
-    }
-}
-
 /// Moves a unit, with the predecessors it needs when it goes earlier and the successors that
 /// need it when it goes later, to the period of the horizon (or out of the schedule) that
 /// lowers the violation most or, at no more violation, raises the NPV most. Passes in
 /// topological order for the earlier periods and in reverse for the later ones repeat until
 /// nothing moves or the budget of `MOVE_WORK` is spent. Returns the units walked.
 pub fn cone_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
-    let (nr, tt) = (p.rows.len(), p.t());
-    let budget = MOVE_WORK * (p.n() * tt) as u64;
-    let clock = std::time::Instant::now();
-    let mut stamp = vec![0u32; p.n()];
+    let (n, nr, tt) = (p.n(), p.rows.len(), p.t());
+    let budget = MOVE_WORK * (n * tt) as u64;
+    let clock = probe::enabled().then(std::time::Instant::now);
+    let bounds = SlotBounds::period_major(p);
+    let has_lower = p.has_lower_limits();
+    let mut q_by_unit = vec![0.0; n * nr];
+    for (r, row) in p.rows.iter().enumerate() {
+        for u in 0..n {
+            q_by_unit[u * nr + r] = row.q[u];
+        }
+    }
+    let mut cur_viol = vec![0.0; tt * nr];
+    let mut base_viol = 0.0;
+    for t in 0..tt {
+        let base = t * nr;
+        for r in 0..nr {
+            let v = bounds.slot_viol(base + r, usage[r * tt + t]);
+            cur_viol[base + r] = v;
+            base_viol += v;
+        }
+    }
+    let mut violated = base_viol > 0.0;
+
+    let mut stamp = vec![0u32; n];
     let mut mark = 0u32;
     let mut cone: Vec<usize> = Vec::new();
     let mut best_cone: Vec<usize> = Vec::new();
-    let mut delta = vec![0.0; nr * tt];
+    let mut deferred: Vec<(i32, usize)> = Vec::new();
+    let mut delta = vec![0.0; tt * nr];
+    let mut touched: Vec<usize> = Vec::with_capacity(tt);
+    let mut in_touched = vec![false; tt];
+    let mut add = vec![0.0; nr];
     let mut work = 0u64;
-    let mut violated = p.violation(usage) > 0.0;
     let (mut accepted, mut passes) = (0u32, 0u32);
     loop {
         passes += 1;
         let before = accepted;
-        for step in 0..2 * p.n() {
-            let earlier = step < p.n();
-            let i = p.order[if earlier { step } else { 2 * p.n() - 1 - step }] as usize;
+        for step in 0..2 * n {
+            let earlier = step < n;
+            let i = p.order[if earlier { step } else { 2 * n - 1 - step }] as usize;
             let cur = period[i];
-            let options = match (earlier, cur) {
-                (true, UNMINED) => p.earliest[i]..tt,
-                (true, _) => p.earliest[i]..cur as usize,
+            let (opt_start, opt_end) = match (earlier, cur) {
+                (true, UNMINED) => (p.earliest[i], tt),
+                (true, _) => (p.earliest[i], cur as usize),
                 (false, UNMINED) => continue,
                 // The step past the horizon takes the unit out of the schedule.
-                (false, _) => cur as usize + 1..tt + 1,
+                (false, _) => (cur as usize + 1, tt + 1),
             };
+            if opt_start >= opt_end {
+                continue;
+            }
             let mut best = (0.0, 1e-12 * p.value[i].abs().max(1.0));
             let mut best_to = None;
-            for to in options {
+            let mut cone_init = false;
+            let mut head = 0usize;
+            let n_opts = opt_end - opt_start;
+            let earliest_i = p.earliest[i] as i32;
+            for idx_opt in 0..n_opts {
+                // Monotone order so `cone` grows monotonically across `to`:
+                // descending `to` when moving earlier, ascending `to` when moving later.
+                let to = if earlier {
+                    opt_end - 1 - idx_opt
+                } else {
+                    opt_start + idx_opt
+                };
                 work += 1;
                 // Without a violated limit to relieve, the unit itself needs room.
-                if !violated
-                    && to < tt
-                    && (0..nr).any(|r| {
-                        let q = p.rows[r].q[i];
-                        q > 0.0 && p.row_violation(r, to, usage[r * tt + to] + q) > 0.0
-                    })
-                {
-                    continue;
+                if !violated && to < tt && nr > 0 {
+                    let q_i = &q_by_unit[i * nr..(i + 1) * nr];
+                    let base = to * nr;
+                    let mut blocked = false;
+                    for r in 0..nr {
+                        let q = q_i[r];
+                        if q > 0.0 && bounds.slot_viol(base + r, usage[r * tt + to] + q) > 0.0 {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if blocked {
+                        continue;
+                    }
                 }
-                mark += 1;
-                work += cone_of(p, period, i, to, earlier, &mut stamp, mark, &mut cone);
+                if !cone_init {
+                    if mark == u32::MAX {
+                        stamp.fill(0);
+                        mark = 0;
+                    }
+                    mark += 1;
+                    cone.clear();
+                    cone.push(i);
+                    stamp[i] = mark;
+                    head = 0;
+                    deferred.clear();
+                    cone_init = true;
+                } else {
+                    let mut d_idx = 0;
+                    while d_idx < deferred.len() {
+                        let (pj, j) = deferred[d_idx];
+                        let unlock = if earlier {
+                            pj > to as i32
+                        } else {
+                            pj < to as i32
+                        };
+                        if unlock {
+                            deferred.swap_remove(d_idx);
+                            if stamp[j] != mark {
+                                stamp[j] = mark;
+                                cone.push(j);
+                            }
+                        } else {
+                            d_idx += 1;
+                        }
+                    }
+                }
+                while head < cone.len() && cone.len() <= MAX_CONE {
+                    let u = cone[head];
+                    head += 1;
+                    work += 1;
+                    if earlier {
+                        for &j_u32 in p.graph.predecessors(u as u32) {
+                            let j = j_u32 as usize;
+                            if stamp[j] == mark {
+                                continue;
+                            }
+                            let pj = period[j];
+                            if pj == UNMINED || pj > to as i32 {
+                                stamp[j] = mark;
+                                cone.push(j);
+                            } else if pj > earliest_i {
+                                deferred.push((pj, j));
+                            }
+                        }
+                    } else {
+                        for &j_u32 in p.graph.successors(u as u32) {
+                            let j = j_u32 as usize;
+                            if stamp[j] == mark {
+                                continue;
+                            }
+                            let pj = period[j];
+                            if pj != UNMINED {
+                                if pj < to as i32 {
+                                    stamp[j] = mark;
+                                    cone.push(j);
+                                } else {
+                                    deferred.push((pj, j));
+                                }
+                            }
+                        }
+                    }
+                }
                 if cone.len() > MAX_CONE {
-                    continue;
+                    break;
                 }
                 let target = if to < tt { to as i32 } else { UNMINED };
+                let df_t = p.df(target);
                 let npv: f64 = cone
                     .iter()
-                    .map(|&u| p.value[u] * (p.df(target) - p.df(period[u])))
+                    .map(|&u| p.value[u] * (df_t - p.df(period[u])))
                     .sum();
                 if !violated && npv <= best.1 {
                     continue;
                 }
-                delta.fill(0.0);
-                apply_cone_delta(p, &cone, period, target, &mut delta);
-                let violation: f64 = (0..nr * tt)
-                    .filter(|&a| delta[a] != 0.0)
-                    .map(|a| {
-                        p.row_violation(a / tt, a % tt, usage[a] + delta[a])
-                            - p.row_violation(a / tt, a % tt, usage[a])
-                    })
-                    .sum();
+                if !violated && !has_lower {
+                    if target == UNMINED || nr == 0 {
+                        best.1 = npv;
+                        best_to = Some(target);
+                        best_cone.clone_from(&cone);
+                        continue;
+                    }
+                    let t = target as usize;
+                    let base = t * nr;
+                    add.fill(0.0);
+                    for &u in &cone {
+                        let q_u = &q_by_unit[u * nr..(u + 1) * nr];
+                        for r in 0..nr {
+                            add[r] += q_u[r];
+                        }
+                    }
+                    let mut ok = true;
+                    for r in 0..nr {
+                        if add[r] > 0.0 && usage[r * tt + t] + add[r] > bounds.u_hi[base + r] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        best.1 = npv;
+                        best_to = Some(target);
+                        best_cone.clone_from(&cone);
+                    }
+                    continue;
+                }
+                touched.clear();
+                for &u in &cone {
+                    let from = period[u];
+                    let q_u = &q_by_unit[u * nr..(u + 1) * nr];
+                    if from != UNMINED {
+                        let tf = from as usize;
+                        if !in_touched[tf] {
+                            in_touched[tf] = true;
+                            touched.push(tf);
+                        }
+                        let d_row = &mut delta[tf * nr..(tf + 1) * nr];
+                        for r in 0..nr {
+                            d_row[r] -= q_u[r];
+                        }
+                    }
+                    if target != UNMINED {
+                        let ti = target as usize;
+                        if !in_touched[ti] {
+                            in_touched[ti] = true;
+                            touched.push(ti);
+                        }
+                        let d_row = &mut delta[ti * nr..(ti + 1) * nr];
+                        for r in 0..nr {
+                            d_row[r] += q_u[r];
+                        }
+                    }
+                }
+                let mut violation = 0.0;
+                for &t in &touched {
+                    let base = t * nr;
+                    for r in 0..nr {
+                        let d = delta[base + r];
+                        if d != 0.0 {
+                            violation += bounds.slot_viol(base + r, usage[r * tt + t] + d)
+                                - cur_viol[base + r];
+                            delta[base + r] = 0.0;
+                        }
+                    }
+                    in_touched[t] = false;
+                }
                 if violation < best.0 - 1e-12 {
                     best = (violation, npv);
                     best_to = Some(target);
-                    std::mem::swap(&mut cone, &mut best_cone);
+                    best_cone.clone_from(&cone);
                 } else if violation <= best.0 && npv > best.1 {
                     best.1 = npv;
                     best_to = Some(target);
-                    std::mem::swap(&mut cone, &mut best_cone);
+                    best_cone.clone_from(&cone);
                 }
             }
             let Some(target) = best_to else {
                 continue;
             };
-            apply_cone_delta(p, &best_cone, period, target, usage);
+            touched.clear();
             for &u in &best_cone {
+                let from = period[u];
+                let q_u = &q_by_unit[u * nr..(u + 1) * nr];
+                if from != UNMINED {
+                    let tf = from as usize;
+                    if !in_touched[tf] {
+                        in_touched[tf] = true;
+                        touched.push(tf);
+                    }
+                    for r in 0..nr {
+                        usage[r * tt + tf] -= q_u[r];
+                    }
+                }
+                if target != UNMINED {
+                    let ti = target as usize;
+                    if !in_touched[ti] {
+                        in_touched[ti] = true;
+                        touched.push(ti);
+                    }
+                    for r in 0..nr {
+                        usage[r * tt + ti] += q_u[r];
+                    }
+                }
                 period[u] = target;
             }
+            for &t in &touched {
+                let base = t * nr;
+                for r in 0..nr {
+                    let new_v = bounds.slot_viol(base + r, usage[r * tt + t]);
+                    base_viol += new_v - cur_viol[base + r];
+                    cur_viol[base + r] = new_v;
+                }
+                in_touched[t] = false;
+            }
             accepted += 1;
-            if violated {
-                violated = p.violation(usage) > 0.0;
+            if violated && base_viol <= 1e-12 {
+                // Resync from `cur_viol` near zero to prevent floating-point drift.
+                base_viol = cur_viol.iter().sum();
+                violated = base_viol > 0.0;
             }
         }
         if accepted == before || work > budget {
             break;
         }
     }
-    probe::emit(
-        "cone_moves",
-        &[
-            ("accepted", f64::from(accepted)),
-            ("passes", f64::from(passes)),
-            ("work", work as f64),
-            ("seconds", clock.elapsed().as_secs_f64()),
-        ],
-    );
+    if let Some(cl) = clock {
+        probe::emit(
+            "cone_moves",
+            &[
+                ("accepted", f64::from(accepted)),
+                ("passes", f64::from(passes)),
+                ("work", work as f64),
+                ("seconds", cl.elapsed().as_secs_f64()),
+            ],
+        );
+    }
     work
 }
 
@@ -300,9 +619,10 @@ pub fn resequence(
         .iter()
         .flat_map(|&k| (0..k.min(tt - k + 1)).map(move |from| (k, from)))
         .collect();
-    let clock = std::time::Instant::now();
+    let clock = probe::enabled().then(std::time::Instant::now);
     let paced = p.has_lower_limits();
     let mut local = vec![0u32; n];
+    let mut run_id = vec![u32::MAX; n];
     let (mut work, mut runs, mut accepted) = (0u64, 0u64, 0u32);
     for &(k, from) in steps.iter().cycle() {
         if work >= budget {
@@ -310,16 +630,19 @@ pub fn resequence(
         }
         // Run of each period, and the units of each run.
         let count = (tt - from) / k;
-        let run_of = |i: usize| match period[i] {
-            UNMINED => (units[i] && from + count * k == tt).then(|| count - 1),
-            q => (q as usize)
-                .checked_sub(from)
-                .map(|q| q / k)
-                .filter(|&w| w < count),
-        };
+        let include_unmined = from + count * k == tt;
         let mut members: Vec<Vec<u32>> = vec![Vec::new(); count];
+        run_id.fill(u32::MAX);
         for i in 0..n {
-            if let Some(w) = run_of(i) {
+            let w = match period[i] {
+                UNMINED => (units[i] && include_unmined).then(|| count - 1),
+                q => (q as usize)
+                    .checked_sub(from)
+                    .map(|q| q / k)
+                    .filter(|&w| w < count),
+            };
+            if let Some(w) = w {
+                run_id[i] = w as u32;
                 local[i] = members[w].len() as u32;
                 members[w].push(i as u32);
             }
@@ -333,7 +656,8 @@ pub fn resequence(
                 if size < 2 {
                     return (size, None);
                 }
-                let inside = |u: u32| run_of(u as usize) == Some(w);
+                let w_u32 = w as u32;
+                let inside = |u: u32| run_id[u as usize] == w_u32;
                 let slab = Slab::new(p, members, &local, inside, from + w * k, k);
                 let tries: Vec<(u64, Option<((f64, f64), Vec<i32>)>)> = (0..TRIES)
                     .into_par_iter()
@@ -377,15 +701,17 @@ pub fn resequence(
         runs += count as u64;
     }
     *usage = p.usage(period);
-    probe::emit(
-        "resequence",
-        &[
-            ("runs", runs as f64),
-            ("accepted", f64::from(accepted)),
-            ("work", work as f64),
-            ("seconds", clock.elapsed().as_secs_f64()),
-        ],
-    );
+    if let Some(cl) = clock {
+        probe::emit(
+            "resequence",
+            &[
+                ("runs", runs as f64),
+                ("accepted", f64::from(accepted)),
+                ("work", work as f64),
+                ("seconds", cl.elapsed().as_secs_f64()),
+            ],
+        );
+    }
     accepted > 0
 }
 
@@ -409,19 +735,23 @@ fn pair_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
     let (nr, tt) = (p.rows.len(), p.t());
     let size = nr * tt;
     let budget = PAIR_FLOOR + PAIR_WORK * p.n() * tt;
-    let violation_with = |usage: &[f64], a: &[f64], b: &[f64]| -> f64 {
-        (0..size)
-            .map(|c| p.row_violation(c / tt, c % tt, usage[c] + a[c] + b[c]))
-            .sum()
-    };
+    let bounds = SlotBounds::row_major(p);
+    let mut base_viol = vec![0.0; size];
+    let mut violated_slot = vec![false; size];
+    let mut tmp_delta = vec![0.0; size];
+    let mut tmp_flag = vec![false; size];
+    let mut tmp_touched = Vec::with_capacity(size);
     let mut stamp = vec![0u32; p.n()];
     let mut mark = 0u32;
     let mut cone = Vec::new();
     let mut work = 0u64;
     for _ in 0..PAIR_PASSES {
-        let now = p.violation(usage);
+        let now = bounds.eval_all(usage, &mut base_viol);
         if now == 0.0 {
             return work;
+        }
+        for c in 0..size {
+            violated_slot[c] = base_viol[c] > 0.0;
         }
         // Every cone move: a unit, its new period, and whether that is earlier.
         let moves = period.iter().enumerate().flat_map(|(i, &cur)| {
@@ -437,40 +767,149 @@ fn pair_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
             .sum::<usize>() as f64;
         let stride = (count * count / 2.0 * size as f64 / budget as f64).sqrt();
         let moves: Vec<_> = moves.step_by((stride.ceil() as usize).max(1)).collect();
-        let mut delta = vec![0.0; moves.len() * size];
-        let mut valid = vec![true; moves.len()];
-        for (idx, (&(i, to, earlier), delta)) in
-            moves.iter().zip(delta.chunks_exact_mut(size)).enumerate()
-        {
+
+        // Compact sparse `(slot, val)` CSR for valid moves + violated-slot pruning flags.
+        let mut valid_idx = Vec::with_capacity(moves.len());
+        let mut sparse_off = Vec::with_capacity(moves.len() + 1);
+        let mut sparse_slots: Vec<u32> = Vec::new();
+        let mut sparse_vals: Vec<f64> = Vec::new();
+        let mut touches_violated: Vec<bool> = Vec::with_capacity(moves.len());
+        sparse_off.push(0usize);
+
+        for (idx, &(i, to, earlier)) in moves.iter().enumerate() {
+            if mark == u32::MAX {
+                stamp.fill(0);
+                mark = 0;
+            }
             mark += 1;
             work += cone_of(p, period, i, to, earlier, &mut stamp, mark, &mut cone);
             if cone.len() > MAX_CONE {
-                valid[idx] = false;
                 continue;
             }
             let target = if to < tt { to as i32 } else { UNMINED };
-            apply_cone_delta(p, &cone, period, target, delta);
+            tmp_touched.clear();
+            for &u in &cone {
+                let from = period[u];
+                for (r, row) in p.rows.iter().enumerate() {
+                    let q = row.q[u];
+                    if q == 0.0 {
+                        continue;
+                    }
+                    if from != UNMINED {
+                        let c = r * tt + from as usize;
+                        if !tmp_flag[c] {
+                            tmp_flag[c] = true;
+                            tmp_touched.push(c);
+                        }
+                        tmp_delta[c] -= q;
+                    }
+                    if target != UNMINED {
+                        let c = r * tt + target as usize;
+                        if !tmp_flag[c] {
+                            tmp_flag[c] = true;
+                            tmp_touched.push(c);
+                        }
+                        tmp_delta[c] += q;
+                    }
+                }
+            }
+            let mut touches = false;
+            for &c in &tmp_touched {
+                let d = tmp_delta[c];
+                tmp_delta[c] = 0.0;
+                tmp_flag[c] = false;
+                if d != 0.0 {
+                    sparse_slots.push(c as u32);
+                    sparse_vals.push(d);
+                    touches |= violated_slot[c];
+                }
+            }
+            valid_idx.push(idx);
+            touches_violated.push(touches);
+            sparse_off.push(sparse_slots.len());
         }
         work += (moves.len() * moves.len() / 2 * size / 16) as u64;
-        let part = |a: usize| &delta[a * size..(a + 1) * size];
-        let mut found: Vec<(f64, usize, usize)> = (0..moves.len())
+
+        let m = valid_idx.len();
+        let threshold = now - 1e-12;
+        let eval_a =
+            |idx_a: usize, ua: &mut [f64], viol_ua: &mut [f64]| -> Option<(f64, usize, usize)> {
+                let a_start = sparse_off[idx_a];
+                let a_end = sparse_off[idx_a + 1];
+                let a_touches = touches_violated[idx_a];
+                let mut va = now;
+                for p_i in a_start..a_end {
+                    let c = sparse_slots[p_i] as usize;
+                    let new_u = usage[c] + sparse_vals[p_i];
+                    let new_v = bounds.slot_viol(c, new_u);
+                    ua[c] = new_u;
+                    viol_ua[c] = new_v;
+                    va += new_v - base_viol[c];
+                }
+                let mut best: Option<(f64, usize)> = None;
+                for idx_b in 0..idx_a {
+                    // Exact pruning: if neither move touches any currently violated slot,
+                    // violation cannot drop below `now`.
+                    if !a_touches && !touches_violated[idx_b] {
+                        continue;
+                    }
+                    let mut v = va;
+                    let b_start = sparse_off[idx_b];
+                    let b_end = sparse_off[idx_b + 1];
+                    for p_j in b_start..b_end {
+                        let c = sparse_slots[p_j] as usize;
+                        let new_v = bounds.slot_viol(c, ua[c] + sparse_vals[p_j]);
+                        v += new_v - viol_ua[c];
+                    }
+                    if v < threshold && best.is_none_or(|(bv, _)| v.total_cmp(&bv).is_lt()) {
+                        best = Some((v, idx_b));
+                    }
+                }
+                for p_i in a_start..a_end {
+                    let c = sparse_slots[p_i] as usize;
+                    ua[c] = usage[c];
+                    viol_ua[c] = base_viol[c];
+                }
+                best.map(|(v, idx_b)| (v, valid_idx[idx_a], valid_idx[idx_b]))
+            };
+
+        // Triangular load balancing: pair `k` with `m - 1 - k` so every task does `m - 1` inner steps.
+        let paired: Vec<(Option<(f64, usize, usize)>, Option<(f64, usize, usize)>)> = (0..m
+            .div_ceil(2))
             .into_par_iter()
-            .filter(|&a| valid[a])
-            .filter_map(|a| {
-                let best = (0..a)
-                    .filter(|&b| valid[b])
-                    .map(|b| (violation_with(usage, part(a), part(b)), b))
-                    .filter(|&(v, _)| v < now - 1e-12)
-                    .min_by(|x, y| x.0.total_cmp(&y.0))?;
-                Some((best.0, a, best.1))
-            })
+            .map_init(
+                || (usage.to_vec(), base_viol.clone()),
+                |(ua, viol_ua), k| {
+                    let r1 = eval_a(k, ua, viol_ua);
+                    let other = m - 1 - k;
+                    let r2 = if other > k {
+                        eval_a(other, ua, viol_ua)
+                    } else {
+                        None
+                    };
+                    (r1, r2)
+                },
+            )
             .collect();
+        let mut found: Vec<(f64, usize, usize)> = Vec::new();
+        for (r1, r2) in paired {
+            if let Some(x) = r1 {
+                found.push(x);
+            }
+            if let Some(x) = r2 {
+                found.push(x);
+            }
+        }
         found.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
         // The cones of a pair can interact, so the first that holds together is made.
         let made = found.into_iter().take(PAIR_TRIES).find_map(|(_, a, b)| {
             work += p.n() as u64;
             let mut next = period.to_vec();
             for (i, to, earlier) in [moves[a], moves[b]] {
+                if mark == u32::MAX {
+                    stamp.fill(0);
+                    mark = 0;
+                }
                 mark += 1;
                 cone_of(p, &next, i, to, earlier, &mut stamp, mark, &mut cone);
                 if cone.len() > MAX_CONE {
@@ -514,7 +953,7 @@ fn meet_limits(
     seed: u64,
 ) {
     let budget = RESTART_FLOOR + RESTART_WORK * (p.n() * p.t()) as u64;
-    let clock = std::time::Instant::now();
+    let clock = probe::enabled().then(std::time::Instant::now);
     let rank = tbar_rank(p, tbar);
     let slab = whole_slab(p, y);
     let mut best = (p.violation(usage), p.npv(period));
@@ -545,15 +984,17 @@ fn meet_limits(
         }
     }
     *usage = p.usage(period);
-    probe::emit(
-        "meet_limits",
-        &[
-            ("rounds", round as f64),
-            ("work", work as f64),
-            ("violation", best.0),
-            ("seconds", clock.elapsed().as_secs_f64()),
-        ],
-    );
+    if let Some(cl) = clock {
+        probe::emit(
+            "meet_limits",
+            &[
+                ("rounds", round as f64),
+                ("work", work as f64),
+                ("violation", best.0),
+                ("seconds", cl.elapsed().as_secs_f64()),
+            ],
+        );
+    }
 }
 
 /// The combinatorial search between rounding and the MIPs, near-linear in units x periods.
@@ -652,8 +1093,10 @@ struct Window<'a> {
     k: usize,
     last: bool,
     free: Vec<usize>,
+    is_free: Vec<u32>,
     lo: Vec<f64>,
     up: Vec<f64>,
+    free_use: Vec<f64>,
     fixed: Vec<f64>,
 }
 
@@ -690,19 +1133,15 @@ impl Window<'_> {
                 start.push(f64::from(u8::from(q >= 0 && q as usize <= s)));
             }
         }
-        let mut is_free = vec![usize::MAX; p.n()];
-        for (f, &i) in self.free.iter().enumerate() {
-            is_free[i] = f;
-        }
         for (f, &i) in self.free.iter().enumerate() {
             for s in t0 + 1..=t1 {
                 add_le(&mut mip, self.var(f, s - 1), self.var(f, s))?;
             }
             for &j in p.graph.predecessors(i as u32) {
-                let g = is_free[j as usize];
-                if g != usize::MAX {
+                let g = self.is_free[j as usize];
+                if g != u32::MAX {
                     for s in t0..=t1 {
-                        add_le(&mut mip, self.var(f, s), self.var(g, s))?;
+                        add_le(&mut mip, self.var(f, s), self.var(g as usize, s))?;
                     }
                 }
             }
@@ -720,12 +1159,7 @@ impl Window<'_> {
                     return Ok(());
                 }
                 let row = &p.rows[r];
-                let free_use: f64 = self
-                    .free
-                    .iter()
-                    .filter(|&&i| self.period[i] == s as i32)
-                    .map(|&i| row.q[i])
-                    .sum();
+                let free_use = self.free_use[r * k + (s - t0)];
                 for (active, bound, sign, viol) in [
                     (
                         row.upper[s].is_finite(),
@@ -832,9 +1266,9 @@ fn solve_window(
     if free.is_empty() {
         return Ok((0, None));
     }
-    let mut is_free = vec![false; n];
-    for &i in &free {
-        is_free[i] = true;
+    let mut is_free = vec![u32::MAX; n];
+    for (f, &i) in free.iter().enumerate() {
+        is_free[i] = f as u32;
     }
     let nf = free.len();
     let mut lo = vec![0.0; nf * k];
@@ -850,7 +1284,7 @@ fn solve_window(
         }
         for &j in p.graph.predecessors(i as u32) {
             let j = j as usize;
-            if !is_free[j] {
+            if is_free[j] == u32::MAX {
                 let pj = if period[j] < 0 {
                     i64::MAX
                 } else {
@@ -865,7 +1299,7 @@ fn solve_window(
         }
         for &d in p.graph.successors(i as u32) {
             let d = d as usize;
-            if !is_free[d] && period[d] >= t0 as i32 && period[d] <= t1 as i32 {
+            if is_free[d] == u32::MAX && period[d] >= t0 as i32 && period[d] <= t1 as i32 {
                 for sp in period[d] as usize..=t1 {
                     lo[f * k + sp - t0] = 1.0;
                 }
@@ -875,16 +1309,20 @@ fn solve_window(
     if lo.iter().zip(&up).any(|(l, u)| l > u) {
         return Ok((0, None));
     }
+    let mut free_use = vec![0.0; nr * k];
+    for &i in &free {
+        let q = period[i];
+        if q >= t0 as i32 && q <= t1 as i32 {
+            let sp = q as usize - t0;
+            for (r, row) in p.rows.iter().enumerate() {
+                free_use[r * k + sp] += row.q[i];
+            }
+        }
+    }
     let mut fixed = vec![0.0; nr * k];
     for r in 0..nr {
-        for sp in t0..=t1 {
-            let used = usage[r * tt + sp];
-            let free_use: f64 = free
-                .iter()
-                .filter(|&&i| period[i] == sp as i32)
-                .map(|&i| p.rows[r].q[i])
-                .sum();
-            fixed[r * k + sp - t0] = used - free_use;
+        for sp in 0..k {
+            fixed[r * k + sp] = usage[r * tt + t0 + sp] - free_use[r * k + sp];
         }
     }
     let w = Window {
@@ -894,8 +1332,10 @@ fn solve_window(
         k,
         last,
         free,
+        is_free,
         lo,
         up,
+        free_use,
         fixed,
     };
     let solve = |mip: &MipModel, start: &[f64], rel_gap: f64, budget: u64| -> Result<_> {
@@ -915,7 +1355,7 @@ fn solve_window(
     };
     let mut work = 0;
     // Probe readings of the slack MIP: nodes, simplex iterations, seconds.
-    let clock = std::time::Instant::now();
+    let clock = probe::enabled().then(std::time::Instant::now);
     let mut slack_mip = [0.0; 3];
     let slack_cap = if violated {
         let (mip, start) = w.build(true, false, None)?;
@@ -940,32 +1380,34 @@ fn solve_window(
         return Ok((work, None));
     };
     work += spent;
-    probe::emit(
-        "window",
-        &[
-            ("first_period", t0 as f64),
-            ("candidate_units", candidates as f64),
-            ("free_units", w.free.len() as f64),
-            ("seconds", clock.elapsed().as_secs_f64()),
-            ("mip_cols", mip.num_cols() as f64),
-            ("mip_rows", mip.num_rows() as f64),
-            ("mip_nonzeros", stats::get(Counter::ModelNonzeros) as f64),
-            ("presolved_cols", stats::get(Counter::PresolvedCols) as f64),
-            ("presolved_rows", stats::get(Counter::PresolvedRows) as f64),
-            ("slack_mip_nodes", slack_mip[0]),
-            ("slack_mip_lp_iterations", slack_mip[1]),
-            ("slack_mip_s", slack_mip[2]),
-            ("npv_mip_nodes", sol.report.nodes_explored as f64),
-            ("npv_mip_lp_iterations", sol.report.lp_iterations as f64),
-            ("npv_mip_s", sol.report.solve_time_s),
-            (
-                "npv_mip_node_limit",
-                f64::from(u8::from(sol.report.status == MipStatus::NodeLimit)),
-            ),
-            ("npv_mip_gap_rel", sol.report.gap_rel),
-            ("npv_mip_has_solution", f64::from(u8::from(sol.x.is_some()))),
-        ],
-    );
+    if let Some(cl) = clock {
+        probe::emit(
+            "window",
+            &[
+                ("first_period", t0 as f64),
+                ("candidate_units", candidates as f64),
+                ("free_units", w.free.len() as f64),
+                ("seconds", cl.elapsed().as_secs_f64()),
+                ("mip_cols", mip.num_cols() as f64),
+                ("mip_rows", mip.num_rows() as f64),
+                ("mip_nonzeros", stats::get(Counter::ModelNonzeros) as f64),
+                ("presolved_cols", stats::get(Counter::PresolvedCols) as f64),
+                ("presolved_rows", stats::get(Counter::PresolvedRows) as f64),
+                ("slack_mip_nodes", slack_mip[0]),
+                ("slack_mip_lp_iterations", slack_mip[1]),
+                ("slack_mip_s", slack_mip[2]),
+                ("npv_mip_nodes", sol.report.nodes_explored as f64),
+                ("npv_mip_lp_iterations", sol.report.lp_iterations as f64),
+                ("npv_mip_s", sol.report.solve_time_s),
+                (
+                    "npv_mip_node_limit",
+                    f64::from(u8::from(sol.report.status == MipStatus::NodeLimit)),
+                ),
+                ("npv_mip_gap_rel", sol.report.gap_rel),
+                ("npv_mip_has_solution", f64::from(u8::from(sol.x.is_some()))),
+            ],
+        );
+    }
     Ok((work, sol.x.map(|x| w.decode(&x))))
 }
 
@@ -1033,17 +1475,19 @@ impl WindowRepair {
                 let cand_usage = p.usage(&cand);
                 let old = (p.violation(usage), p.npv(period));
                 let new = (p.violation(&cand_usage), p.npv(&cand));
-                probe::emit(
-                    "window_result",
-                    &[
-                        ("first_period", t0 as f64),
-                        ("npv_before", old.1),
-                        ("npv_candidate", new.1),
-                        ("violation_before", old.0),
-                        ("violation_candidate", new.0),
-                        ("accepted", f64::from(u8::from(better(old, new)))),
-                    ],
-                );
+                if probe::enabled() {
+                    probe::emit(
+                        "window_result",
+                        &[
+                            ("first_period", t0 as f64),
+                            ("npv_before", old.1),
+                            ("npv_candidate", new.1),
+                            ("violation_before", old.0),
+                            ("violation_candidate", new.0),
+                            ("accepted", f64::from(u8::from(better(old, new)))),
+                        ],
+                    );
+                }
                 if better(old, new) {
                     *period = cand;
                     *usage = cand_usage;

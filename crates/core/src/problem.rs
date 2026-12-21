@@ -196,7 +196,7 @@ impl Problem {
                 arcs.len()
             )));
         }
-        let starts = self.graph.out_offsets().to_vec();
+        let starts = self.graph.out_offsets();
         let mut offset = vec![0usize; self.graph.n_arcs()];
         for (&(i, j), &lag) in arcs.iter().zip(lags) {
             let k =

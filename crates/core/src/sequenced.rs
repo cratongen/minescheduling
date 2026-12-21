@@ -23,7 +23,7 @@ use mineplanning_solver::PrecedenceGraph;
 use crate::bz::{TimeExpandedGraph, solve_bz_contracted};
 use crate::error::{Result, invalid};
 use crate::memory::ensure_budget;
-use crate::problem::{Problem, SideRow, UNMINED};
+use crate::problem::{Problem, SideRow, UNMINED, topo_order};
 use crate::schedule::{
     UnitSchedule, UnitSettings, estimate_bytes, finish_schedule, search_settings, try_exact_mip,
     validate_alphas,
@@ -287,7 +287,7 @@ pub struct SplitContraction {
     pub weights: Vec<f64>,
     start: Vec<usize>,
     /// Node `S` of cluster `c` in period `t` at `c * T + t`, or `u32::MAX` before the cluster
-    /// opens. `F` is the next node, or `S` itself for a cluster of one bin.
+    /// opens. `F` is the preceding node (`S - 1`), or `S` itself for a cluster of one bin.
     s_node: Vec<u32>,
     /// Bins a started cluster mines, at `c * T + t`: the best prefix of the last `price`.
     split: Vec<u32>,
@@ -297,39 +297,61 @@ impl SplitContraction {
     pub fn new(sb: &SequencedBins) -> Result<Self> {
         let p = &sb.problem;
         let (nc, tt) = (sb.num_clusters(), p.t());
-        let two = |c: usize| (sb.start[c + 1] - sb.start[c] > 1) as u32;
+        let two = |c: usize| u32::from(sb.start[c + 1] - sb.start[c] > 1);
+        let (cluster_order, _) = topo_order(&sb.clusters);
         let mut s_node = vec![NONE; nc * tt];
         let mut nodes = 0u32;
-        for c in 0..nc {
+        // Reverse cluster topological order (outer) x ascending period (inner), with F before S:
+        // every arc `(from, to)` has `to > from`, so `PrecedenceGraph::from_ascending_lists`
+        // builds the CSR directly without sorting or a cycle check.
+        for &c_u32 in cluster_order.iter().rev() {
+            let c = c_u32 as usize;
+            let tc = two(c);
             for t in p.earliest[sb.start[c]]..tt {
-                s_node[c * tt + t] = nodes;
-                nodes += 1 + two(c);
+                s_node[c * tt + t] = nodes + tc;
+                nodes += 1 + tc;
             }
         }
-        let mut arcs = Vec::new();
-        for c in 0..nc {
+        let mut lengths = Vec::with_capacity(nodes as usize);
+        let mut targets = Vec::new();
+        let mut tmp = Vec::new();
+        for &c_u32 in cluster_order.iter().rev() {
+            let c = c_u32 as usize;
+            let tc = two(c);
+            let preds = sb.clusters.predecessors(c_u32);
             for t in p.earliest[sb.start[c]]..tt {
                 let s = s_node[c * tt + t];
-                let f = s + two(c);
-                if f != s {
-                    arcs.push((f, s));
-                }
-                if t + 1 < tt {
-                    let next = s_node[c * tt + t + 1] + two(c);
-                    arcs.push((f, next));
-                    if f != s {
-                        arcs.push((s, next));
+                if tc == 1 {
+                    // Node F = s - 1: arcs F_t -> S_t and (if t+1 < T) F_t -> F_{t+1}.
+                    let f_len = 1 + u32::from(t + 1 < tt);
+                    lengths.push(f_len);
+                    targets.push(s);
+                    if t + 1 < tt {
+                        targets.push(s_node[c * tt + t + 1] - 1);
                     }
                 }
-                // A cluster opens no earlier than the clusters it needs, so their nodes exist.
-                for &d in sb.clusters.predecessors(c as u32) {
-                    let d = d as usize;
-                    arcs.push((s, s_node[d * tt + t] + two(d)));
+                // Node S (or F==S when tc == 0): S_t -> F_{t+1} and S_{c,t} -> F_{d,t}.
+                tmp.clear();
+                if t + 1 < tt {
+                    tmp.push(s_node[c * tt + t + 1] - tc);
                 }
+                for &d_u32 in preds {
+                    let d = d_u32 as usize;
+                    tmp.push(s_node[d * tt + t] - two(d));
+                }
+                tmp.sort_unstable();
+                tmp.dedup();
+                lengths.push(tmp.len() as u32);
+                targets.extend_from_slice(&tmp);
             }
         }
+        let lists = if nodes == 0 {
+            Vec::new()
+        } else {
+            vec![(lengths, targets)]
+        };
         Ok(Self {
-            graph: PrecedenceGraph::from_arcs(nodes, arcs)?,
+            graph: PrecedenceGraph::from_ascending_lists(nodes, lists, None)?,
             weights: vec![0.0; nodes as usize],
             start: sb.start.clone(),
             s_node,
@@ -363,7 +385,7 @@ impl SplitContraction {
                 }
                 self.split[c * tt + t] = (cut - a) as u32;
                 self.weights[s as usize] = weight(a) + best;
-                self.weights[s as usize + 1] = (cut..b).map(weight).sum();
+                self.weights[s as usize - 1] = (cut..b).map(weight).sum();
             }
         }
     }
@@ -379,7 +401,7 @@ impl SplitContraction {
                 if s == NONE || !closure[s as usize] {
                     continue;
                 }
-                let f = s as usize + (b - a > 1) as usize;
+                let f = s as usize - usize::from(b - a > 1);
                 let bins = if closure[f] {
                     b - a
                 } else {

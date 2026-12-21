@@ -207,26 +207,31 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
     )?;
     let tt = p.t();
     let te = TimeExpandedGraph::build(p)?;
-    let clock = Instant::now();
+    let timed = probe::enabled();
+    let clock = timed.then(Instant::now);
     let bz = solve_bz(p, &te, &s.bz)?;
     drop(te);
-    probe::emit("bz", &[("seconds", clock.elapsed().as_secs_f64())]);
+    if let Some(cl) = clock {
+        probe::emit("bz", &[("seconds", cl.elapsed().as_secs_f64())]);
+    }
     probe::phase("toposort_rounding");
-    let clock = Instant::now();
+    let clock = timed.then(Instant::now);
     let mut y = bz.y_lp.clone();
     clean_fractions(p, &mut y);
     let tbar = expected_extraction_time(&y, tt);
     let (mut period, beta) =
         toposort_portfolio(p, &y, &tbar, &s.alpha_points, &s.toposort_variants);
     let mut usage = p.usage(&period);
-    probe::emit(
-        "toposort_rounding",
-        &[
-            ("seconds", clock.elapsed().as_secs_f64()),
-            ("npv", p.npv(&period)),
-            ("violation", p.violation(&usage)),
-        ],
-    );
+    if let Some(cl) = clock {
+        probe::emit(
+            "toposort_rounding",
+            &[
+                ("seconds", cl.elapsed().as_secs_f64()),
+                ("npv", p.npv(&period)),
+                ("violation", p.violation(&usage)),
+            ],
+        );
+    }
     let search = search_settings(s);
     probe::phase("local_search");
     local_search(p, &mut period, &mut usage, &y, &tbar, s.seed);
@@ -238,19 +243,21 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
         })?;
     if method != "exact" {
         probe::phase("window_repair");
-        let clock = Instant::now();
+        let clock = timed.then(Instant::now);
         let mut windows = WindowRepair::new(p, &search);
         while windows.sweep(p, &mut period, &mut usage, &tbar, &search)? {
             cone_moves(p, &mut period, &mut usage);
         }
-        probe::emit(
-            "window_repair",
-            &[
-                ("seconds", clock.elapsed().as_secs_f64()),
-                ("npv", p.npv(&period)),
-                ("violation", p.violation(&usage)),
-            ],
-        );
+        if let Some(cl) = clock {
+            probe::emit(
+                "window_repair",
+                &[
+                    ("seconds", cl.elapsed().as_secs_f64()),
+                    ("npv", p.npv(&period)),
+                    ("violation", p.violation(&usage)),
+                ],
+            );
+        }
     }
     finish_schedule(
         p,

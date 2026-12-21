@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, SchedulingError, check_all_nonneg, check_len, check_nonneg, invalid};
+use crate::error::{Result, SchedulingError, check_len, check_nonneg, invalid};
 use crate::problem::SideRow;
+
+const BLOCK_CHUNK: usize = 16_384;
 
 /// What a destination does with the material it receives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,7 +152,32 @@ pub fn check_blocks(
     attributes: &mut BTreeMap<String, Vec<f64>>,
     needed: &[String],
 ) -> Result<()> {
-    check_all_nonneg(tonnes, "tonnes")?;
+    let n = tonnes.len();
+    let bad_tonne = if n < BLOCK_CHUNK {
+        tonnes
+            .iter()
+            .enumerate()
+            .find(|(_, v)| !(v.is_finite() && **v >= 0.0))
+            .map(|(i, &v)| (i, v))
+    } else {
+        tonnes
+            .par_chunks(BLOCK_CHUNK)
+            .enumerate()
+            .filter_map(|(c, chunk)| {
+                let base = c * BLOCK_CHUNK;
+                chunk
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| !(v.is_finite() && **v >= 0.0))
+                    .map(|(j, &v)| (base + j, v))
+            })
+            .min_by_key(|&(i, _)| i)
+    };
+    if let Some((i, v)) = bad_tonne {
+        return Err(invalid(format!(
+            "tonnes[{i}] must be finite and >= 0; got {v}"
+        )));
+    }
     for name in needed {
         if !attributes.contains_key(name) {
             let have: Vec<&String> = attributes.keys().collect();
@@ -159,13 +187,41 @@ pub fn check_blocks(
         }
     }
     for (name, values) in attributes.iter_mut() {
-        check_len(values.len(), tonnes.len(), &format!("attribute {name:?}"))?;
-        for (i, g) in values.iter_mut().enumerate() {
-            if tonnes[i] == 0.0 {
-                *g = 0.0;
-            } else {
-                check_nonneg(*g, &format!("attribute {name:?} at block {i}"))?;
+        if values.len() != n {
+            check_len(values.len(), n, &format!("attribute {name:?}"))?;
+        }
+        let bad = if n < BLOCK_CHUNK {
+            let mut found = None;
+            for (i, g) in values.iter_mut().enumerate() {
+                if tonnes[i] == 0.0 {
+                    *g = 0.0;
+                } else if !(g.is_finite() && *g >= 0.0) {
+                    found = Some((i, *g));
+                    break;
+                }
             }
+            found
+        } else {
+            values
+                .par_chunks_mut(BLOCK_CHUNK)
+                .zip(tonnes.par_chunks(BLOCK_CHUNK))
+                .enumerate()
+                .filter_map(|(c, (v_chunk, t_chunk))| {
+                    let base = c * BLOCK_CHUNK;
+                    let mut first_bad = None;
+                    for (j, (g, &t)) in v_chunk.iter_mut().zip(t_chunk).enumerate() {
+                        if t == 0.0 {
+                            *g = 0.0;
+                        } else if !(g.is_finite() && *g >= 0.0) && first_bad.is_none() {
+                            first_bad = Some((base + j, *g));
+                        }
+                    }
+                    first_bad
+                })
+                .min_by_key(|&(i, _)| i)
+        };
+        if let Some((i, v)) = bad {
+            check_nonneg(v, &format!("attribute {name:?} at block {i}"))?;
         }
     }
     Ok(())
@@ -205,6 +261,96 @@ pub fn evaluate_with(
     BlockEconomics { value, destination }
 }
 
+struct EvalDest<'a> {
+    id: u32,
+    slope: f64,
+    neg_cost: f64,
+    grades: Option<&'a [f64]>,
+}
+
+fn eval_chunk_scalar(
+    dests: &[EvalDest<'_>],
+    tonnes: &[f64],
+    offset: usize,
+    out_val: &mut [f64],
+    out_dest: &mut [u32],
+) {
+    let first_id = dests[0].id;
+    for (k, &t) in tonnes.iter().enumerate() {
+        let idx = offset + k;
+        let mut best = f64::NEG_INFINITY;
+        let mut best_d = first_id;
+        for d in dests {
+            let per_t = match d.grades {
+                Some(gcol) => gcol[idx].mul_add(d.slope, d.neg_cost),
+                None => d.neg_cost,
+            };
+            let v = t * per_t;
+            if v > best {
+                best = v;
+                best_d = d.id;
+            }
+        }
+        out_val[k] = if t == 0.0 { 0.0 } else { best };
+        out_dest[k] = best_d;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_chunk_avx2(
+    dests: &[EvalDest<'_>],
+    tonnes: &[f64],
+    offset: usize,
+    out_val: &mut [f64],
+    out_dest: &mut [u32],
+) {
+    use std::arch::x86_64::*;
+    let len = tonnes.len();
+    let first_id = dests[0].id;
+    let zero = _mm256_setzero_pd();
+    let neg_inf = _mm256_set1_pd(f64::NEG_INFINITY);
+    let first_id_bits = _mm256_castsi256_pd(_mm256_set1_epi64x(first_id as i64));
+    let mut i = 0;
+    while i + 4 <= len {
+        let t = unsafe { _mm256_loadu_pd(tonnes.as_ptr().add(i)) };
+        let mut best = neg_inf;
+        let mut best_d = first_id_bits;
+        for d in dests {
+            let per_t = if let Some(gcol) = d.grades {
+                let g = unsafe { _mm256_loadu_pd(gcol.as_ptr().add(offset + i)) };
+                _mm256_fmadd_pd(g, _mm256_set1_pd(d.slope), _mm256_set1_pd(d.neg_cost))
+            } else {
+                _mm256_set1_pd(d.neg_cost)
+            };
+            let v = _mm256_mul_pd(t, per_t);
+            let gt = _mm256_cmp_pd::<_CMP_GT_OQ>(v, best);
+            best = _mm256_blendv_pd(best, v, gt);
+            let d_bits = _mm256_castsi256_pd(_mm256_set1_epi64x(d.id as i64));
+            best_d = _mm256_blendv_pd(best_d, d_bits, gt);
+        }
+        let is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(t, zero);
+        best = _mm256_blendv_pd(best, zero, is_zero);
+        unsafe { _mm256_storeu_pd(out_val.as_mut_ptr().add(i), best) };
+        let mut ids = [0i64; 4];
+        unsafe { _mm256_storeu_si256(ids.as_mut_ptr().cast(), _mm256_castpd_si256(best_d)) };
+        out_dest[i] = ids[0] as u32;
+        out_dest[i + 1] = ids[1] as u32;
+        out_dest[i + 2] = ids[2] as u32;
+        out_dest[i + 3] = ids[3] as u32;
+        i += 4;
+    }
+    if i < len {
+        eval_chunk_scalar(
+            dests,
+            &tonnes[i..],
+            offset + i,
+            &mut out_val[i..],
+            &mut out_dest[i..],
+        );
+    }
+}
+
 /// Routes every block to its best destination. Ties go to waste first, then to the
 /// earlier destination in the list.
 pub fn evaluate_blocks(
@@ -225,9 +371,66 @@ pub fn evaluate_blocks(
             })?),
         });
     }
-    Ok(evaluate_with(dests, tonnes, |i, d| {
-        dests[d].value(tonnes[i], grades[d].map_or(0.0, |col| col[i]))
-    }))
+    let order = tie_order(dests);
+    let eval_dests: Vec<EvalDest<'_>> = order
+        .iter()
+        .map(|&d| {
+            let rule = &dests[d];
+            let is_proc = rule.kind.is_processing();
+            EvalDest {
+                id: d as u32,
+                slope: if is_proc {
+                    rule.recovery * rule.net_price
+                } else {
+                    0.0
+                },
+                neg_cost: -(rule.mining_cost_per_t + rule.processing_cost_per_t),
+                grades: if is_proc { grades[d] } else { None },
+            }
+        })
+        .collect();
+    let n = tonnes.len();
+    let mut value = vec![0.0; n];
+    let mut destination = vec![0u32; n];
+    if n == 0 {
+        return Ok(BlockEconomics { value, destination });
+    }
+    let grades_cover_n = eval_dests
+        .iter()
+        .all(|d| d.grades.is_none_or(|g| g.len() >= n));
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 =
+        grades_cover_n && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = {
+        let _ = grades_cover_n;
+        false
+    };
+
+    let run_chunk = |offset: usize, t_chunk: &[f64], v_chunk: &mut [f64], d_chunk: &mut [u32]| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2+FMA detected at runtime and `grades_cover_n` checked `g.len() >= n`.
+            unsafe { eval_chunk_avx2(&eval_dests, t_chunk, offset, v_chunk, d_chunk) };
+            return;
+        }
+        let _ = use_avx2;
+        eval_chunk_scalar(&eval_dests, t_chunk, offset, v_chunk, d_chunk);
+    };
+
+    if n < BLOCK_CHUNK {
+        run_chunk(0, tonnes, &mut value, &mut destination);
+    } else {
+        value
+            .par_chunks_mut(BLOCK_CHUNK)
+            .zip(destination.par_chunks_mut(BLOCK_CHUNK))
+            .zip(tonnes.par_chunks(BLOCK_CHUNK))
+            .enumerate()
+            .for_each(|(c, ((v_chunk, d_chunk), t_chunk))| {
+                run_chunk(c * BLOCK_CHUNK, t_chunk, v_chunk, d_chunk);
+            });
+    }
+    Ok(BlockEconomics { value, destination })
 }
 
 /// What a capacity row measures.
@@ -336,6 +539,11 @@ pub fn capacity_rows(
     attributes: &BTreeMap<String, Vec<f64>>,
     num_periods: usize,
 ) -> Result<Vec<SideRow>> {
+    let is_proc: Vec<u8> = dests
+        .iter()
+        .map(|d| u8::from(d.kind.is_processing()))
+        .collect();
+    let n = tonnes.len();
     let mut rows = Vec::with_capacity(caps.len());
     for (r, cap) in caps.iter().enumerate() {
         if caps[..r].iter().any(|c| c.name == cap.name) {
@@ -360,15 +568,26 @@ pub fn capacity_rows(
                         cap.name
                     ))
                 })? as u32;
-                (0..tonnes.len())
-                    .map(|i| {
-                        if econ.destination[i] == d {
-                            tonnes[i]
-                        } else {
-                            0.0
+                let mut q = vec![0.0; n];
+                if n < BLOCK_CHUNK {
+                    for ((out, &t), &dest) in q.iter_mut().zip(tonnes).zip(&econ.destination) {
+                        if dest == d {
+                            *out = t;
                         }
-                    })
-                    .collect()
+                    }
+                } else {
+                    q.par_chunks_mut(BLOCK_CHUNK)
+                        .zip(tonnes.par_chunks(BLOCK_CHUNK))
+                        .zip(econ.destination.par_chunks(BLOCK_CHUNK))
+                        .for_each(|((q_c, t_c), d_c)| {
+                            for ((out, &t), &dest) in q_c.iter_mut().zip(t_c).zip(d_c) {
+                                if dest == d {
+                                    *out = t;
+                                }
+                            }
+                        });
+                }
+                q
             }
             CapacityTarget::Metal(attr) => {
                 let g = attributes.get(&attr).ok_or_else(|| {
@@ -377,15 +596,31 @@ pub fn capacity_rows(
                         cap.name
                     ))
                 })?;
-                (0..tonnes.len())
-                    .map(|i| {
-                        if dests[econ.destination[i] as usize].kind.is_processing() {
-                            tonnes[i] * g[i]
-                        } else {
-                            0.0
+                let mut q = vec![0.0; n];
+                if n < BLOCK_CHUNK {
+                    for (((out, &t), &gv), &dest) in
+                        q.iter_mut().zip(tonnes).zip(g).zip(&econ.destination)
+                    {
+                        if is_proc[dest as usize] != 0 {
+                            *out = t * gv;
                         }
-                    })
-                    .collect()
+                    }
+                } else {
+                    q.par_chunks_mut(BLOCK_CHUNK)
+                        .zip(tonnes.par_chunks(BLOCK_CHUNK))
+                        .zip(g.par_chunks(BLOCK_CHUNK))
+                        .zip(econ.destination.par_chunks(BLOCK_CHUNK))
+                        .for_each(|(((q_c, t_c), g_c), d_c)| {
+                            for (((out, &t), &gv), &dest) in
+                                q_c.iter_mut().zip(t_c).zip(g_c).zip(d_c)
+                            {
+                                if is_proc[dest as usize] != 0 {
+                                    *out = t * gv;
+                                }
+                            }
+                        });
+                }
+                q
             }
         };
         let upper = cap

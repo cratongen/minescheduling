@@ -37,6 +37,9 @@ impl Ord for TotalF64 {
 /// Units a cone order walks per unit of the slab, up to a constant factor.
 const CONE_WORK: u64 = 10;
 
+/// Stamp sentinel for a unit already dug in `cone_order`.
+const DONE: u32 = u32::MAX;
+
 /// The units of periods `t0 .. t0 + k` (with the unmined candidates when `last`) and the arcs
 /// among them. Every predecessor outside the slab must be mined before `t0`.
 pub(crate) struct Slab<'a> {
@@ -50,6 +53,12 @@ pub(crate) struct Slab<'a> {
     preds: Vec<u32>,
     succ_at: Vec<u32>,
     succs: Vec<u32>,
+    /// Cached unit values in local index order.
+    values: Vec<f64>,
+    /// Cached relative earliest period `earliest[u].saturating_sub(t0)` per local unit.
+    earliest_rel: Vec<usize>,
+    /// Cached row consumption indexed `local_unit * total_nr + r`.
+    q_by_unit: Vec<f64>,
     /// Consumption of each unit over the mean limit of one period, per limited row.
     share: Vec<f64>,
     nr: usize,
@@ -61,7 +70,7 @@ struct Entry(TotalF64, Reverse<u32>, u32);
 /// Scratch of the cone walks of one `cone_order` call.
 struct Cones<'s, 'a> {
     s: &'s Slab<'a>,
-    done: Vec<bool>,
+    /// `DONE` (`u32::MAX`) once dug, otherwise the last visit mark.
     stamp: Vec<u32>,
     mark: u32,
     cone: Vec<u32>,
@@ -70,36 +79,125 @@ struct Cones<'s, 'a> {
 }
 
 impl Cones<'_, '_> {
+    #[inline]
+    fn next_mark(&mut self) -> u32 {
+        if self.mark >= DONE - 1 {
+            for st in &mut self.stamp {
+                if *st != DONE {
+                    *st = 0;
+                }
+            }
+            self.mark = 0;
+        }
+        self.mark += 1;
+        self.mark
+    }
+
     /// Walks the undug cone of `j` into `self.cone`: its value per period of digging, and the
     /// periods. None when it needs more than `cap` periods.
     fn eval(&mut self, j: u32, cap: f64) -> Option<(f64, f64)> {
         let s = self.s;
+        let mark = self.next_mark();
         self.cone.clear();
-        self.mark += 1;
-        self.stamp[j as usize] = self.mark;
+        self.stamp[j as usize] = mark;
         self.cone.push(j);
-        self.used.fill(0.0);
+        let nr = s.nr;
         let mut value = 0.0;
         let mut head = 0;
-        while head < self.cone.len() {
-            let u = self.cone[head] as usize;
-            head += 1;
-            self.work += 1;
-            value += s.value(u);
-            for r in 0..s.nr {
-                self.used[r] += s.share[u * s.nr + r];
-                if self.used[r] > cap {
-                    return None;
+        let periods = match nr {
+            1 => {
+                let mut u0 = 0.0;
+                while head < self.cone.len() {
+                    let u = self.cone[head] as usize;
+                    head += 1;
+                    self.work += 1;
+                    value += s.values[u];
+                    u0 += s.share[u];
+                    if u0 > cap {
+                        return None;
+                    }
+                    for &q in s.predecessors(u) {
+                        let st = self.stamp[q as usize];
+                        if st != DONE && st != mark {
+                            self.stamp[q as usize] = mark;
+                            self.cone.push(q);
+                        }
+                    }
                 }
+                u0.max(1e-12)
             }
-            for &q in s.predecessors(u) {
-                if !self.done[q as usize] && self.stamp[q as usize] != self.mark {
-                    self.stamp[q as usize] = self.mark;
-                    self.cone.push(q);
+            2 => {
+                let (mut u0, mut u1) = (0.0, 0.0);
+                while head < self.cone.len() {
+                    let u = self.cone[head] as usize;
+                    head += 1;
+                    self.work += 1;
+                    value += s.values[u];
+                    let base = u * 2;
+                    u0 += s.share[base];
+                    u1 += s.share[base + 1];
+                    if u0 > cap || u1 > cap {
+                        return None;
+                    }
+                    for &q in s.predecessors(u) {
+                        let st = self.stamp[q as usize];
+                        if st != DONE && st != mark {
+                            self.stamp[q as usize] = mark;
+                            self.cone.push(q);
+                        }
+                    }
                 }
+                u0.max(u1).max(1e-12)
             }
-        }
-        let periods = self.used.iter().copied().fold(1e-12, f64::max);
+            3 | 4 => {
+                let mut used = [0.0; 4];
+                while head < self.cone.len() {
+                    let u = self.cone[head] as usize;
+                    head += 1;
+                    self.work += 1;
+                    value += s.values[u];
+                    let base = u * nr;
+                    for r in 0..nr {
+                        used[r] += s.share[base + r];
+                        if used[r] > cap {
+                            return None;
+                        }
+                    }
+                    for &q in s.predecessors(u) {
+                        let st = self.stamp[q as usize];
+                        if st != DONE && st != mark {
+                            self.stamp[q as usize] = mark;
+                            self.cone.push(q);
+                        }
+                    }
+                }
+                used[..nr].iter().copied().fold(1e-12, f64::max)
+            }
+            _ => {
+                self.used.fill(0.0);
+                while head < self.cone.len() {
+                    let u = self.cone[head] as usize;
+                    head += 1;
+                    self.work += 1;
+                    value += s.values[u];
+                    let base = u * nr;
+                    for r in 0..nr {
+                        self.used[r] += s.share[base + r];
+                        if self.used[r] > cap {
+                            return None;
+                        }
+                    }
+                    for &q in s.predecessors(u) {
+                        let st = self.stamp[q as usize];
+                        if st != DONE && st != mark {
+                            self.stamp[q as usize] = mark;
+                            self.cone.push(q);
+                        }
+                    }
+                }
+                self.used.iter().copied().fold(1e-12, f64::max)
+            }
+        };
         Some((value / periods, periods))
     }
 }
@@ -119,7 +217,17 @@ impl<'a> Slab<'a> {
         let (mut preds, mut succs) = (Vec::new(), Vec::new());
         pred_at.push(0);
         succ_at.push(0);
+        let mut values = Vec::with_capacity(n);
+        let mut earliest_rel = Vec::with_capacity(n);
+        let total_nr = p.rows.len();
+        let mut q_by_unit = Vec::with_capacity(n * total_nr);
         for &u in &units {
+            let ui = u as usize;
+            values.push(p.value[ui]);
+            earliest_rel.push(p.earliest[ui].saturating_sub(t0));
+            for row in &p.rows {
+                q_by_unit.push(row.q[ui]);
+            }
             let to_local = |&&j: &&u32| inside(j);
             preds.extend(
                 p.graph
@@ -173,19 +281,20 @@ impl<'a> Slab<'a> {
             preds,
             succ_at,
             succs,
+            values,
+            earliest_rel,
+            q_by_unit,
             share,
             nr,
         }
     }
 
-    fn value(&self, i: usize) -> f64 {
-        self.p.value[self.units[i] as usize]
-    }
-
+    #[inline]
     fn predecessors(&self, i: usize) -> &[u32] {
         &self.preds[self.pred_at[i] as usize..self.pred_at[i + 1] as usize]
     }
 
+    #[inline]
     fn successors(&self, i: usize) -> &[u32] {
         &self.succs[self.succ_at[i] as usize..self.succ_at[i + 1] as usize]
     }
@@ -206,22 +315,26 @@ impl<'a> Slab<'a> {
         let n = self.units.len();
         let mut c = Cones {
             s: self,
-            done: vec![false; n],
             stamp: vec![0; n],
             mark: 0,
             cone: Vec::new(),
-            used: vec![0.0; self.nr],
+            used: if self.nr > 4 {
+                vec![0.0; self.nr]
+            } else {
+                Vec::new()
+            },
             work: 0,
         };
         let total = (0..self.nr)
             .map(|r| (0..n).map(|i| self.share[i * self.nr + r]).sum::<f64>())
             .fold(0.0, f64::max);
         let targets: Vec<u32> = (0..n as u32)
-            .filter(|&i| self.value(i as usize) > 0.0)
+            .filter(|&i| self.values[i as usize] > 0.0)
             .collect();
         let mut order = Vec::with_capacity(n);
         let mut version = vec![0u32; n];
         let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
+        let mut front: Vec<u32> = Vec::new();
         let mut cap = max_periods;
 
         // The cost of scoring every unit once, from an even sample.
@@ -246,7 +359,7 @@ impl<'a> Slab<'a> {
                 heap.clear();
                 let before = c.work;
                 for &j in targets.iter().skip(phase % stride).step_by(stride) {
-                    if !c.done[j as usize]
+                    if c.stamp[j as usize] != DONE
                         && let Some((score, _)) = c.eval(j, cap)
                     {
                         push(&mut heap, &mut version, j, score * jitter(j));
@@ -269,7 +382,7 @@ impl<'a> Slab<'a> {
                 continue;
             };
             let j = top_unit as usize;
-            if c.done[j] || version[j] != top_ver {
+            if c.stamp[j] == DONE || version[j] != top_ver {
                 continue;
             }
             // Scores go stale as cones are dug, so the best one is walked again.
@@ -284,7 +397,7 @@ impl<'a> Slab<'a> {
             let mut cone = std::mem::take(&mut c.cone);
             cone.sort_unstable_by_key(|&u| rank[self.units[u as usize] as usize]);
             for &u in &cone {
-                c.done[u as usize] = true;
+                c.stamp[u as usize] = DONE;
             }
             order.extend_from_slice(&cone);
             dug += periods;
@@ -293,15 +406,19 @@ impl<'a> Slab<'a> {
             if left > refresh_cost && dug * (left / refresh_cost.max(1)) as f64 >= total {
                 refresh = true;
             } else {
-                let mut front: Vec<u32> = cone
-                    .iter()
-                    .flat_map(|&u| self.successors(u as usize))
-                    .copied()
-                    .filter(|&s| !c.done[s as usize] && self.value(s as usize) > 0.0)
-                    .collect();
-                front.sort_unstable();
-                front.dedup();
-                for s in front {
+                front.clear();
+                let fmark = c.next_mark();
+                for &u in &cone {
+                    for &s in self.successors(u as usize) {
+                        let si = s as usize;
+                        let st = c.stamp[si];
+                        if st != DONE && st != fmark && self.values[si] > 0.0 {
+                            c.stamp[si] = fmark;
+                            front.push(s);
+                        }
+                    }
+                }
+                for &s in &front {
                     if let Some((score, _)) = c.eval(s, cap) {
                         push(&mut heap, &mut version, s, score * jitter(s));
                     }
@@ -309,7 +426,9 @@ impl<'a> Slab<'a> {
             }
             c.cone = cone;
         }
-        let mut rest: Vec<u32> = (0..n as u32).filter(|&u| !c.done[u as usize]).collect();
+        let mut rest: Vec<u32> = (0..n as u32)
+            .filter(|&u| c.stamp[u as usize] != DONE)
+            .collect();
         rest.sort_unstable_by_key(|&u| rank[self.units[u as usize] as usize]);
         order.extend(rest);
         (order, c.work)
@@ -336,79 +455,132 @@ impl<'a> Slab<'a> {
     pub fn schedule(&self, order: &[u32], fill: f64) -> Option<Vec<i32>> {
         let (p, t0, k) = (self.p, self.t0, self.k);
         let nr = p.rows.len();
-        let mut used = vec![0.0; nr * k];
-        let fits = |used: &[f64], i: usize, t: usize| {
-            p.rows.iter().enumerate().all(|(r, row)| {
-                let u = row.upper[t0 + t];
-                row.q[i] == 0.0 || used[r * k + t] + row.q[i] <= u + 0.5 * CAP_TOL * u.max(1.0)
-            })
-        };
-        // Room below `fill`: a unit may still overshoot it to reach the lower limit.
-        let paced = |used: &[f64], i: usize, t: usize| {
-            fits(used, i, t)
-                && p.rows.iter().enumerate().all(|(r, row)| {
-                    let (l, u, q) = (row.lower[t0 + t], row.upper[t0 + t], row.q[i]);
-                    let now = used[r * k + t];
-                    q == 0.0
-                        || l <= 0.0
-                        || !u.is_finite()
-                        || now < l
-                        || now + q <= l + fill * (u - l) + 0.5 * CAP_TOL * u.max(1.0)
-                })
-        };
-        // The lower limits of period `t` hold without unit `i`.
-        let spares = |used: &[f64], i: usize, t: usize| {
-            p.rows.iter().enumerate().all(|(r, row)| {
-                let l = row.lower[t0 + t];
-                l <= 0.0 || row.q[i] == 0.0 || used[r * k + t] - row.q[i] >= l
-            })
-        };
-        let shift = |used: &mut [f64], i: usize, t: usize, sign: f64| {
+        // Period-major `[t * nr + r]` usage and precomputed tolerances.
+        let mut used = vec![0.0; k * nr];
+        let mut upper_tol = vec![f64::INFINITY; k * nr];
+        let mut lower = vec![0.0; k * nr];
+        let mut paced_tol = vec![f64::INFINITY; k * nr];
+        let mut has_lower = false;
+        for t in 0..k {
+            let base = t * nr;
             for (r, row) in p.rows.iter().enumerate() {
-                used[r * k + t] += sign * row.q[i];
+                let u = row.upper[t0 + t];
+                let l = row.lower[t0 + t];
+                if u.is_finite() {
+                    let tol = 0.5 * CAP_TOL * u.max(1.0);
+                    upper_tol[base + r] = u + tol;
+                    if l > 0.0 {
+                        paced_tol[base + r] = l + fill * (u - l) + tol;
+                    }
+                }
+                lower[base + r] = l;
+                if l > 0.0 {
+                    has_lower = true;
+                }
+            }
+        }
+        let fits = |used: &[f64], x: usize, t: usize| -> bool {
+            let u_row = &used[t * nr..(t + 1) * nr];
+            let q_row = &self.q_by_unit[x * nr..(x + 1) * nr];
+            let tol_row = &upper_tol[t * nr..(t + 1) * nr];
+            for r in 0..nr {
+                let q = q_row[r];
+                if q != 0.0 && u_row[r] + q > tol_row[r] {
+                    return false;
+                }
+            }
+            true
+        };
+        let paced = |used: &[f64], x: usize, t: usize| -> bool {
+            if !has_lower {
+                return fits(used, x, t);
+            }
+            let u_row = &used[t * nr..(t + 1) * nr];
+            let q_row = &self.q_by_unit[x * nr..(x + 1) * nr];
+            let tol_row = &upper_tol[t * nr..(t + 1) * nr];
+            let lo_row = &lower[t * nr..(t + 1) * nr];
+            let pt_row = &paced_tol[t * nr..(t + 1) * nr];
+            for r in 0..nr {
+                let q = q_row[r];
+                if q == 0.0 {
+                    continue;
+                }
+                let now = u_row[r];
+                if now + q > tol_row[r] {
+                    return false;
+                }
+                let l = lo_row[r];
+                if l > 0.0 && now >= l && now + q > pt_row[r] {
+                    return false;
+                }
+            }
+            true
+        };
+        let spares = |used: &[f64], x: usize, t: usize| -> bool {
+            if !has_lower {
+                return true;
+            }
+            let u_row = &used[t * nr..(t + 1) * nr];
+            let q_row = &self.q_by_unit[x * nr..(x + 1) * nr];
+            let lo_row = &lower[t * nr..(t + 1) * nr];
+            for r in 0..nr {
+                let l = lo_row[r];
+                let q = q_row[r];
+                if l > 0.0 && q != 0.0 && u_row[r] - q < l {
+                    return false;
+                }
+            }
+            true
+        };
+        let shift = |used: &mut [f64], x: usize, t: usize, sign: f64| {
+            let u_row = &mut used[t * nr..(t + 1) * nr];
+            let q_row = &self.q_by_unit[x * nr..(x + 1) * nr];
+            for r in 0..nr {
+                u_row[r] += sign * q_row[r];
             }
         };
         let mut period = vec![UNMINED; self.units.len()];
-        for &x in order {
-            let i = self.units[x as usize] as usize;
-            let mut t = p.earliest[i].saturating_sub(t0);
-            for &q in self.predecessors(x as usize) {
+        for &x_u32 in order {
+            let x = x_u32 as usize;
+            let mut t = self.earliest_rel[x];
+            for &q in self.predecessors(x) {
                 t = match period[q as usize] {
                     UNMINED => k,
                     q => t.max(q as usize),
                 };
             }
-            while t < k && !paced(&used, i, t) {
+            while t < k && !paced(&used, x, t) {
                 t += 1;
             }
             if t < k {
-                period[x as usize] = t as i32;
-                shift(&mut used, i, t, 1.0);
+                period[x] = t as i32;
+                shift(&mut used, x, t, 1.0);
             } else if !self.last {
                 return None;
             }
         }
-        for &x in order.iter().rev() {
-            let (i, now) = (self.units[x as usize] as usize, period[x as usize]);
-            if now == UNMINED || p.value[i] > 0.0 || !spares(&used, i, now as usize) {
+        for &x_u32 in order.iter().rev() {
+            let x = x_u32 as usize;
+            let now = period[x];
+            if now == UNMINED || self.values[x] > 0.0 || !spares(&used, x, now as usize) {
                 continue;
             }
             let until = self
-                .successors(x as usize)
+                .successors(x)
                 .iter()
                 .map(|&s| period[s as usize])
                 .filter(|&q| q != UNMINED)
                 .min();
-            shift(&mut used, i, now as usize, -1.0);
-            period[x as usize] = match until {
+            shift(&mut used, x, now as usize, -1.0);
+            period[x] = match until {
                 None if self.last => UNMINED,
                 _ => {
                     let until = until.unwrap_or(k as i32 - 1) as usize;
                     let t = (now as usize + 1..=until)
                         .rev()
-                        .find(|&t| fits(&used, i, t))
+                        .find(|&t| fits(&used, x, t))
                         .unwrap_or(now as usize);
-                    shift(&mut used, i, t, 1.0);
+                    shift(&mut used, x, t, 1.0);
                     t as i32
                 }
             };
@@ -424,19 +596,27 @@ impl<'a> Slab<'a> {
     /// `(violation, NPV)` of the slab's periods with its units mined in `period`.
     pub fn score(&self, period: &[i32]) -> (f64, f64) {
         let (p, t0, k) = (self.p, self.t0, self.k);
-        let mut used = vec![0.0; p.rows.len() * k];
+        let nr = p.rows.len();
+        let mut used = vec![0.0; k * nr];
         let mut npv = 0.0;
-        for (&u, &t) in self.units.iter().zip(period) {
+        for (x, &t) in period.iter().enumerate() {
             if t != UNMINED {
-                npv += p.df(t) * p.value[u as usize];
-                for (r, row) in p.rows.iter().enumerate() {
-                    used[r * k + t as usize - t0] += row.q[u as usize];
+                let tu = t as usize;
+                npv += p.discount[tu] * self.values[x];
+                let u_row = &mut used[(tu - t0) * nr..(tu - t0 + 1) * nr];
+                let q_row = &self.q_by_unit[x * nr..(x + 1) * nr];
+                for r in 0..nr {
+                    u_row[r] += q_row[r];
                 }
             }
         }
-        let violation = (0..used.len())
-            .map(|a| p.row_violation(a / k, t0 + a % k, used[a]))
-            .sum();
+        let mut violation = 0.0;
+        for t in 0..k {
+            let u_row = &used[t * nr..(t + 1) * nr];
+            for r in 0..nr {
+                violation += p.row_violation(r, t0 + t, u_row[r]);
+            }
+        }
         (violation, npv)
     }
 

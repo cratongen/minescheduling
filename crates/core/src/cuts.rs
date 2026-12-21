@@ -19,6 +19,8 @@
 //! Diamond cuts to bench-based models for extraction capacity and sinking rate, and do not
 //! state their form. The form above is this crate's.
 
+use rayon::prelude::*;
+
 use crate::error::Result;
 use crate::memory::ensure_budget;
 use crate::problem::{CAP_TOL, Problem};
@@ -33,37 +35,225 @@ pub struct TimeCut {
 }
 
 /// `q` is over `room` by more than the tolerance the capacity check gives a schedule.
+#[inline]
 fn exceeds(q: f64, room: f64) -> bool {
     q > room + 1e-9 * room.max(1.0)
 }
 
-/// Consumption of the units in `members` that open at each period or later, per row:
-/// `suf[k * (T + 1) + tau]`.
-fn suffix_use(
+struct CutScratch {
+    cone_stamp: Vec<u32>,
+    cone_mark: u32,
+    d_stamp: Vec<u32>,
+    d_mark: u32,
+    cone: Vec<usize>,
+    stack: Vec<usize>,
+    d_stack: Vec<usize>,
+    suf: Vec<f64>,
+    run: Vec<f64>,
+}
+
+impl CutScratch {
+    fn new(n: usize, nr: usize, w: usize) -> Self {
+        Self {
+            cone_stamp: vec![0u32; n],
+            cone_mark: 0,
+            d_stamp: vec![0u32; n],
+            d_mark: 0,
+            cone: Vec::new(),
+            stack: Vec::new(),
+            d_stack: Vec::new(),
+            suf: vec![0.0; nr * w],
+            run: vec![0.0; nr],
+        }
+    }
+
+    #[inline]
+    fn next_cone_mark(&mut self) -> u32 {
+        if self.cone_mark == u32::MAX {
+            self.cone_stamp.fill(0);
+            self.cone_mark = 0;
+        }
+        self.cone_mark += 1;
+        self.cone_mark
+    }
+
+    #[inline]
+    fn next_d_mark(&mut self) -> u32 {
+        if self.d_mark == u32::MAX {
+            self.d_stamp.fill(0);
+            self.d_mark = 0;
+        }
+        self.d_mark += 1;
+        self.d_mark
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tighten_unit(
     p: &Problem,
-    rows: &[usize],
     earliest: &[usize],
-    members: impl Iterator<Item = usize>,
-    suf: &mut [f64],
-) {
-    let w = p.t() + 1;
-    suf.fill(0.0);
-    for u in members {
-        for (k, &r) in rows.iter().enumerate() {
-            suf[k * w + earliest[u]] += p.rows[r].q[u];
+    q_by_unit: &[f64],
+    room: &[f64],
+    least_room: &[f64],
+    nr: usize,
+    tt: usize,
+    w: usize,
+    probing: bool,
+    diamonds: bool,
+    pos: usize,
+    b: usize,
+    sc: &mut CutScratch,
+) -> (usize, usize, usize, Vec<TimeCut>) {
+    let mut e_b = earliest[b];
+    for &j in p.graph.predecessors(b as u32) {
+        e_b = e_b.max(earliest[j as usize]);
+    }
+    if e_b >= tt {
+        return (pos, b, e_b, Vec::new());
+    }
+    let cone_mark = sc.next_cone_mark();
+    sc.cone.clear();
+    sc.stack.clear();
+    sc.stack.push(b);
+    sc.cone_stamp[b] = cone_mark;
+    while let Some(u) = sc.stack.pop() {
+        sc.cone.push(u);
+        for &j in p.graph.predecessors(u as u32) {
+            let j = j as usize;
+            if sc.cone_stamp[j] != cone_mark {
+                sc.cone_stamp[j] = cone_mark;
+                sc.stack.push(j);
+            }
         }
     }
-    for k in 0..rows.len() {
-        for tau in (0..w - 1).rev() {
-            suf[k * w + tau] += suf[k * w + tau + 1];
+    if diamonds {
+        sc.cone.sort_unstable();
+    }
+    if probing {
+        sc.suf.fill(0.0);
+        for &u in &sc.cone {
+            let eu = if u == b { e_b } else { earliest[u] };
+            let q = &q_by_unit[u * nr..(u + 1) * nr];
+            for k in 0..nr {
+                sc.suf[k * w + eu] += q[k];
+            }
+        }
+        for k in 0..nr {
+            let base = k * w;
+            for tau in (0..w - 1).rev() {
+                sc.suf[base + tau] += sc.suf[base + tau + 1];
+            }
+        }
+        let mut e = e_b;
+        while e < tt {
+            sc.run.fill(0.0);
+            let mut fits = true;
+            for tau in (0..=e).rev() {
+                for k in 0..nr {
+                    sc.run[k] += room[k * tt + tau];
+                    if exceeds(sc.suf[k * w + tau], sc.run[k]) {
+                        fits = false;
+                        break;
+                    }
+                }
+                if !fits {
+                    break;
+                }
+            }
+            if fits {
+                break;
+            }
+            e += 1;
+        }
+        e_b = e;
+    }
+    if !diamonds || e_b >= tt {
+        return (pos, b, e_b, Vec::new());
+    }
+    let mut unit_cuts = Vec::new();
+    let mut opens = e_b;
+    let cone_len = sc.cone.len();
+    for idx in 0..cone_len {
+        let a = sc.cone[idx];
+        if a == b {
+            continue;
+        }
+        let d_mark = sc.next_d_mark();
+        sc.d_stack.clear();
+        sc.d_stack.push(a);
+        sc.d_stamp[a] = d_mark;
+        sc.suf.fill(0.0);
+        while let Some(u) = sc.d_stack.pop() {
+            let eu = if u == b { e_b } else { earliest[u] };
+            let q = &q_by_unit[u * nr..(u + 1) * nr];
+            for k in 0..nr {
+                sc.suf[k * w + eu] += q[k];
+            }
+            for &v in p.graph.successors(u as u32) {
+                let v = v as usize;
+                if sc.cone_stamp[v] == cone_mark && sc.d_stamp[v] != d_mark {
+                    sc.d_stamp[v] = d_mark;
+                    sc.d_stack.push(v);
+                }
+            }
+        }
+        for k in 0..nr {
+            let base = k * w;
+            for tau in (0..w - 1).rev() {
+                sc.suf[base + tau] += sc.suf[base + tau + 1];
+            }
+        }
+        // A diamond that fits in every single period cuts nothing (`suf[k * w]` is its total).
+        if (0..nr).all(|k| !exceeds(sc.suf[k * w], least_room[k])) {
+            continue;
+        }
+        let mut prev_latest: Option<usize> = None;
+        let mut s_lo = earliest[a];
+        let t_start = opens;
+        for t in t_start..tt {
+            // The latest period `s` of `a` from which the diamond fits by `t`: all of it
+            // in `s..=t`, and the units that open at `tau > s` or later in `tau..=t`.
+            sc.run.fill(0.0);
+            let mut latest = None;
+            for s in (s_lo..=t).rev() {
+                for k in 0..nr {
+                    sc.run[k] += room[k * tt + s];
+                }
+                if (0..nr).all(|k| !exceeds(sc.suf[k * w], sc.run[k])) {
+                    latest = Some(s);
+                    break;
+                }
+                if (0..nr).any(|k| exceeds(sc.suf[k * w + s], sc.run[k])) {
+                    break;
+                }
+            }
+            if latest.is_none() && prev_latest.is_some() {
+                latest = prev_latest;
+            }
+            match latest {
+                Some(s) => {
+                    prev_latest = Some(s);
+                    s_lo = s;
+                    if s < t {
+                        unit_cuts.push(TimeCut {
+                            unit: b as u32,
+                            period: t as u32,
+                            needs: a as u32,
+                            by: s as u32,
+                        });
+                    }
+                }
+                None => opens = opens.max(t + 1),
+            }
         }
     }
+    unit_cuts.retain(|c| c.period as usize >= opens);
+    (pos, b, opens, unit_cuts)
 }
 
 /// `p` with `earliest` raised by capacity probing and, with `diamonds`, by the diamonds that
 /// fit in no window, and with the Diamond cuts in `cuts`. Work grows with units x cone, and
-/// with units x cone^2 and a units x units bit table for the diamonds, so the diamonds are
-/// for bench or panel models.
+/// with units x cone x diamond size for the diamonds.
 pub fn tighten(
     mut p: Problem,
     probing: bool,
@@ -78,8 +268,13 @@ pub fn tighten(
             p.rows[r].upper.iter().any(|u| u.is_finite()) && p.rows[r].q.iter().all(|&q| q >= 0.0)
         })
         .collect();
-    if rows.is_empty() || !(probing || diamonds) {
+    if rows.is_empty() || !(probing || diamonds) || n == 0 {
         return Ok(p);
+    }
+    let nr = rows.len();
+    if diamonds {
+        let needed = (n * (16 + nr * 8) + nr * w * 8) as u64;
+        ensure_budget(needed, max_memory_bytes, "the Diamond cuts")?;
     }
     // The room of a period: its limit with twice the slack `Problem::row_violation` allows.
     let room: Vec<f64> = rows
@@ -91,7 +286,7 @@ pub fn tighten(
                 .map(|&u| u + 2.0 * CAP_TOL * u.max(1.0))
         })
         .collect();
-    let least_room: Vec<f64> = (0..rows.len())
+    let least_room: Vec<f64> = (0..nr)
         .map(|k| {
             room[k * tt..(k + 1) * tt]
                 .iter()
@@ -99,126 +294,78 @@ pub fn tighten(
                 .fold(f64::INFINITY, f64::min)
         })
         .collect();
-    let words = n.div_ceil(64);
-    if diamonds {
-        ensure_budget((n * words * 8) as u64, max_memory_bytes, "the Diamond cuts")?;
+    let mut q_by_unit = vec![0.0; n * nr];
+    for (k, &r) in rows.iter().enumerate() {
+        let q_row = &p.rows[r].q;
+        for u in 0..n {
+            q_by_unit[u * nr + k] = q_row[u];
+        }
     }
-    // anc[u] holds u and every unit it needs.
-    let mut anc = vec![0u64; if diamonds { n * words } else { 0 }];
-    let mut earliest = std::mem::take(&mut p.earliest);
-    let mut cuts = Vec::new();
-    let mut stamp = vec![u32::MAX; n];
-    let (mut cone, mut stack) = (Vec::new(), Vec::new());
-    let mut suf = vec![0.0; rows.len() * w];
-    let mut run = vec![0.0; rows.len()];
-    let mut total = vec![0.0; rows.len()];
-    for &b in &p.order {
+    let max_depth = p.depth.iter().copied().max().unwrap_or(0) as usize;
+    let mut levels: Vec<Vec<(usize, usize)>> = vec![Vec::new(); max_depth + 1];
+    for (pos, &b) in p.order.iter().enumerate() {
         let b = b as usize;
-        for &j in p.graph.predecessors(b as u32) {
-            let j = j as usize;
-            earliest[b] = earliest[b].max(earliest[j]);
-            for k in 0..if diamonds { words } else { 0 } {
-                anc[b * words + k] |= anc[j * words + k];
+        levels[p.depth[b] as usize].push((pos, b));
+    }
+    let mut earliest = std::mem::take(&mut p.earliest);
+    let mut cuts_by_pos: Vec<Vec<TimeCut>> = vec![Vec::new(); p.order.len()];
+    let mut seq_scratch = CutScratch::new(n, nr, w);
+    let par_thresh = if diamonds { 4 } else { 32 };
+    for level in levels {
+        if level.len() < par_thresh {
+            for (pos, b) in level {
+                let (pos, b, new_e, unit_cuts) = tighten_unit(
+                    &p,
+                    &earliest,
+                    &q_by_unit,
+                    &room,
+                    &least_room,
+                    nr,
+                    tt,
+                    w,
+                    probing,
+                    diamonds,
+                    pos,
+                    b,
+                    &mut seq_scratch,
+                );
+                earliest[b] = new_e;
+                cuts_by_pos[pos] = unit_cuts;
+            }
+        } else {
+            let results: Vec<(usize, usize, usize, Vec<TimeCut>)> = level
+                .par_iter()
+                .map_init(
+                    || CutScratch::new(n, nr, w),
+                    |sc, &(pos, b)| {
+                        tighten_unit(
+                            &p,
+                            &earliest,
+                            &q_by_unit,
+                            &room,
+                            &least_room,
+                            nr,
+                            tt,
+                            w,
+                            probing,
+                            diamonds,
+                            pos,
+                            b,
+                            sc,
+                        )
+                    },
+                )
+                .collect();
+            for (pos, b, new_e, unit_cuts) in results {
+                earliest[b] = new_e;
+                cuts_by_pos[pos] = unit_cuts;
             }
         }
-        if diamonds {
-            anc[b * words + b / 64] |= 1 << (b % 64);
-        }
-        if earliest[b] >= tt {
-            continue;
-        }
-        cone.clear();
-        stack.push(b);
-        stamp[b] = b as u32;
-        while let Some(u) = stack.pop() {
-            cone.push(u);
-            for &j in p.graph.predecessors(u as u32) {
-                if stamp[j as usize] != b as u32 {
-                    stamp[j as usize] = b as u32;
-                    stack.push(j as usize);
-                }
-            }
-        }
-        cone.sort_unstable();
-        if probing {
-            suffix_use(&p, &rows, &earliest, cone.iter().copied(), &mut suf);
-            let mut e = earliest[b];
-            while e < tt {
-                run.fill(0.0);
-                let mut fits = true;
-                for tau in (0..=e).rev() {
-                    for k in 0..rows.len() {
-                        run[k] += room[k * tt + tau];
-                        fits &= !exceeds(suf[k * w + tau], run[k]);
-                    }
-                }
-                if fits {
-                    break;
-                }
-                e += 1;
-            }
-            earliest[b] = e;
-        }
-        if !diamonds || earliest[b] >= tt {
-            continue;
-        }
-        let first_cut = cuts.len();
-        let mut opens = earliest[b];
-        for &a in cone.iter().filter(|&&a| a != b) {
-            let inside = |u: usize| anc[u * words + a / 64] >> (a % 64) & 1 == 1;
-            total.fill(0.0);
-            for &u in cone.iter().filter(|&&u| inside(u)) {
-                for (k, &r) in rows.iter().enumerate() {
-                    total[k] += p.rows[r].q[u];
-                }
-            }
-            // A diamond that fits in every single period cuts nothing.
-            if (0..rows.len()).all(|k| !exceeds(total[k], least_room[k])) {
-                continue;
-            }
-            suffix_use(
-                &p,
-                &rows,
-                &earliest,
-                cone.iter().copied().filter(|&u| inside(u)),
-                &mut suf,
-            );
-            for t in earliest[b]..tt {
-                // The latest period `s` of `a` from which the diamond fits by `t`: all of it
-                // in `s..=t`, and the units that open at `tau > s` or later in `tau..=t`.
-                run.fill(0.0);
-                let mut latest = None;
-                for s in (earliest[a]..=t).rev() {
-                    for k in 0..rows.len() {
-                        run[k] += room[k * tt + s];
-                    }
-                    if (0..rows.len()).all(|k| !exceeds(suf[k * w], run[k])) {
-                        latest = Some(s);
-                        break;
-                    }
-                    if (0..rows.len()).any(|k| exceeds(suf[k * w + s], run[k])) {
-                        break;
-                    }
-                }
-                match latest {
-                    Some(s) if s < t => cuts.push(TimeCut {
-                        unit: b as u32,
-                        period: t as u32,
-                        needs: a as u32,
-                        by: s as u32,
-                    }),
-                    Some(_) => {}
-                    None => opens = opens.max(t + 1),
-                }
-            }
-        }
-        earliest[b] = opens;
-        let mut keep_head = first_cut;
-        cuts.retain(|c| {
-            let keep = keep_head > 0 || c.period as usize >= opens;
-            keep_head = keep_head.saturating_sub(1);
-            keep
-        });
+    }
+    let total_cuts: usize = cuts_by_pos.iter().map(Vec::len).sum();
+    let mut cuts = Vec::with_capacity(total_cuts);
+    for mut v in cuts_by_pos {
+        cuts.append(&mut v);
     }
     p.earliest = earliest;
     p.cuts = cuts;

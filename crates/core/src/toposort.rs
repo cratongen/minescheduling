@@ -16,26 +16,71 @@ use crate::sequence::{Slab, TotalF64, rank_of};
 /// solution already satisfies these up to solver tolerance; after the projection they hold
 /// exactly, so expected extraction times are monotone along every arc.
 pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
-    let tt = p.t();
-    for i in 0..p.n() {
-        let mut prev: f64 = 0.0;
-        for t in 0..tt {
-            let v = if t < p.earliest[i] {
-                0.0
-            } else {
-                y[i * tt + t].clamp(0.0, 1.0).max(prev)
-            };
-            y[i * tt + t] = v;
-            prev = v;
+    let (n, tt) = (p.n(), p.t());
+    let earliest = &p.earliest;
+    const CLEAN_CHUNK: usize = 4_096;
+    if n < CLEAN_CHUNK {
+        for i in 0..n {
+            let e = earliest[i];
+            let row = &mut y[i * tt..(i + 1) * tt];
+            let zero_end = e.min(tt);
+            row[..zero_end].fill(0.0);
+            let mut prev = 0.0_f64;
+            for v in &mut row[zero_end..] {
+                let c = v.clamp(0.0, 1.0).max(prev);
+                *v = c;
+                prev = c;
+            }
         }
+    } else {
+        y.par_chunks_mut(CLEAN_CHUNK * tt)
+            .enumerate()
+            .for_each(|(chunk_idx, y_chunk)| {
+                let base_i = chunk_idx * CLEAN_CHUNK;
+                for (k, row) in y_chunk.chunks_exact_mut(tt).enumerate() {
+                    let e = earliest[base_i + k];
+                    let zero_end = e.min(tt);
+                    row[..zero_end].fill(0.0);
+                    let mut prev = 0.0_f64;
+                    for v in &mut row[zero_end..] {
+                        let c = v.clamp(0.0, 1.0).max(prev);
+                        *v = c;
+                        prev = c;
+                    }
+                }
+            });
     }
-    for &u in &p.order {
-        let i = u as usize;
-        for (j, off) in p.lagged_predecessors(i) {
-            for t in 0..tt {
-                let cap = if t >= off { y[j * tt + t - off] } else { 0.0 };
-                if y[i * tt + t] > cap {
-                    y[i * tt + t] = cap;
+    if p.offset.is_empty() {
+        for &u in &p.order {
+            let i = u as usize;
+            let preds = p.graph.predecessors(u);
+            if preds.is_empty() {
+                continue;
+            }
+            let i_base = i * tt;
+            for &j in preds {
+                let j_base = j as usize * tt;
+                for t in 0..tt {
+                    let cap = y[j_base + t];
+                    if y[i_base + t] > cap {
+                        y[i_base + t] = cap;
+                    }
+                }
+            }
+        }
+    } else {
+        for &u in &p.order {
+            let i = u as usize;
+            let i_base = i * tt;
+            for (j, off) in p.lagged_predecessors(i) {
+                let j_base = j * tt;
+                let zero_end = off.min(tt);
+                y[i_base..i_base + zero_end].fill(0.0);
+                for t in zero_end..tt {
+                    let cap = y[j_base + t - off];
+                    if y[i_base + t] > cap {
+                        y[i_base + t] = cap;
+                    }
                 }
             }
         }
@@ -44,27 +89,53 @@ pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
 
 /// `t_bar_i = 1 + sum_t (1 - y_{i,t})`: `1 + p` for a unit mined in period `p`, `T + 1` unmined.
 pub fn expected_extraction_time(y: &[f64], num_periods: usize) -> Vec<f64> {
-    y.chunks_exact(num_periods)
-        .map(|row| {
-            let mut s = 1.0;
-            for &v in row {
-                s += 1.0 - v;
-            }
-            s
-        })
-        .collect()
+    if num_periods == 0 {
+        return Vec::new();
+    }
+    let n = y.len() / num_periods;
+    const TBAR_CHUNK: usize = 8_192;
+    if n < TBAR_CHUNK {
+        y.chunks_exact(num_periods)
+            .map(|row| {
+                let mut s = 1.0;
+                for &v in row {
+                    s += 1.0 - v;
+                }
+                s
+            })
+            .collect()
+    } else {
+        let mut out = vec![0.0; n];
+        out.par_chunks_mut(TBAR_CHUNK)
+            .zip(y.par_chunks(TBAR_CHUNK * num_periods))
+            .for_each(|(o_chunk, y_chunk)| {
+                for (dst, row) in o_chunk.iter_mut().zip(y_chunk.chunks_exact(num_periods)) {
+                    let mut s = 1.0;
+                    for &v in row {
+                        s += 1.0 - v;
+                    }
+                    *dst = s;
+                }
+            });
+        out
+    }
 }
 
 /// Units by descending `(t_bar, depth, id)`: dependents before the units they need.
 pub fn reverse_topological(p: &Problem, tbar: &[f64]) -> Vec<u32> {
     let mut order: Vec<u32> = (0..p.n() as u32).collect();
-    order.sort_by(|&a, &b| {
+    let cmp = |&a: &u32, &b: &u32| {
         let (a, b) = (a as usize, b as usize);
         tbar[b]
             .total_cmp(&tbar[a])
             .then(p.depth[b].cmp(&p.depth[a]))
             .then(b.cmp(&a))
-    });
+    };
+    if order.len() < 4_096 {
+        order.sort_unstable_by(cmp);
+    } else {
+        order.par_sort_unstable_by(cmp);
+    }
     order
 }
 
@@ -92,55 +163,134 @@ pub fn threshold_round(p: &Problem, y: &[f64], beta: f64) -> Vec<i32> {
 /// out of the schedule after the last) together with every dependent whose period would break
 /// lagged precedence (`period[s] < period[u] + offset`), so precedence holds throughout.
 pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
-    let (tt, nr) = (p.t(), p.rows.len());
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    let mut used = vec![0.0; nr];
+    let (n, tt, nr) = (p.n(), p.t(), p.rows.len());
+    if nr == 0 || tt == 0 || n == 0 {
+        return;
+    }
+    let no_offset = p.offset.is_empty();
+    // Period-major usage `[t * nr + r]` and precomputed upper tolerances.
+    let mut used = vec![0.0; tt * nr];
+    let mut upper_tol = vec![f64::INFINITY; tt * nr];
     for t in 0..tt {
-        used.fill(0.0);
-        for (i, &pi) in period.iter().enumerate() {
-            if pi == t as i32 {
-                for r in 0..nr {
-                    used[r] += p.rows[r].q[i];
-                }
+        let base = t * nr;
+        for (r, row) in p.rows.iter().enumerate() {
+            let u = row.upper[t];
+            if u.is_finite() {
+                upper_tol[base + r] = u + CAP_TOL * u.max(1.0);
             }
         }
-        let is_over = |used: &[f64], r: usize| {
-            let u = p.rows[r].upper[t];
-            u.is_finite() && used[r] > u + CAP_TOL * u.max(1.0)
-        };
+    }
+    for (i, &pi) in period.iter().enumerate() {
+        if pi >= 0 && (pi as usize) < tt {
+            let u_row = &mut used[pi as usize * nr..(pi as usize + 1) * nr];
+            for (r, row) in p.rows.iter().enumerate() {
+                u_row[r] += row.q[i];
+            }
+        }
+    }
+    let use_buckets = reverse.len() == n;
+    let mut rev_pos = vec![0u32; if use_buckets { n } else { 0 }];
+    let mut buckets: Vec<Vec<u32>> = if use_buckets {
+        vec![Vec::new(); tt]
+    } else {
+        Vec::new()
+    };
+    let mut dirty = vec![false; tt];
+    if use_buckets {
+        for (pos, &u) in reverse.iter().enumerate() {
+            let ui = u as usize;
+            rev_pos[ui] = pos as u32;
+            let pt = period[ui];
+            if pt >= 0 && (pt as usize) < tt {
+                buckets[pt as usize].push(u);
+            }
+        }
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut over = vec![false; nr];
+    for t in 0..tt {
+        let base = t * nr;
+        let mut over_count = 0usize;
+        for r in 0..nr {
+            let is_ov = used[base + r] > upper_tol[base + r];
+            over[r] = is_ov;
+            over_count += usize::from(is_ov);
+        }
+        if over_count == 0 {
+            continue;
+        }
+        if use_buckets && dirty[t] {
+            buckets[t].sort_unstable_by_key(|&u| rev_pos[u as usize]);
+            buckets[t].dedup();
+            dirty[t] = false;
+        }
         let to_u = t + 1;
         let to = if to_u < tt { to_u as i32 } else { UNMINED };
-        for &i in reverse {
-            if !(0..nr).any(|r| is_over(&used, r)) {
+        let candidates: Vec<u32> = if use_buckets {
+            std::mem::take(&mut buckets[t])
+        } else {
+            Vec::new()
+        };
+        let slice: &[u32] = if use_buckets { &candidates } else { reverse };
+        for &i_u32 in slice {
+            if over_count == 0 {
                 break;
             }
-            let i = i as usize;
-            if period[i] != t as i32 || !(0..nr).any(|r| is_over(&used, r) && p.rows[r].q[i] > 0.0)
-            {
+            let i = i_u32 as usize;
+            if period[i] != t as i32 || !(0..nr).any(|r| over[r] && p.rows[r].q[i] > 0.0) {
                 continue;
             }
             period[i] = to;
-            for r in 0..nr {
-                used[r] -= p.rows[r].q[i];
+            for (r, row) in p.rows.iter().enumerate() {
+                let q = row.q[i];
+                if q != 0.0 {
+                    used[base + r] -= q;
+                    if over[r] && used[base + r] <= upper_tol[base + r] {
+                        over[r] = false;
+                        over_count -= 1;
+                    }
+                    if to_u < tt {
+                        used[to_u * nr + r] += q;
+                    }
+                }
+            }
+            if use_buckets && to_u < tt {
+                buckets[to_u].push(i_u32);
+                dirty[to_u] = true;
             }
             stack.push((i, to_u));
             while let Some((u, pu)) = stack.pop() {
-                for &s in p.graph.successors(u as u32) {
-                    let s = s as usize;
+                for &s_u32 in p.graph.successors(u as u32) {
+                    let s = s_u32 as usize;
                     let ps = period[s];
                     if ps < 0 {
                         continue;
                     }
                     let req = if pu >= tt {
                         tt
+                    } else if no_offset {
+                        pu
                     } else {
                         pu.saturating_add(p.arc_offset(s, u)).min(tt)
                     };
                     if req > ps as usize {
-                        if ps == t as i32 {
-                            for r in 0..nr {
-                                used[r] -= p.rows[r].q[s];
+                        let ps_u = ps as usize;
+                        for (r, row) in p.rows.iter().enumerate() {
+                            let q = row.q[s];
+                            if q != 0.0 {
+                                used[ps_u * nr + r] -= q;
+                                if ps_u == t && over[r] && used[base + r] <= upper_tol[base + r] {
+                                    over[r] = false;
+                                    over_count -= 1;
+                                }
+                                if req < tt {
+                                    used[req * nr + r] += q;
+                                }
                             }
+                        }
+                        if use_buckets && req < tt {
+                            buckets[req].push(s_u32);
+                            dirty[req] = true;
                         }
                         period[s] = if req < tt { req as i32 } else { UNMINED };
                         stack.push((s, req));
@@ -479,40 +629,100 @@ struct LpShares {
 
 impl LpShares {
     fn new(p: &Problem, y: &[f64], ore_first: bool) -> Self {
-        let (n, tt) = (p.n(), p.t());
+        let (n, tt, nr) = (p.n(), p.t(), p.rows.len());
         let mined = lp_mined(p, y);
         let mut weight = [(); 4].map(|_| vec![tt as f64; n]);
-        let mut usage = vec![0.0; p.rows.len() * tt];
-        for i in (0..n).filter(|&i| mined[i]) {
-            let row = &y[i * tt..(i + 1) * tt];
-            let last = row[tt - 1];
-            let (mut first, mut complete, mut peak) = (None, None, 0);
-            let (mut regular, mut most, mut before) = (0.0, 0.0, 0.0);
-            for (t, &v) in row.iter().enumerate() {
-                let share = v - before;
-                before = v;
-                regular += 1.0 - v;
-                if v > LP_MINED {
-                    first.get_or_insert(t);
-                }
-                if v >= last - LP_MINED {
-                    complete.get_or_insert(t);
-                }
-                if share > most + LP_MINED {
-                    (most, peak) = (share, t);
-                }
-                if share > 0.0 {
-                    for (r, side) in p.rows.iter().enumerate() {
-                        usage[r * tt + t] += side.q[i] * share;
+        const LP_CHUNK: usize = 8_192;
+        let usage = if n < LP_CHUNK {
+            let mut usage = vec![0.0; nr * tt];
+            for i in (0..n).filter(|&i| mined[i]) {
+                let row = &y[i * tt..(i + 1) * tt];
+                let last = row[tt - 1];
+                let (mut first, mut complete, mut peak) = (None, None, 0);
+                let (mut regular, mut most, mut before) = (0.0, 0.0, 0.0);
+                for (t, &v) in row.iter().enumerate() {
+                    let share = v - before;
+                    before = v;
+                    regular += 1.0 - v;
+                    if v > LP_MINED {
+                        first.get_or_insert(t);
+                    }
+                    if v >= last - LP_MINED {
+                        complete.get_or_insert(t);
+                    }
+                    if share > most + LP_MINED {
+                        (most, peak) = (share, t);
+                    }
+                    if share > 0.0 {
+                        for (r, side) in p.rows.iter().enumerate() {
+                            usage[r * tt + t] += side.q[i] * share;
+                        }
                     }
                 }
+                let (first, complete) = (first.unwrap_or(0) as f64, complete.unwrap_or(0) as f64);
+                weight[0][i] = regular;
+                weight[1][i] = first;
+                weight[2][i] = 0.5 * (first + complete);
+                weight[3][i] = peak as f64;
             }
-            let (first, complete) = (first.unwrap_or(0) as f64, complete.unwrap_or(0) as f64);
-            weight[0][i] = regular;
-            weight[1][i] = first;
-            weight[2][i] = 0.5 * (first + complete);
-            weight[3][i] = peak as f64;
-        }
+            usage
+        } else {
+            let [w0, w1, w2, w3] = &mut weight;
+            let chunk_usages: Vec<Vec<f64>> = w0
+                .par_chunks_mut(LP_CHUNK)
+                .zip(w1.par_chunks_mut(LP_CHUNK))
+                .zip(w2.par_chunks_mut(LP_CHUNK))
+                .zip(w3.par_chunks_mut(LP_CHUNK))
+                .enumerate()
+                .map(|(c, (((c0, c1), c2), c3))| {
+                    let base = c * LP_CHUNK;
+                    let mut local_u = vec![0.0; nr * tt];
+                    for k in 0..c0.len() {
+                        let i = base + k;
+                        if !mined[i] {
+                            continue;
+                        }
+                        let row = &y[i * tt..(i + 1) * tt];
+                        let last = row[tt - 1];
+                        let (mut first, mut complete, mut peak) = (None, None, 0);
+                        let (mut regular, mut most, mut before) = (0.0, 0.0, 0.0);
+                        for (t, &v) in row.iter().enumerate() {
+                            let share = v - before;
+                            before = v;
+                            regular += 1.0 - v;
+                            if v > LP_MINED {
+                                first.get_or_insert(t);
+                            }
+                            if v >= last - LP_MINED {
+                                complete.get_or_insert(t);
+                            }
+                            if share > most + LP_MINED {
+                                (most, peak) = (share, t);
+                            }
+                            if share > 0.0 {
+                                for (r, side) in p.rows.iter().enumerate() {
+                                    local_u[r * tt + t] += side.q[i] * share;
+                                }
+                            }
+                        }
+                        let (first, complete) =
+                            (first.unwrap_or(0) as f64, complete.unwrap_or(0) as f64);
+                        c0[k] = regular;
+                        c1[k] = first;
+                        c2[k] = 0.5 * (first + complete);
+                        c3[k] = peak as f64;
+                    }
+                    local_u
+                })
+                .collect();
+            let mut usage = vec![0.0; nr * tt];
+            for cu in chunk_usages {
+                for (d, s) in usage.iter_mut().zip(cu) {
+                    *d += s;
+                }
+            }
+            usage
+        };
         let ore_rank = if ore_first {
             ore_first_rank(p, &mined)
         } else {
@@ -537,9 +747,17 @@ impl LpShares {
             Weighting::Middle => 2,
             Weighting::Max => 3,
         }];
-        // `open` closes a row to further units, `limit` is what a unit has to fit under.
-        let mut limit = vec![f64::INFINITY; nr * tt];
-        let mut open = limit.clone();
+        let slack = |x: f64| {
+            if x.is_finite() {
+                0.5 * CAP_TOL * x.max(1.0)
+            } else {
+                0.0
+            }
+        };
+        // Period-major `[t * nr + r]` tables for cache-local row checks per period.
+        let mut limit_tol = vec![f64::INFINITY; tt * nr];
+        let mut open = vec![f64::INFINITY; tt * nr];
+        let mut open_slack = vec![0.0; tt * nr];
         for r in (0..nr).filter(|&r| !v.capacity.extraction_only() || p.is_extraction(r)) {
             for t in 0..tt {
                 let upper = p.rows[r].upper[t];
@@ -548,26 +766,29 @@ impl LpShares {
                 } else {
                     upper
                 };
-                open[r * tt + t] = guided;
-                limit[r * tt + t] = if v.guide { upper } else { guided };
+                let lim = if v.guide { upper } else { guided };
+                let a = t * nr + r;
+                open[a] = guided;
+                open_slack[a] = slack(guided);
+                limit_tol[a] = lim + slack(lim);
             }
         }
-        let slack = |x: f64| {
-            if x.is_finite() {
-                0.5 * CAP_TOL * x.max(1.0)
-            } else {
-                0.0
+        let ext_rows: Vec<usize> = (0..nr).filter(|&r| p.is_extraction(r)).collect();
+        let other_rows: Vec<usize> = (0..nr).filter(|&r| !p.is_extraction(r)).collect();
+        let room = |used: &[f64], i: usize, t: usize, rows_idx: &[usize]| -> bool {
+            let base = t * nr;
+            for &r in rows_idx {
+                let q = p.rows[r].q[i];
+                if q == 0.0 {
+                    continue;
+                }
+                let a = base + r;
+                let u = used[a];
+                if u + q > limit_tol[a] || (v.guide && u + open_slack[a] >= open[a]) {
+                    return false;
+                }
             }
-        };
-        let room = |used: &[f64], i: usize, t: usize, extraction: bool| {
-            (0..nr)
-                .filter(|&r| p.is_extraction(r) == extraction)
-                .all(|r| {
-                    let (q, a) = (p.rows[r].q[i], r * tt + t);
-                    q == 0.0
-                        || (used[a] + q <= limit[a] + slack(limit[a])
-                            && (!v.guide || used[a] + slack(open[a]) < open[a]))
-                })
+            true
         };
         let key = |i: usize| {
             let tie = if v.ore_first {
@@ -585,28 +806,43 @@ impl LpShares {
             .map(key)
             .collect();
         let mut period = vec![UNMINED; n];
-        let mut used = vec![0.0; nr * tt];
+        let mut used = vec![0.0; tt * nr];
         let mut closed = vec![false; tt];
-        while let Some(Reverse(Key(_, _, i))) = heap.pop() {
-            let i = i as usize;
+        let no_offset = p.offset.is_empty();
+        while let Some(Reverse(Key(_, _, i_u32))) = heap.pop() {
+            let i = i_u32 as usize;
             let mut t = p.earliest[i];
             if v.weighting != Weighting::Zero {
                 t = t.max(weight[i] as usize);
             }
-            for (j, off) in p.lagged_predecessors(i) {
-                t = match period[j] {
-                    UNMINED => tt,
-                    q => t.max(q as usize + off),
-                };
+            if no_offset {
+                for &j in p.graph.predecessors(i_u32) {
+                    t = match period[j as usize] {
+                        UNMINED => tt,
+                        q => t.max(q as usize),
+                    };
+                }
+            } else {
+                for (j, off) in p.lagged_predecessors(i) {
+                    t = match period[j] {
+                        UNMINED => tt,
+                        q => t.max(q as usize + off),
+                    };
+                }
             }
             while t < tt {
-                if !closed[t] && room(&used, i, t, true) {
-                    let fits = room(&used, i, t, false);
+                if !closed[t] && room(&used, i, t, &ext_rows) {
+                    let fits = room(&used, i, t, &other_rows);
                     if fits || (v.rearrange && reroute) {
                         period[i] = t as i32;
-                        for (r, row) in p.rows.iter().enumerate() {
-                            if fits || p.is_extraction(r) {
-                                used[r * tt + t] += row.q[i];
+                        let u_row = &mut used[t * nr..(t + 1) * nr];
+                        if fits {
+                            for (r, row) in p.rows.iter().enumerate() {
+                                u_row[r] += row.q[i];
+                            }
+                        } else {
+                            for &r in &ext_rows {
+                                u_row[r] += p.rows[r].q[i];
                             }
                         }
                         break;
@@ -615,7 +851,7 @@ impl LpShares {
                 }
                 t += 1;
             }
-            for &s in p.graph.successors(i as u32) {
+            for &s in p.graph.successors(i_u32) {
                 let s = s as usize;
                 pending[s] -= 1;
                 if pending[s] == 0 && self.mined[s] {
@@ -638,6 +874,42 @@ pub fn variant_bytes(p: &Problem, variants: usize) -> u64 {
     (p.n() * per_unit + p.rows.len() * p.t() * per_row_period) as u64
 }
 
+fn variant_schedules_with_reverse(
+    p: &Problem,
+    y: &[f64],
+    variants: &[TopoSortVariant],
+    reroute: bool,
+    precomputed_reverse: Option<&[u32]>,
+) -> Vec<Vec<i32>> {
+    if variants.is_empty() {
+        return Vec::new();
+    }
+    let lp = LpShares::new(p, y, variants.iter().any(|v| v.ore_first));
+    let owned_reverse;
+    let reverse: &[u32] = if reroute {
+        &[]
+    } else if let Some(rev) = precomputed_reverse {
+        rev
+    } else {
+        owned_reverse = reverse_topological(p, &expected_extraction_time(y, p.t()));
+        &owned_reverse
+    };
+    let has_lower = p.has_lower_limits();
+    variants
+        .par_iter()
+        .map(|v| {
+            let mut period = lp.schedule(p, v, reroute);
+            if !reroute {
+                repair_upper(p, &mut period, reverse);
+            }
+            if !has_lower {
+                drop_idle_units(p, &mut period);
+            }
+            period
+        })
+        .collect()
+}
+
 /// The list schedule of each variant over the units the LP mines, from the cleaned fractions
 /// `y`. With `reroute` a destination pass follows, so `rearrange` applies and the rows that
 /// are not extraction rows may come out over their limits where a variant leaves them out.
@@ -652,28 +924,7 @@ pub fn variant_schedules(
     variants: &[TopoSortVariant],
     reroute: bool,
 ) -> Vec<Vec<i32>> {
-    if variants.is_empty() {
-        return Vec::new();
-    }
-    let lp = LpShares::new(p, y, variants.iter().any(|v| v.ore_first));
-    let reverse = if reroute {
-        Vec::new()
-    } else {
-        reverse_topological(p, &expected_extraction_time(y, p.t()))
-    };
-    variants
-        .par_iter()
-        .map(|v| {
-            let mut period = lp.schedule(p, v, reroute);
-            if !reroute {
-                repair_upper(p, &mut period, &reverse);
-            }
-            if !p.has_lower_limits() {
-                drop_idle_units(p, &mut period);
-            }
-            period
-        })
-        .collect()
+    variant_schedules_with_reverse(p, y, variants, reroute, None)
 }
 
 /// Takes out of the schedule, from the bottom up, each unit that earns nothing and that no
@@ -712,7 +963,7 @@ pub fn toposort_portfolio(
             (period, beta)
         })
         .collect();
-    let fixed = variant_schedules(p, y, variants, false);
+    let fixed = variant_schedules_with_reverse(p, y, variants, false, Some(&order));
     order.reverse();
     let lists = list_schedules(p, y, tbar, &rank_of(&order));
     tries.extend(lists.into_iter().map(|period| (period, 0.0)));
