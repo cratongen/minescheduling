@@ -89,8 +89,12 @@ py_class!(PyParentPeriodTarget, "ParentPeriodTarget", ParentPeriodTarget, {
             target_ore_tonnes: Option<BTreeMap<String, f64>>, target_metal: Option<BTreeMap<String, f64>>,
             strict_reconciliation: bool,
         ) -> PyResult<Self> {
+            let mask = match unit_mask.as_slice() {
+                Ok(s) => s.to_vec(),
+                Err(_) => unit_mask.as_array().iter().copied().collect(),
+            };
             wrap(ParentPeriodTarget::new(
-                parent_period, unit_mask.as_array().iter().copied().collect(),
+                parent_period, mask,
                 target_ore_tonnes.unwrap_or_default(), target_metal.unwrap_or_default(), strict_reconciliation,
             ))
         }

@@ -11,6 +11,7 @@ publish = true
 [dependencies]
 minescheduling-core.workspace = true
 mineplanning-core.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

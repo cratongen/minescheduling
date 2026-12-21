@@ -9,7 +9,7 @@ import numpy as np
 
 from minescheduling import _minescheduling as _ext
 from minescheduling._containers import Table, _RustWrapper, _TableView
-from minescheduling._report import _weighted_quantile
+from minescheduling._report import _weighted_quantiles
 from minescheduling._stochastic import StochasticScheduleResult
 from minescheduling._validate import as_arcs, as_floats, as_ints, as_mask, check_opt_int
 from minescheduling.errors import InvalidInput
@@ -153,6 +153,9 @@ class TransitionStudyResult(_TableView, _RustWrapper):
         the NPV over the realizations, the expected ``pit_tonnes``, ``pillar_tonnes``, and
         ``stope_tonnes``, and the number of ``scheduled_stopes``."""
         p, npv, bal = self.scenario_probabilities, self.npv_by_scenario, self.balance
+        q_rows = np.array([_weighted_quantiles(row, p, (0.1, 0.5, 0.9)) for row in npv]).reshape(
+            self.num_candidates, 3
+        )
         cols: dict[str, Any] = {
             "candidate": np.arange(self.num_candidates, dtype=np.int32),
             "transition_period": self.transition_periods.astype(np.int32),
@@ -161,10 +164,9 @@ class TransitionStudyResult(_TableView, _RustWrapper):
             "ug_value": self.ug_value,
             "expected_npv": self.expected_npv,
             "npv_min": npv.min(axis=1),
-            **{
-                f"npv_p{q}": np.array([_weighted_quantile(row, p, q / 100) for row in npv])
-                for q in (10, 50, 90)
-            },
+            "npv_p10": q_rows[:, 0],
+            "npv_p50": q_rows[:, 1],
+            "npv_p90": q_rows[:, 2],
             "npv_max": npv.max(axis=1),
             **{f"{name}_tonnes": bal[f"{name}_tonnes"] @ p for name in ("pit", "pillar", "stope")},
             "scheduled_stopes": (self.stope_status == 0).sum(axis=1).astype(np.int32),
@@ -359,7 +361,7 @@ def optimize_transition_depth(
     lags = (
         None
         if stope_arc_lag_periods is None
-        else [int(x) for x in as_ints(stope_arc_lag_periods, "stope_arc_lag_periods", min_val=0)]
+        else as_ints(stope_arc_lag_periods, "stope_arc_lag_periods", min_val=0)
     )
     probs = (
         None

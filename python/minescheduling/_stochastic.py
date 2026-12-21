@@ -913,7 +913,7 @@ def evaluate_fixed_schedule(
         _ext._evaluate_fixed_schedule(
             n,
             s,
-            [int(x) for x in p],
+            np.ascontiguousarray(p, dtype=np.int32),
             *common,
             int(chunk_blocks),
             check_opt_int(max_memory_bytes, "max_memory_bytes"),

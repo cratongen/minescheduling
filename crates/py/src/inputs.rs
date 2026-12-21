@@ -52,10 +52,12 @@ py_class!(PyDestinationRule, "DestinationRule", DestinationRule, {
             let kind = DestinationKind::parse(kind).map_err(to_py)?;
             wrap(DestinationRule::new(name, kind, metal_attribute, recovery, net_price, processing_cost_per_t, mining_cost_per_t))
         }
-        fn to_json(&self) -> PyResult<String> { serde_json::to_string(&self.inner).map_err(invalid) }
+        fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+            py.detach(|| serde_json::to_string(&self.inner)).map_err(invalid)
+        }
         #[staticmethod]
-        fn from_json(data: &str) -> PyResult<Self> {
-            let d: DestinationRule = serde_json::from_str(data).map_err(invalid)?;
+        fn from_json(py: Python<'_>, data: &str) -> PyResult<Self> {
+            let d: DestinationRule = py.detach(|| serde_json::from_str(data)).map_err(invalid)?;
             wrap(DestinationRule::new(d.name, d.kind, d.metal_attribute, d.recovery, d.net_price, d.processing_cost_per_t, d.mining_cost_per_t))
         }
         fn __repr__(&self) -> String { format!("DestinationRule({:?}, {:?})", self.inner.name, self.inner.kind.as_str()) }
@@ -75,10 +77,12 @@ py_class!(PyCapacityLimit, "CapacityLimit", CapacityLimit, {
         fn new(name: String, target: String, upper: Vec<Option<f64>>, lower: Option<Vec<Option<f64>>>) -> PyResult<Self> {
             wrap(CapacityLimit::new(name, target, upper, lower))
         }
-        fn to_json(&self) -> PyResult<String> { serde_json::to_string(&self.inner).map_err(invalid) }
+        fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+            py.detach(|| serde_json::to_string(&self.inner)).map_err(invalid)
+        }
         #[staticmethod]
-        fn from_json(data: &str) -> PyResult<Self> {
-            let c: CapacityLimit = serde_json::from_str(data).map_err(invalid)?;
+        fn from_json(py: Python<'_>, data: &str) -> PyResult<Self> {
+            let c: CapacityLimit = py.detach(|| serde_json::from_str(data)).map_err(invalid)?;
             wrap(CapacityLimit::new(c.name, c.target, c.upper, c.lower))
         }
         fn __repr__(&self) -> String { format!("CapacityLimit({:?}, {:?})", self.inner.name, self.inner.target) }

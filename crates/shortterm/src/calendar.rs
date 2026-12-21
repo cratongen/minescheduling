@@ -102,9 +102,13 @@ impl AvailabilityCalendar {
 
     /// First and last bucket of parent period `t`, or None when no bucket maps to it.
     pub fn window(&self, t: usize) -> Option<(usize, usize)> {
-        let first = self.parent_period.iter().position(|&p| p as usize == t)?;
-        let last = self.parent_period.iter().rposition(|&p| p as usize == t)?;
-        Some((first, last))
+        let target = u16::try_from(t).ok()?;
+        let first = self.parent_period.partition_point(|&p| p < target);
+        if first == self.parent_period.len() || self.parent_period[first] != target {
+            return None;
+        }
+        let len = self.parent_period[first..].partition_point(|&p| p <= target);
+        Some((first, first + len - 1))
     }
 
     /// Availability of `resource` in bucket `b`; 1 for resources the calendar does not list.
@@ -227,14 +231,21 @@ impl EquipmentRateLimit {
 
     /// `U[b] = H_b * alpha[b] * K * R` for every bucket.
     pub fn capacity(&self, calendar: &AvailabilityCalendar) -> Vec<f64> {
-        (0..calendar.num_buckets())
-            .map(|b| {
-                calendar.bucket_hours[b]
-                    * calendar.alpha(&self.resource_name, b)
-                    * self.max_units_active as f64
-                    * self.nominal_rate_per_hour
-            })
-            .collect()
+        let units = self.max_units_active as f64;
+        let rate = self.nominal_rate_per_hour;
+        match calendar.availability.get(&self.resource_name) {
+            Some(avail) => calendar
+                .bucket_hours
+                .iter()
+                .zip(avail.iter())
+                .map(|(&h, &a)| h * a * units * rate)
+                .collect(),
+            None => calendar
+                .bucket_hours
+                .iter()
+                .map(|&h| h * units * rate)
+                .collect(),
+        }
     }
 }
 

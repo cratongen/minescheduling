@@ -2,13 +2,32 @@
 
 use std::collections::BTreeMap;
 
-use minescheduling_report::{PeriodReport, ReportDestination, ReportInput, gantt_rows, summarize};
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use minescheduling_core::DestinationRule;
+use minescheduling_report::{
+    PeriodReport, ReportDestination, ReportInputView, gantt_order, summarize_openpit_slices,
+    summarize_shortterm_slices, summarize_stockpile_slices, summarize_view,
+};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::convert::{frozen1, read_ints, set_frozen, wrap};
+use crate::convert::{frozen1, opt_slice, set_frozen, wrap};
+use crate::openpit::PySchedule;
+use crate::shortterm::PyShortTermSchedule;
+use crate::stockpile::PyStockpileSchedule;
 use crate::{invalid, to_py};
+
+fn to_report_dests(dests: &[DestinationRule]) -> Vec<ReportDestination> {
+    dests
+        .iter()
+        .map(|d| ReportDestination {
+            name: d.name.clone(),
+            processing: d.kind.is_processing(),
+            metal_attribute: d.metal_attribute.clone(),
+            recovery: d.recovery,
+        })
+        .collect()
+}
 
 py_class!(PyPeriodReport, "_PeriodReport", PeriodReport, {
     getters {
@@ -27,12 +46,20 @@ py_class!(PyPeriodReport, "_PeriodReport", PeriodReport, {
             }
             Ok(out)
         }
+        /// One column by name, as a read-only float array, or None if missing.
+        fn column<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+            self.inner
+                .column(name)
+                .map(|vals| frozen1(py, vals.to_vec()))
+                .transpose()
+        }
     }
 });
 
 #[pyfunction]
 #[pyo3(signature = (labels, duration_years, discount, dest_names, dest_processing, dest_metal_attribute, dest_recovery, stockpile_names, attributes, flow_period, flow_source, flow_sink, flow_tonnes, flow_metal, mined_tonnes, mined_metal, stockpile_bin_closing, cash_flow, lp_upper_bound, extra))]
 fn _summarize_periods(
+    py: Python,
     labels: Vec<String>,
     duration_years: PyReadonlyArray1<f64>,
     discount: PyReadonlyArray1<f64>,
@@ -59,7 +86,7 @@ fn _summarize_periods(
     {
         return Err(invalid("destination lists differ in length"));
     }
-    let destinations = (0..nd)
+    let destinations: Vec<ReportDestination> = (0..nd)
         .map(|d| ReportDestination {
             name: dest_names[d].clone(),
             processing: dest_processing[d],
@@ -67,17 +94,6 @@ fn _summarize_periods(
             recovery: dest_recovery[d],
         })
         .collect();
-    let flow_source: Vec<i32> = flow_source
-        .as_slice()?
-        .iter()
-        .map(|&x| {
-            if x < -1 || x > i32::MAX as i64 {
-                Err(invalid(format!("flow_source holds {x}, outside its range")))
-            } else {
-                Ok(x as i32)
-            }
-        })
-        .collect::<PyResult<_>>()?;
     let na = attributes.len();
     for (what, arr) in [("flow_metal", &flow_metal), ("mined_metal", &mined_metal)] {
         if arr.shape()[1] != na {
@@ -87,32 +103,161 @@ fn _summarize_periods(
             )));
         }
     }
-    let input = ReportInput {
-        labels,
-        duration_years: duration_years.as_slice()?.to_vec(),
-        discount: discount.as_slice()?.to_vec(),
-        destinations,
-        stockpiles: stockpile_names,
-        attributes,
-        flow_period: read_ints(&flow_period, "flow_period")?,
-        flow_source,
-        flow_sink: read_ints(&flow_sink, "flow_sink")?,
-        flow_tonnes: flow_tonnes.as_slice()?.to_vec(),
-        flow_metal: flow_metal.as_slice()?.to_vec(),
-        mined_tonnes: mined_tonnes.as_slice()?.to_vec(),
-        mined_metal: mined_metal.as_slice()?.to_vec(),
-        stockpile_bin_closing: stockpile_bin_closing
-            .iter()
-            .map(|a| Ok(a.as_slice()?.to_vec()))
-            .collect::<PyResult<Vec<_>>>()?,
-        cash_flow: cash_flow.as_slice()?.to_vec(),
-        lp_upper_bound,
-        extra: extra
-            .iter()
-            .map(|(n, a)| Ok((n.clone(), a.as_slice()?.to_vec())))
-            .collect::<PyResult<Vec<_>>>()?,
-    };
-    wrap(summarize(&input))
+    let duration_s = duration_years.as_slice()?;
+    let discount_s = discount.as_slice()?;
+    let fp_s = flow_period.as_slice()?;
+    let fsrc_s = flow_source.as_slice()?;
+    let fsink_s = flow_sink.as_slice()?;
+    let ft_s = flow_tonnes.as_slice()?;
+    let fm_s = flow_metal.as_slice()?;
+    let mt_s = mined_tonnes.as_slice()?;
+    let mm_s = mined_metal.as_slice()?;
+    let cf_s = cash_flow.as_slice()?;
+    let bin_slices: Vec<&[f64]> = stockpile_bin_closing
+        .iter()
+        .map(|a| a.as_slice())
+        .collect::<Result<_, _>>()?;
+    let extra_slices: Vec<(&str, &[f64])> = extra
+        .iter()
+        .map(|(n, a)| Ok((n.as_str(), a.as_slice()?)))
+        .collect::<PyResult<_>>()?;
+
+    let res = py.detach(|| -> minescheduling_core::Result<PeriodReport> {
+        let mut flow_period_u32 = Vec::with_capacity(fp_s.len());
+        for (i, &v) in fp_s.iter().enumerate() {
+            flow_period_u32.push(u32::try_from(v).map_err(|_| {
+                minescheduling_core::error::invalid(format!(
+                    "flow_period[{i}] = {v} is out of range"
+                ))
+            })?);
+        }
+        let mut flow_source_i32 = Vec::with_capacity(fsrc_s.len());
+        for &x in fsrc_s {
+            if x < -1 || x > i32::MAX as i64 {
+                return Err(minescheduling_core::error::invalid(format!(
+                    "flow_source holds {x}, outside its range"
+                )));
+            }
+            flow_source_i32.push(x as i32);
+        }
+        let mut flow_sink_u32 = Vec::with_capacity(fsink_s.len());
+        for (i, &v) in fsink_s.iter().enumerate() {
+            flow_sink_u32.push(u32::try_from(v).map_err(|_| {
+                minescheduling_core::error::invalid(format!("flow_sink[{i}] = {v} is out of range"))
+            })?);
+        }
+        let view = ReportInputView {
+            labels: &labels,
+            duration_years: duration_s,
+            discount: discount_s,
+            destinations: &destinations,
+            stockpiles: &stockpile_names,
+            attributes: &attributes,
+            flow_period: &flow_period_u32,
+            flow_source: &flow_source_i32,
+            flow_sink: &flow_sink_u32,
+            flow_tonnes: ft_s,
+            flow_metal: fm_s,
+            mined_tonnes: mt_s,
+            mined_metal: mm_s,
+            stockpile_bin_closing: &bin_slices,
+            cash_flow: cf_s,
+            lp_upper_bound,
+            extra: &extra_slices,
+        };
+        summarize_view(&view)
+    });
+    wrap(res)
+}
+
+#[pyfunction]
+fn _summarize_openpit(py: Python, schedule: PyRef<PySchedule>) -> PyResult<PyPeriodReport> {
+    let s = &schedule.inner;
+    wrap(py.detach(|| {
+        let dests = to_report_dests(&s.destinations);
+        let attributes: Vec<String> = s.attributes.keys().cloned().collect();
+        let attr_cols: Vec<&[f64]> = s.attributes.values().map(Vec::as_slice).collect();
+        summarize_openpit_slices(
+            &s.horizon.labels,
+            &s.horizon.period_years,
+            &s.horizon.economic_df,
+            &dests,
+            &attributes,
+            &attr_cols,
+            &s.tonnes,
+            &s.period,
+            &s.destination,
+            &s.value,
+            s.lp_upper_bound,
+        )
+    }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (schedule, cash_flow = None, lp_upper_bound = None))]
+fn _summarize_stockpile(
+    py: Python,
+    schedule: PyRef<PyStockpileSchedule>,
+    cash_flow: Option<PyReadonlyArray1<f64>>,
+    lp_upper_bound: Option<f64>,
+) -> PyResult<PyPeriodReport> {
+    let s = &schedule.inner;
+    let cf_override = opt_slice(&cash_flow)?;
+    wrap(py.detach(|| {
+        let dests = to_report_dests(&s.destinations);
+        let stockpiles: Vec<String> = s.stockpiles.iter().map(|p| p.name.clone()).collect();
+        let attributes: Vec<String> = s.attributes.keys().cloned().collect();
+        let attr_cols: Vec<&[f64]> = s.attributes.values().map(Vec::as_slice).collect();
+        let cf = cf_override.unwrap_or(&s.cash_flow);
+        let bound = lp_upper_bound.unwrap_or(s.lp_upper_bound);
+        summarize_stockpile_slices(
+            &s.horizon.labels,
+            &s.horizon.period_years,
+            &s.horizon.economic_df,
+            &dests,
+            &stockpiles,
+            &attributes,
+            &attr_cols,
+            &s.tonnes,
+            &s.period,
+            &s.routing,
+            s.max_bins,
+            &s.bin_reclaim_tonnes,
+            &s.bin_closing_tonnes,
+            &s.mixed_grade,
+            cf,
+            bound,
+        )
+    }))
+}
+
+#[pyfunction]
+fn _summarize_shortterm(
+    py: Python,
+    schedule: PyRef<PyShortTermSchedule>,
+) -> PyResult<PyPeriodReport> {
+    let s = &schedule.inner;
+    wrap(py.detach(|| {
+        let cal = &s.input.calendar;
+        let years = cal.bucket_years();
+        let dests = to_report_dests(&s.input.destinations);
+        let attributes: Vec<String> = s.input.attributes.keys().cloned().collect();
+        let attr_cols: Vec<&[f64]> = s.input.attributes.values().map(Vec::as_slice).collect();
+        summarize_shortterm_slices(
+            &cal.labels,
+            &years,
+            &cal.discount_factors,
+            &dests,
+            &attributes,
+            &attr_cols,
+            &s.input.tonnes,
+            &s.extraction,
+            &s.routing,
+            &s.cash_flow,
+            &s.penalty,
+            s.lp_upper_bound,
+        )
+    }))
 }
 
 #[pyfunction]
@@ -124,30 +269,46 @@ fn _gantt_rows<'py>(
     start: PyReadonlyArray1<i64>,
     finish: PyReadonlyArray1<i64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let rows = gantt_rows(
+    let (id_s, level_s, start_s, finish_s) = (
         id.as_slice()?,
-        &kind,
         level.as_slice()?,
         start.as_slice()?,
         finish.as_slice()?,
-    )
-    .map_err(to_py)?;
+    );
+    let (order, act, lvl, st, fin) = py
+        .detach(|| -> minescheduling_core::Result<_> {
+            let order = gantt_order(id_s, &kind, level_s, start_s, finish_s)?;
+            let m = order.len();
+            let mut act = Vec::with_capacity(m);
+            let mut lvl = Vec::with_capacity(m);
+            let mut st = Vec::with_capacity(m);
+            let mut fin = Vec::with_capacity(m);
+            for &i in &order {
+                act.push(id_s[i]);
+                lvl.push(level_s[i]);
+                st.push(start_s[i]);
+                fin.push(finish_s[i]);
+            }
+            Ok((order, act, lvl, st, fin))
+        })
+        .map_err(to_py)?;
+    let kind_out: Vec<&str> = order.iter().map(|&i| kind[i].as_str()).collect();
     let out = PyDict::new(py);
-    out.set_item(
-        "kind",
-        rows.iter().map(|r| r.kind.clone()).collect::<Vec<_>>(),
-    )?;
+    out.set_item("kind", kind_out)?;
     set_frozen(
         py,
         &out,
         [
-            ("activity", rows.iter().map(|r| r.id).collect()),
-            ("level", rows.iter().map(|r| r.level).collect()),
-            ("start", rows.iter().map(|r| r.start).collect()),
-            ("finish", rows.iter().map(|r| r.finish).collect()),
+            ("activity", act),
+            ("level", lvl),
+            ("start", st),
+            ("finish", fin),
         ],
     )?;
     Ok(out)
 }
 
-register_module!(classes: [PyPeriodReport], fns: [_summarize_periods, _gantt_rows]);
+register_module!(
+    classes: [PyPeriodReport],
+    fns: [_summarize_periods, _summarize_openpit, _summarize_stockpile, _summarize_shortterm, _gantt_rows]
+);

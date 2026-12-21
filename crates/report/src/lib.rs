@@ -8,5 +8,9 @@
 pub mod gantt;
 pub mod table;
 
-pub use gantt::{GanttRow, gantt_rows};
-pub use table::{PeriodReport, ReportDestination, ReportInput, summarize};
+pub use gantt::{GanttRow, gantt_order, gantt_rows};
+pub use table::{
+    PeriodReport, ReportDestination, ReportInput, ReportInputView, summarize,
+    summarize_openpit_slices, summarize_shortterm_slices, summarize_stockpile_slices,
+    summarize_view,
+};

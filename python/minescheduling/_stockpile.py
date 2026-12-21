@@ -257,24 +257,31 @@ class StockpileScheduleResult(_ForwardingTableView):
         inflow, reclaim, and closing tonnes, and cash flow."""
         inner = self._inner
         nt, tonnes, period, route = inner.num_periods, inner.tonnes, inner.period, inner.routing_fractions
+        sel = period >= 0
+        p_sel = period[sel]
+        t_sel = tonnes[sel]
+        route_sel = route[sel]
 
         def by_period(values: np.ndarray) -> np.ndarray:
-            return np.array([values[period == t].sum() for t in range(nt)])
+            return np.bincount(p_sel, weights=values, minlength=nt).astype(np.float64, copy=False)
 
-        cols: dict[str, Any] = {"period": np.array(inner.horizon.labels), "mined_tonnes": by_period(tonnes)}
+        cols: dict[str, Any] = {"period": np.array(inner.horizon.labels), "mined_tonnes": by_period(t_sel)}
         reclaim, mixed = inner.bin_reclaim_tonnes, np.nan_to_num(inner.mixed_grade)
+        attr_names = inner.attribute_names
+        attr_sel = [inner.attribute(q)[sel] for q in attr_names]
         for d, (name, kind) in enumerate(zip(inner.destination_names, inner.destination_kinds, strict=True)):
-            direct = by_period(tonnes * route[:, d])
+            t_d = t_sel * route_sel[:, d]
+            direct = by_period(t_d)
             cols[f"{name}_direct_tonnes"] = direct
             if kind == "waste":
                 continue
             rec = reclaim[:, :, d, :].sum(axis=(0, 1))
             cols[f"{name}_reclaim_tonnes"] = rec
             feed = direct + rec
-            for qi, q in enumerate(inner.attribute_names):
-                mass = by_period(tonnes * route[:, d] * inner.attribute(q)) + (
-                    reclaim[:, :, d, :] * mixed[:, :, :, qi]
-                ).sum(axis=(0, 1))
+            for qi, q in enumerate(attr_names):
+                mass = by_period(t_d * attr_sel[qi]) + (reclaim[:, :, d, :] * mixed[:, :, :, qi]).sum(
+                    axis=(0, 1)
+                )
                 with np.errstate(invalid="ignore", divide="ignore"):
                     cols[f"{name}_{q}_grade"] = np.where(feed > 1e-6, mass / feed, np.nan)
         for k, name in enumerate(inner.stockpile_names):

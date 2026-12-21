@@ -85,17 +85,20 @@ def cone_arcs(count: tuple[int, int, int]) -> np.ndarray:
         int64 array of shape (E, 2).
     """
     nx, ny, nz = (int(c) for c in count)
-    iz, iy, ix = np.meshgrid(np.arange(nz - 1), np.arange(ny), np.arange(nx), indexing="ij")
-    ix, iy, iz = ix.ravel(), iy.ravel(), iz.ravel()
-    rows = []
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            jx, jy = ix + dx, iy + dy
-            ok = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny)
-            block = ix[ok] + nx * (iy[ok] + ny * iz[ok])
-            pred = jx[ok] + nx * (jy[ok] + ny * (iz[ok] + 1))
-            rows.append(np.stack([block, pred], axis=1))
-    if not rows:
+    if nz <= 1 or ny <= 0 or nx <= 0:
         return np.zeros((0, 2), dtype=np.int64)
-    arcs = np.concatenate(rows).astype(np.int64)
-    return arcs[np.lexsort((arcs[:, 1], arcs[:, 0]))]
+    plane = nx * ny
+    iy = np.arange(ny, dtype=np.int64)[:, None]
+    ix = np.arange(nx, dtype=np.int64)[None, :]
+    dy = np.array([-1, -1, -1, 0, 0, 0, 1, 1, 1], dtype=np.int64)
+    dx = np.array([-1, 0, 1, -1, 0, 1, -1, 0, 1], dtype=np.int64)
+    jy = iy[:, :, None] + dy[None, None, :]
+    jx = ix[:, :, None] + dx[None, None, :]
+    ok = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny)
+    base_b = np.broadcast_to((iy * nx + ix)[:, :, None], ok.shape)[ok]
+    base_p = (jy * nx + jx)[ok] + plane
+    z_off = np.arange(nz - 1, dtype=np.int64) * plane
+    arcs = np.empty((nz - 1, base_b.size, 2), dtype=np.int64)
+    arcs[:, :, 0] = z_off[:, None] + base_b[None, :]
+    arcs[:, :, 1] = z_off[:, None] + base_p[None, :]
+    return arcs.reshape(-1, 2)

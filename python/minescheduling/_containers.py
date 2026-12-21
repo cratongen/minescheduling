@@ -288,9 +288,20 @@ class OpenPitScheduleResult(_TableView, _RustWrapper):
 
     def table(self) -> Table:
         """The per-block columns as a :class:`Table`."""
-        cols = {k: getattr(self, k) for k in _OPENPIT_COLS}
-        for name in self.attribute_names:
-            cols.setdefault(name, self.attribute(name))
+        inner = self._inner
+        coords = inner.coords
+        cols: dict[str, Any] = {
+            "x": coords[:, 0],
+            "y": coords[:, 1],
+            "z": coords[:, 2],
+            "tonnes": inner.tonnes,
+            "value": inner.value,
+            "period": inner.period,
+            "destination": inner.destination,
+            "expected_extraction_time": inner.expected_extraction_time,
+        }
+        for name in inner.attribute_names:
+            cols.setdefault(name, inner.attribute(name))
         return Table(cols, units={"x": "m", "y": "m", "z": "m", "tonnes": "t"})
 
     def period_table(self) -> Table:

@@ -13,7 +13,9 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::convert::{clone_inners, frozen1, opt_vec, read_arcs, read_blocks, set_frozen, wrap};
+use crate::convert::{
+    clone_inners, frozen1, opt_slice, opt_vec, read_arcs, read_blocks, set_frozen, wrap,
+};
 use crate::inputs::{PyCapacityLimit, PyDestinationRule, PyHorizon};
 use crate::stochastic::PyStochasticSchedule;
 use crate::{invalid, to_py};
@@ -314,10 +316,7 @@ fn _schedule_phase_benches(
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
     let arcs = read_arcs(&arcs, "precedence_arcs", Some(blocks.tonnes.len()))?;
-    let (phase_id, bin_sequence) = (
-        phase_id.as_slice()?.to_vec(),
-        opt_vec(bin_sequence.as_ref())?,
-    );
+    let (phase_id, bin_sequence) = (phase_id.as_slice()?, opt_slice(&bin_sequence)?);
     let (horizon, dests, caps) = (
         horizon.inner.clone(),
         clone_inners(&destinations),
@@ -334,12 +333,12 @@ fn _schedule_phase_benches(
         },
         sinking_rate_benches_per_period: sinking_rate,
     };
-    wrap(py.detach(|| match &bin_sequence {
+    wrap(py.detach(|| match bin_sequence {
         Some(bins) => schedule_sequenced_phase_benches(
-            blocks, &phase_id, bins, arcs, &horizon, &dests, &caps, bench_lag, &settings,
+            blocks, phase_id, bins, arcs, &horizon, &dests, &caps, bench_lag, &settings,
         ),
         None => schedule_phase_benches(
-            blocks, &phase_id, arcs, &horizon, &dests, &caps, bench_lag, &settings,
+            blocks, phase_id, arcs, &horizon, &dests, &caps, bench_lag, &settings,
         ),
     }))
 }
@@ -347,13 +346,15 @@ fn _schedule_phase_benches(
 /// Exact 1D clustering, exposed for tests: segment ends and cost.
 #[pyfunction]
 fn _cluster_1d(
+    py: Python,
     values: Vec<f64>,
     masses: Vec<f64>,
     k: usize,
     lower: f64,
     upper: f64,
 ) -> PyResult<(Vec<usize>, f64)> {
-    minescheduling_openpit::cluster_1d(&values, &masses, k, lower, upper).map_err(to_py)
+    py.detach(|| minescheduling_openpit::cluster_1d(&values, &masses, k, lower, upper))
+        .map_err(to_py)
 }
 
 register_module!(

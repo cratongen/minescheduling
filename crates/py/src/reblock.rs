@@ -185,6 +185,7 @@ fn _schedule_reblocked_units(
 #[pyfunction]
 #[pyo3(signature = (units, chunks, realized, num_scenarios, max_memory_bytes))]
 fn _aggregate_smu_realizations(
+    py: Python,
     units: PyRef<PyReblockedUnits>,
     chunks: Bound<PyIterator>,
     realized: Vec<String>,
@@ -205,14 +206,17 @@ fn _aggregate_smu_realizations(
             .iter()
             .map(|a| a.as_slice())
             .collect::<Result<_, _>>()?;
-        agg.add(SmuChunkView {
-            smu: &index,
-            attributes: &columns,
-            values: values.as_ref().map(|v| v.as_slice()).transpose()?,
+        let val_slice = values.as_ref().map(|v| v.as_slice()).transpose()?;
+        py.detach(|| {
+            agg.add(SmuChunkView {
+                smu: &index,
+                attributes: &columns,
+                values: val_slice,
+            })
         })
         .map_err(to_py)?;
     }
-    wrap(agg.finish())
+    wrap(py.detach(|| agg.finish()))
 }
 
 #[pyfunction]

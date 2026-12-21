@@ -21,6 +21,17 @@ from minescheduling._validate import (
 )
 from minescheduling.errors import InvalidInput
 
+_SHORTTERM_COLS = (
+    "x",
+    "y",
+    "z",
+    "tonnes",
+    "bucket",
+    "first_bucket",
+    "last_bucket",
+    "mined_fraction",
+)
+
 
 class ShortTermScheduleResult(_ForwardingTableView):
     """A short-term schedule over calendar buckets, its bound, and per-unit report columns.
@@ -50,28 +61,30 @@ class ShortTermScheduleResult(_ForwardingTableView):
         return self._inner.coords[:, 2]
 
     def _columns(self) -> dict[str, np.ndarray]:
-        ext = self._inner.extraction_fractions
+        inner = self._inner
+        coords = inner.coords
+        ext = inner.extraction_fractions
         mined = ext > 0.0
         any_mined = mined.any(axis=1)
         cols = {
-            "x": self.x,
-            "y": self.y,
-            "z": self.z,
-            "tonnes": self._inner.tonnes,
-            "bucket": self._inner.bucket,
+            "x": coords[:, 0],
+            "y": coords[:, 1],
+            "z": coords[:, 2],
+            "tonnes": inner.tonnes,
+            "bucket": inner.bucket,
             "first_bucket": np.where(any_mined, mined.argmax(axis=1), -1).astype(np.int32),
             "last_bucket": np.where(any_mined, ext.shape[1] - 1 - mined[:, ::-1].argmax(axis=1), -1).astype(
                 np.int32
             ),
             "mined_fraction": ext.sum(axis=1),
         }
-        for name in self._inner.attribute_names:
-            cols.setdefault(name, self._inner.attribute(name))
+        for name in inner.attribute_names:
+            cols.setdefault(name, inner.attribute(name))
         return cols
 
     @property
     def column_names(self) -> tuple[str, ...]:
-        return tuple(self._columns())
+        return tuple(dict.fromkeys((*_SHORTTERM_COLS, *self._inner.attribute_names)))
 
     def table(self) -> Table:
         """The per-unit columns as a :class:`Table`."""

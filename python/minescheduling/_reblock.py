@@ -351,6 +351,7 @@ def reblock_smus(
         tonnes=tonnes,
         attributes=attributes,
         needed=needed_attributes(dests),
+        need_coords=False,
     )
     m = blocks.model
     if m is None:
@@ -369,13 +370,17 @@ def reblock_smus(
         raise InvalidInput(f"factor must be three whole numbers; got {factor!r}") from err
     if (fx, fy, fz) != tuple(factor):
         raise InvalidInput(f"factor must be three whole numbers; got {factor!r}")
-    cell = np.arange(m.n, dtype=np.int64) if m.index is None else m.index.astype(np.int64)
+    cell = (
+        np.ascontiguousarray(np.flatnonzero(keep), dtype=np.int64)
+        if m.index is None
+        else np.ascontiguousarray(m.index[keep], dtype=np.int64)
+    )
     return ReblockedUnits(
         _ext._reblock_smus(
             tuple(m.origin.tolist()),
             tuple(m.size.tolist()),
             m.count,
-            np.ascontiguousarray(cell[keep]),
+            cell,
             np.ascontiguousarray(blocks.tonnes[keep]),
             {name: np.ascontiguousarray(col[keep]) for name, col in blocks.attributes.items()},
             vals,

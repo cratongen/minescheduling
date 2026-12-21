@@ -165,8 +165,17 @@ def read_model(model: Any) -> Model:
 
 
 def centroids(m: Model) -> np.ndarray:
-    nx, ny, _ = m.count
-    cell = np.arange(m.n, dtype=np.int64) if m.index is None else m.index.astype(np.int64)
+    nx, ny, nz = m.count
+    if m.index is None:
+        xs = m.origin[0] + (np.arange(nx, dtype=np.float64) + 0.5) * m.size[0]
+        ys = m.origin[1] + (np.arange(ny, dtype=np.float64) + 0.5) * m.size[1]
+        zs = m.origin[2] + (np.arange(nz, dtype=np.float64) + 0.5) * m.size[2]
+        out = np.empty((nz, ny, nx, 3), dtype=np.float64)
+        out[..., 0] = xs[None, None, :]
+        out[..., 1] = ys[None, :, None]
+        out[..., 2] = zs[:, None, None]
+        return out.reshape(m.n, 3)
+    cell = m.index.astype(np.int64)
     return m.origin + (np.stack([cell % nx, (cell // nx) % ny, cell // (nx * ny)], axis=1) + 0.5) * m.size
 
 
@@ -241,6 +250,7 @@ def read_blocks(
     tonnes: Any,
     attributes: Any,
     needed: Sequence[str],
+    need_coords: bool = True,
 ) -> Blocks:
     """Centroids, tonnes, and attribute columns from a block model or from raw arrays."""
     if block_model is not None:
@@ -259,8 +269,10 @@ def read_blocks(
         for name, values in attrs.items():
             if np.any(np.isinf(values)):
                 raise InvalidInput(f"attribute {name!r} must be finite (use NaN for air)")
-        attrs = {name: np.where(air & np.isnan(values), 0.0, values) for name, values in attrs.items()}
-        return Blocks(centroids(m), t, attrs, m)
+        if air.any():
+            attrs = {name: np.where(air & np.isnan(values), 0.0, values) for name, values in attrs.items()}
+        xyz = centroids(m) if need_coords else np.empty((0, 3), dtype=np.float64)
+        return Blocks(xyz, t, attrs, m)
 
     if coords is None or tonnes is None:
         raise InvalidInput("pass block_model, or both coords and tonnes")

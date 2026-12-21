@@ -20,7 +20,11 @@ pub(crate) fn wrap<T, W: From<T>>(res: minescheduling_core::Result<T>) -> PyResu
 fn freeze<'py, T: Element, D: Dimension>(
     array: Bound<'py, PyArray<T, D>>,
 ) -> PyResult<Bound<'py, PyArray<T, D>>> {
-    array.getattr("flags")?.setattr("writeable", false)?;
+    // SAFETY: `array` is a freshly created owned NumPy array (or view of one we just created);
+    // clearing NPY_ARRAY_WRITEABLE matches NumPy's PyArray_CLEARFLAGS macro.
+    unsafe {
+        (*array.as_array_ptr()).flags &= !numpy::npyffi::NPY_ARRAY_WRITEABLE;
+    }
     Ok(array)
 }
 
@@ -37,7 +41,8 @@ pub(crate) fn frozen2<'py, T: Element>(
     cols: usize,
 ) -> PyResult<Bound<'py, PyArray2<T>>> {
     let rows = v.len().checked_div(cols).unwrap_or(0);
-    freeze(PyArray1::from_vec(py, v).reshape([rows, cols])?)
+    let base = freeze(PyArray1::from_vec(py, v))?;
+    freeze(base.reshape([rows, cols])?)
 }
 
 pub(crate) fn frozen_nd<'py, T: Element>(
@@ -45,7 +50,8 @@ pub(crate) fn frozen_nd<'py, T: Element>(
     v: Vec<T>,
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
-    freeze(PyArray1::from_vec(py, v).reshape(shape.to_vec())?)
+    let base = freeze(PyArray1::from_vec(py, v))?;
+    freeze(base.reshape(shape.to_vec())?)
 }
 
 pub(crate) fn frozen_coords<'py>(
@@ -103,16 +109,15 @@ pub(crate) fn read_arcs<T: TryFrom<i64>>(
     what: &str,
     bound: Option<usize>,
 ) -> PyResult<Vec<(T, T)>> {
-    let arr = arcs.as_array();
-    let (rows, cols) = arr.dim();
+    let shape = arcs.shape();
+    let (rows, cols) = (shape[0], shape[1]);
     if cols != 2 {
         return Err(invalid(format!(
             "{what} must have shape (E, 2); got ({rows}, {cols})"
         )));
     }
     let mut out = Vec::with_capacity(rows);
-    for (r, row) in arr.rows().into_iter().enumerate() {
-        let (a, b) = (row[0], row[1]);
+    let mut push = |r: usize, a: i64, b: i64| -> PyResult<()> {
         if let Some(n) = bound
             && (a < 0 || b < 0 || a as usize >= n || b as usize >= n)
         {
@@ -121,12 +126,23 @@ pub(crate) fn read_arcs<T: TryFrom<i64>>(
             )));
         }
         match (T::try_from(a), T::try_from(b)) {
-            (Ok(x), Ok(y)) => out.push((x, y)),
-            _ => {
-                return Err(invalid(format!(
-                    "{what} arc {r} = ({a}, {b}) is out of range"
-                )));
+            (Ok(x), Ok(y)) => {
+                out.push((x, y));
+                Ok(())
             }
+            _ => Err(invalid(format!(
+                "{what} arc {r} = ({a}, {b}) is out of range"
+            ))),
+        }
+    };
+    if let Ok(slice) = arcs.as_slice() {
+        for (r, pair) in slice.chunks_exact(2).enumerate() {
+            push(r, pair[0], pair[1])?;
+        }
+    } else {
+        let arr = arcs.as_array();
+        for (r, row) in arr.rows().into_iter().enumerate() {
+            push(r, row[0], row[1])?;
         }
     }
     Ok(out)

@@ -57,17 +57,18 @@ fn _schedule_waste_dumps(
     let (ns, nt) = volume.as_array().dim();
     let inputs = DumpInputs {
         num_sources: ns,
-        num_dumps: capacity.as_array().len(),
+        num_dumps: capacity.as_slice()?.len(),
         num_periods: nt,
-        volume: volume.as_array().iter().copied().collect(),
-        capacity: capacity.as_array().to_vec(),
-        distance: distance.as_array().iter().copied().collect(),
+        volume: volume.as_slice()?.to_vec(),
+        capacity: capacity.as_slice()?.to_vec(),
+        distance: distance.as_slice()?.to_vec(),
         lifts: read_arcs(&lifts, "lift", None)?,
-        full_by: full_by.as_array().to_vec(),
-        stockpile: stockpile.as_array().to_vec(),
-        rehandle_distance: rehandle_distance
-            .map(|r| r.as_array().iter().copied().collect())
-            .unwrap_or_default(),
+        full_by: full_by.as_slice()?.to_vec(),
+        stockpile: stockpile.as_slice()?.to_vec(),
+        rehandle_distance: match &rehandle_distance {
+            Some(r) => r.as_slice()?.to_vec(),
+            None => Vec::new(),
+        },
     };
     let settings = DumpSettings {
         node_limit,

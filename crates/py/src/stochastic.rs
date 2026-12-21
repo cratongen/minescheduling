@@ -171,6 +171,7 @@ struct CallbackSource {
     supplier: Py<PyAny>,
 }
 
+#[derive(Default)]
 struct OwnedChunk {
     first_unit: usize,
     num_units: usize,
@@ -184,31 +185,36 @@ fn supplier_error(err: PyErr) -> SchedulingError {
 }
 
 impl CallbackSource {
-    fn read(&self, chunk: &Bound<PyAny>) -> PyResult<OwnedChunk> {
+    fn read_into(&self, chunk: &Bound<PyAny>, dst: &mut OwnedChunk) -> PyResult<()> {
         let tonnes: PyReadonlyArrayDyn<f64> = chunk.getattr("tonnes")?.extract()?;
         let attrs = chunk.getattr("attributes")?;
-        let attributes = self
-            .names
-            .iter()
-            .map(|n| {
-                Ok(attrs
-                    .get_item(n)?
-                    .extract::<PyReadonlyArrayDyn<f64>>()?
-                    .as_slice()?
-                    .to_vec())
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        if dst.attributes.len() != self.names.len() {
+            dst.attributes.resize_with(self.names.len(), Vec::new);
+        }
+        for (buf, name) in dst.attributes.iter_mut().zip(&self.names) {
+            let arr = attrs.get_item(name)?.extract::<PyReadonlyArrayDyn<f64>>()?;
+            buf.clear();
+            buf.extend_from_slice(arr.as_slice()?);
+        }
         let d = chunk.getattr("domains")?;
-        let domains = (!d.is_none())
-            .then(|| Ok::<_, PyErr>(d.extract::<PyReadonlyArrayDyn<i32>>()?.as_slice()?.to_vec()))
-            .transpose()?;
-        Ok(OwnedChunk {
-            first_unit: chunk.getattr("first_unit")?.extract()?,
-            num_units: chunk.getattr("num_units")?.extract()?,
-            tonnes: tonnes.as_slice()?.to_vec(),
-            attributes,
-            domains,
-        })
+        if d.is_none() {
+            dst.domains = None;
+        } else {
+            let dom = d.extract::<PyReadonlyArrayDyn<i32>>()?;
+            let slice = dom.as_slice()?;
+            match &mut dst.domains {
+                Some(buf) => {
+                    buf.clear();
+                    buf.extend_from_slice(slice);
+                }
+                None => dst.domains = Some(slice.to_vec()),
+            }
+        }
+        dst.first_unit = chunk.getattr("first_unit")?.extract()?;
+        dst.num_units = chunk.getattr("num_units")?.extract()?;
+        dst.tonnes.clear();
+        dst.tonnes.extend_from_slice(tonnes.as_slice()?);
+        Ok(())
     }
 }
 
@@ -232,23 +238,26 @@ impl ChunkedRealizationSource for CallbackSource {
             Ok(self.supplier.bind(py).call0()?.try_iter()?.unbind())
         })
         .map_err(supplier_error)?;
-        while let Some(c) = Python::attach(|py| -> PyResult<Option<OwnedChunk>> {
-            iter.bind(py)
-                .clone()
-                .next()
-                .map(|item| self.read(&item?))
-                .transpose()
+        let mut scratch = OwnedChunk::default();
+        while Python::attach(|py| -> PyResult<bool> {
+            match iter.bind(py).clone().next() {
+                Some(item) => {
+                    self.read_into(&item?, &mut scratch)?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         })
         .map_err(supplier_error)?
         {
-            let slices: Vec<&[f64]> = c.attributes.iter().map(Vec::as_slice).collect();
+            let slices: Vec<&[f64]> = scratch.attributes.iter().map(Vec::as_slice).collect();
             f(RealizationChunkView {
-                first_unit: c.first_unit,
-                num_units: c.num_units,
+                first_unit: scratch.first_unit,
+                num_units: scratch.num_units,
                 num_scenarios: self.num_scenarios,
-                tonnes: &c.tonnes,
+                tonnes: &scratch.tonnes,
                 attributes: &slices,
-                domains: c.domains.as_deref(),
+                domains: scratch.domains.as_deref(),
                 routed: None,
             })?;
         }
@@ -402,7 +411,7 @@ fn _evaluate_fixed_schedule(
     py: Python,
     num_units: usize,
     num_scenarios: usize,
-    period: Vec<i32>,
+    period: PyReadonlyArray1<i32>,
     horizon: PyRef<PyHorizon>,
     destinations: Vec<PyRef<PyDestinationRule>>,
     target_rows: Vec<PyRef<PyTargetDeviationRow>>,
@@ -419,6 +428,7 @@ fn _evaluate_fixed_schedule(
     chunk_blocks: usize,
     max_memory_bytes: Option<u64>,
 ) -> PyResult<PyStochasticSchedule> {
+    let period_slice = period.as_slice()?;
     run_stochastic(
         py,
         num_units,
@@ -445,7 +455,7 @@ fn _evaluate_fixed_schedule(
                 c.cvar.clone(),
                 c.stage,
                 &domain_destinations,
-                &period,
+                period_slice,
                 chunk_blocks,
                 max_memory_bytes,
             )

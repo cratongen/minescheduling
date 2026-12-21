@@ -49,7 +49,7 @@ macro_rules! __py_acc {
         ] $($rest)* }
     };
     (@clauses $py:ident, $inner:ty, [$($acc:tt)*] verify($m:ident); $($rest:tt)*) => {
-        __py_acc! { @clauses $py, $inner, [$($acc)* fn $m(&self) -> pyo3::PyResult<f64> { self.inner.$m().map_err(crate::to_py) }] $($rest)* }
+        __py_acc! { @clauses $py, $inner, [$($acc)* fn $m(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<f64> { py.detach(|| self.inner.$m()).map_err(crate::to_py) }] $($rest)* }
     };
     (@clauses $py:ident, $inner:ty, [$($acc:tt)*] std($json:ident, $eq:ident); $($rest:tt)*) => {
         __py_acc! { @clauses $py, $inner, [$($acc)*] json($json); eq($eq); $($rest)* }
@@ -62,18 +62,18 @@ macro_rules! __py_acc {
     };
     (@clauses $py:ident, $inner:ty, [$($acc:tt)*] json(inner, $p:ident); $($rest:tt)*) => {
         __py_acc! { @clauses $py, $inner, [$($acc)*
-            fn to_json(&self) -> pyo3::PyResult<String> { self.inner.to_json().map_err(crate::to_py) }
+            fn to_json(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<String> { py.detach(|| self.inner.to_json()).map_err(crate::to_py) }
             #[staticmethod]
-            fn from_json($p: &str) -> pyo3::PyResult<Self> { crate::convert::wrap(<$inner>::from_json($p)) }
+            fn from_json(py: pyo3::Python<'_>, $p: &str) -> pyo3::PyResult<Self> { crate::convert::wrap(py.detach(|| <$inner>::from_json($p))) }
         ] $($rest)* }
     };
     (@clauses $py:ident, $inner:ty, [$($acc:tt)*] json(serde_validate); $($rest:tt)*) => {
         __py_acc! { @clauses $py, $inner, [$($acc)*
-            fn to_json(&self) -> pyo3::PyResult<String> { serde_json::to_string(&self.inner).map_err(crate::invalid) }
+            fn to_json(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<String> { py.detach(|| serde_json::to_string(&self.inner)).map_err(crate::invalid) }
             #[staticmethod]
-            fn from_json(data: &str) -> pyo3::PyResult<Self> {
-                let inner: $inner = serde_json::from_str(data).map_err(crate::invalid)?;
-                inner.validate().map_err(crate::to_py)?;
+            fn from_json(py: pyo3::Python<'_>, data: &str) -> pyo3::PyResult<Self> {
+                let inner: $inner = py.detach(|| serde_json::from_str(data)).map_err(crate::invalid)?;
+                py.detach(|| inner.validate()).map_err(crate::to_py)?;
                 Ok(Self { inner })
             }
         ] $($rest)* }

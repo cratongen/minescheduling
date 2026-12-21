@@ -127,6 +127,7 @@ pub(crate) fn check_capacity(
     calendar: &AvailabilityCalendar,
     targets: &[ParentPeriodTarget],
     limits: &[EquipmentRateLimit],
+    caps: &[Vec<f64>],
     tonnes: &[f64],
     attributes: &BTreeMap<String, Vec<f64>>,
 ) -> Result<()> {
@@ -141,7 +142,7 @@ pub(crate) fn check_capacity(
                 .map(|(&v, _)| v)
                 .sum()
         };
-        for lim in limits {
+        for (l, lim) in limits.iter().enumerate() {
             let required = match &lim.target {
                 RateTarget::TotalTonnes => masked_sum(tonnes),
                 RateTarget::Attribute(a) => masked_sum(&attributes[a]),
@@ -149,7 +150,7 @@ pub(crate) fn check_capacity(
                     tg.target_ore_tonnes.get(d).copied().unwrap_or(0.0)
                 }
             };
-            let available: f64 = lim.capacity(calendar)[s..=e].iter().sum();
+            let available: f64 = caps[l][s..=e].iter().sum();
             if required > available + 1e-9 * available.max(1.0) {
                 return Err(SchedulingError::CapacityShortfall {
                     period: tg.parent_period,

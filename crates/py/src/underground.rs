@@ -12,7 +12,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::convert::{
-    clone_inners, frozen1, opt_vec, read_arcs, read_attr_map, read_ints, set_frozen, wrap,
+    clone_inners, frozen1, opt_slice, opt_vec, read_arcs, read_attr_map, read_ints, set_frozen,
+    wrap,
 };
 use crate::inputs::PyHorizon;
 use crate::to_py;
@@ -127,11 +128,11 @@ fn _colour_primary_secondary_stopes<'py>(
     strike_order: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
     let faces = read_arcs(&shared_faces, "shared_faces", None)?;
-    let order = opt_vec(strike_order.as_ref())?;
-    frozen1(
-        py,
-        colour_primary_secondary(num_stopes, &faces, order.as_deref(), None).map_err(to_py)?,
-    )
+    let order = opt_slice(&strike_order)?;
+    let res = py
+        .detach(|| colour_primary_secondary(num_stopes, &faces, order, None))
+        .map_err(to_py)?;
+    frozen1(py, res)
 }
 
 #[pyfunction]

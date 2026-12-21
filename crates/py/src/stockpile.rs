@@ -90,24 +90,23 @@ fn _optimize_lane_cutoffs(
         )));
     }
     let parcels = tonnes.shape()[1];
-    let (t, g, cfg) = (
-        tonnes.as_slice()?.to_vec(),
-        grades.as_slice()?.to_vec(),
-        config.inner.clone(),
-    );
-    wrap(py.detach(|| optimize_lane_cutoffs(&t, &g, parcels, &cfg, num_steps)))
+    let (t, g, cfg) = (tonnes.as_slice()?, grades.as_slice()?, &config.inner);
+    wrap(py.detach(|| optimize_lane_cutoffs(t, g, parcels, cfg, num_steps)))
 }
 
 #[pyfunction]
 #[pyo3(signature = (grades, tonnes, num_bins, method))]
 fn _bin_edges(
+    py: Python,
     grades: PyReadonlyArray1<f64>,
     tonnes: PyReadonlyArray1<f64>,
     num_bins: usize,
     method: &str,
 ) -> PyResult<(Vec<f64>, f64)> {
     let method = EdgeMethod::parse(method).map_err(to_py)?;
-    bin_edges(grades.as_slice()?, tonnes.as_slice()?, num_bins, method).map_err(to_py)
+    let (g, t) = (grades.as_slice()?, tonnes.as_slice()?);
+    py.detach(|| bin_edges(g, t, num_bins, method))
+        .map_err(to_py)
 }
 
 py_class!(PyStockpileSpec, "StockpileSpec", StockpileSpec, {

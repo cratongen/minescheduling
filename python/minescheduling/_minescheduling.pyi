@@ -1381,7 +1381,7 @@ def _schedule_stochastic(
 def _evaluate_fixed_schedule(
     num_units: int,
     num_scenarios: int,
-    period: Sequence[int],
+    period: NDArray[np.int32],
     horizon: Horizon,
     destinations: Sequence[DestinationRule],
     target_rows: Sequence[TargetDeviationRow],
@@ -1451,7 +1451,7 @@ def _optimize_transition_depth(
     block_cost: NDArray[np.float64] | None,
     stope_of_block: NDArray[np.int64],
     stope_arcs: NDArray[np.int64],
-    stope_lags: Sequence[int] | None,
+    stope_lags: NDArray[np.int64] | None,
     stope_cost: NDArray[np.float64] | None,
     stope_layouts: NDArray[np.bool_] | None,
     horizon: Horizon,
@@ -1747,6 +1747,7 @@ class _PeriodReport:
     @property
     def column_names(self) -> list[str]: ...
     def columns(self) -> dict[str, NDArray[np.float64]]: ...
+    def column(self, name: str) -> NDArray[np.float64] | None: ...
     @property
     def units(self) -> dict[str, str]: ...
     @property
@@ -1777,6 +1778,13 @@ def _summarize_periods(
     lp_upper_bound: float,
     extra: Sequence[tuple[str, NDArray[np.float64]]],
 ) -> _PeriodReport: ...
+def _summarize_openpit(schedule: _OpenPitSchedule) -> _PeriodReport: ...
+def _summarize_stockpile(
+    schedule: _StockpileSchedule,
+    cash_flow: NDArray[np.float64] | None = None,
+    lp_upper_bound: float | None = None,
+) -> _PeriodReport: ...
+def _summarize_shortterm(schedule: _ShortTermSchedule) -> _PeriodReport: ...
 def _gantt_rows(
     id: NDArray[np.int64],
     kind: Sequence[str],

@@ -9,7 +9,9 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::convert::{clone_inners, frozen1, opt_slice, read_arcs, read_ints, set_frozen, wrap};
+use crate::convert::{
+    clone_inners, frozen1, opt_slice, read_arcs, read_ints, read_opt_ints, set_frozen, wrap,
+};
 use crate::inputs::{PyDestinationRule, PyHorizon};
 use crate::invalid;
 use crate::stochastic::{
@@ -84,7 +86,7 @@ fn _optimize_transition_depth(
     block_cost: Option<PyReadonlyArray1<f64>>,
     stope_of_block: PyReadonlyArray1<i64>,
     stope_arcs: PyReadonlyArray2<i64>,
-    stope_lags: Option<Vec<u32>>,
+    stope_lags: Option<PyReadonlyArray1<i64>>,
     stope_cost: Option<PyReadonlyArray1<f64>>,
     stope_layouts: Option<PyReadonlyArray2<bool>>,
     horizon: PyRef<PyHorizon>,
@@ -104,6 +106,7 @@ fn _optimize_transition_depth(
     let stope = read_ints(&stope_of_block, "stope_of_block")?;
     let block_arcs = read_arcs(&block_arcs, "block precedence", None)?;
     let stope_arcs = read_arcs(&stope_arcs, "stope precedence", None)?;
+    let stope_lags: Option<Vec<u32>> = read_opt_ints(stope_lags.as_ref(), "stope_arc_lag_periods")?;
     let inputs = TransitionInputs {
         shell_of_block: &shell,
         crown_pillar: crown_pillars.as_slice()?,
