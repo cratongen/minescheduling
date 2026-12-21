@@ -39,13 +39,17 @@ fn distinct(grades: &[f64], tonnes: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
     check_len(grades.len(), tonnes.len(), "grades")?;
     let mut pairs = Vec::with_capacity(grades.len());
     for (i, (&g, &t)) in grades.iter().zip(tonnes).enumerate() {
-        check_nonneg(t, &format!("tonnes[{i}]"))?;
+        if !(t.is_finite() && t >= 0.0) {
+            check_nonneg(t, &format!("tonnes[{i}]"))?;
+        }
         if t > 0.0 {
-            check_finite(g, &format!("grades[{i}]"))?;
+            if !g.is_finite() {
+                check_finite(g, &format!("grades[{i}]"))?;
+            }
             pairs.push((g, t));
         }
     }
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let (mut v, mut m): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     for (g, t) in pairs {
         if v.last() == Some(&g) {
@@ -59,6 +63,7 @@ fn distinct(grades: &[f64], tonnes: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
 }
 
 /// Cost `(v[b-1] - v[a]) * (S[b] - S[a])` of the group of values `a..b`.
+#[inline]
 fn group_cost(v: &[f64], s: &[f64], a: usize, b: usize) -> f64 {
     (v[b - 1] - v[a]) * (s[b] - s[a])
 }
@@ -71,27 +76,41 @@ fn group_cost(v: &[f64], s: &[f64], a: usize, b: usize) -> f64 {
 /// optimum of each layer in `O(n log n)`.
 fn optimal_starts(v: &[f64], s: &[f64], bins: usize) -> Vec<usize> {
     let n = v.len();
-    let mut prev: Vec<f64> = (0..=n)
-        .map(|b| {
-            if b == 0 {
-                f64::INFINITY
-            } else {
-                group_cost(v, s, 0, b)
-            }
-        })
-        .collect();
-    let mut arg: Vec<Vec<usize>> = Vec::with_capacity(bins);
-    arg.push(vec![0; n + 1]);
+    if bins == 1 {
+        return vec![0];
+    }
+    let stride = n + 1;
+    let mut prev = vec![f64::INFINITY; stride];
+    let mut cur = vec![f64::INFINITY; stride];
+    for b in 1..=n {
+        prev[b] = group_cost(v, s, 0, b);
+    }
+    let mut arg = vec![0usize; bins * stride];
+    let mut stack: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(64);
     for j in 2..=bins {
-        let mut cur = vec![f64::INFINITY; n + 1];
-        let mut opt = vec![0usize; n + 1];
-        // (b_lo, b_hi, a_lo, a_hi) ranges still to fill.
-        let mut stack = vec![(j, n, j - 1, n - 1)];
+        let row_off = (j - 1) * stride;
+        if j == bins {
+            let (mut best, mut best_a) = (f64::INFINITY, j - 1);
+            for a in (j - 1)..n {
+                let c = prev[a] + group_cost(v, s, a, n);
+                if c < best {
+                    best = c;
+                    best_a = a;
+                }
+            }
+            arg[row_off + n] = best_a;
+            break;
+        }
+        let b_lo = j;
+        let b_hi = n - (bins - j);
+        cur[b_lo..=b_hi].fill(f64::INFINITY);
+        stack.clear();
+        stack.push((b_lo, b_hi, j - 1, b_hi - 1));
         while let Some((lo, hi, alo, ahi)) = stack.pop() {
             if lo > hi {
                 continue;
             }
-            let mid = (lo + hi) / 2;
+            let mid = lo + (hi - lo) / 2;
             let (mut best, mut best_a) = (f64::INFINITY, alo);
             for a in alo..=ahi.min(mid - 1) {
                 let c = prev[a] + group_cost(v, s, a, mid);
@@ -101,19 +120,20 @@ fn optimal_starts(v: &[f64], s: &[f64], bins: usize) -> Vec<usize> {
                 }
             }
             cur[mid] = best;
-            opt[mid] = best_a;
+            arg[row_off + mid] = best_a;
             if mid > lo {
                 stack.push((lo, mid - 1, alo, best_a));
             }
-            stack.push((mid + 1, hi, best_a, ahi));
+            if mid < hi {
+                stack.push((mid + 1, hi, best_a, ahi));
+            }
         }
-        prev = cur;
-        arg.push(opt);
+        std::mem::swap(&mut prev, &mut cur);
     }
     let mut starts = vec![0usize; bins];
     let mut b = n;
     for j in (1..bins).rev() {
-        let a = arg[j][b];
+        let a = arg[j * stride + b];
         starts[j] = a;
         b = a;
     }
@@ -126,7 +146,7 @@ fn quantile_starts(s: &[f64], bins: usize) -> Vec<usize> {
     let mut starts = vec![0usize; bins];
     for j in 1..bins {
         let target = total * j as f64 / bins as f64;
-        let b = (1..=n).find(|&b| s[b] >= target).unwrap_or(n);
+        let b = (1 + s[1..=n].partition_point(|&x| x < target)).min(n);
         starts[j] = b.max(starts[j - 1] + 1).min(n - (bins - j));
     }
     starts
@@ -234,21 +254,29 @@ impl StockpileSpec {
             )));
         }
         for (what, v) in [("min_grade", self.min_grade), ("max_grade", self.max_grade)] {
-            if let Some(v) = v {
+            if let Some(v) = v
+                && !v.is_finite()
+            {
                 check_finite(v, &format!("{what} of {name:?}"))?;
             }
         }
-        if let Some(c) = self.max_capacity_tonnes {
+        if let Some(c) = self.max_capacity_tonnes
+            && !(c.is_finite() && c >= 0.0)
+        {
             check_nonneg(c, &format!("max_capacity_tonnes of {name:?}"))?;
         }
-        check_nonneg(
-            self.holding_cost_per_t,
-            &format!("holding_cost_per_t of {name:?}"),
-        )?;
-        check_nonneg(
-            self.reclaim_cost_per_t,
-            &format!("reclaim_cost_per_t of {name:?}"),
-        )?;
+        if !(self.holding_cost_per_t.is_finite() && self.holding_cost_per_t >= 0.0) {
+            check_nonneg(
+                self.holding_cost_per_t,
+                &format!("holding_cost_per_t of {name:?}"),
+            )?;
+        }
+        if !(self.reclaim_cost_per_t.is_finite() && self.reclaim_cost_per_t >= 0.0) {
+            check_nonneg(
+                self.reclaim_cost_per_t,
+                &format!("reclaim_cost_per_t of {name:?}"),
+            )?;
+        }
         if self.reclaim_destinations.is_empty() {
             return Err(invalid(format!(
                 "stockpile {name:?} needs a reclaim destination"

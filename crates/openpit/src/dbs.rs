@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mineplanning_core::NeumaierSum;
 use minescheduling_core::balance::{
@@ -175,14 +175,44 @@ pub(crate) fn prepare(
 }
 
 /// Bench index of every block: 0 for the highest centroid elevation, rising downward.
-/// Elevations equal to a micrometre share a bench.
+/// Elevations equal to a micrometre share a bench. `O(N + B log B)` time for `B` benches.
 pub(crate) fn bench_ranks(coords: &[[f64; 3]]) -> Vec<i64> {
-    let keys: Vec<i64> = coords.iter().map(|c| (c[2] * 1e6).round() as i64).collect();
-    let mut levels = keys.clone();
-    levels.sort_unstable_by(|a, b| b.cmp(a));
-    levels.dedup();
-    keys.iter()
-        .map(|k| levels.binary_search_by(|l| k.cmp(l)).expect("level exists") as i64)
+    let n = coords.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut levels: Vec<i64> = Vec::new();
+    let mut map: HashMap<i64, u32> = HashMap::new();
+    let mut raw_id = Vec::with_capacity(n);
+    let mut last_key = i64::MIN;
+    let mut last_id = 0u32;
+    let mut has_last = false;
+    for c in coords {
+        let key = (c[2] * 1e6).round() as i64;
+        if has_last && key == last_key {
+            raw_id.push(last_id);
+        } else {
+            let id = *map.entry(key).or_insert_with(|| {
+                let id = levels.len() as u32;
+                levels.push(key);
+                id
+            });
+            last_key = key;
+            last_id = id;
+            has_last = true;
+            raw_id.push(id);
+        }
+    }
+    let b = levels.len();
+    let mut order: Vec<usize> = (0..b).collect();
+    order.sort_unstable_by(|&a, &c| levels[c].cmp(&levels[a]));
+    let mut rank_of_raw = vec![0i64; b];
+    for (rank, &id) in order.iter().enumerate() {
+        rank_of_raw[id] = rank as i64;
+    }
+    raw_id
+        .into_iter()
+        .map(|id| rank_of_raw[id as usize])
         .collect()
 }
 
@@ -284,15 +314,16 @@ pub(crate) fn solve_unit_problem(
 }
 
 /// Builds the result from per-block periods and LP fractions, and runs the balance check.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble(
     blocks: BlockInput,
     horizon: &Horizon,
     dests: &[DestinationRule],
-    econ: &BlockEconomics,
+    econ: BlockEconomics,
     period: Vec<i32>,
     lp_fractions: Vec<f64>,
     tbar: Vec<f64>,
-    unit: &UnitSchedule,
+    unit: UnitSchedule,
     caps: &[CapacityLimit],
     settings: &DbsSettings,
 ) -> Result<OpenPitSchedule> {
@@ -318,7 +349,7 @@ pub(crate) fn assemble(
         capacities: caps.to_vec(),
         sinking_rate_benches_per_period: settings.sinking_rate_benches_per_period,
         max_memory_bytes: settings.engine.max_memory_bytes,
-        value: econ.value.clone(),
+        value: econ.value,
         period,
         destination,
         lp_fractions,
@@ -329,8 +360,8 @@ pub(crate) fn assemble(
         gap_abs,
         gap_rel: gap_abs / unit.lp_upper_bound.abs().max(1.0),
         bz_iterations: unit.bz_iterations,
-        method: unit.method.clone(),
-        mip_status: unit.mip_status.clone(),
+        method: unit.method,
+        mip_status: unit.mip_status,
         toposort_threshold: unit.toposort_threshold,
         seed: settings.engine.seed,
     };
@@ -358,7 +389,7 @@ pub fn schedule_openpit_dbs(
     settings: &DbsSettings,
 ) -> Result<OpenPitSchedule> {
     let prep = prepare(&mut blocks, arcs, horizon, dests, caps)?;
-    let unit = solve_unit_problem(
+    let mut unit = solve_unit_problem(
         prep.graph,
         prep.econ.value.clone(),
         horizon,
@@ -367,16 +398,10 @@ pub fn schedule_openpit_dbs(
         Some(extraction_rows(caps)),
         settings,
     )?;
+    let period = std::mem::take(&mut unit.period);
+    let y_lp = std::mem::take(&mut unit.y_lp);
+    let tbar = std::mem::take(&mut unit.tbar);
     assemble(
-        blocks,
-        horizon,
-        dests,
-        &prep.econ,
-        unit.period.clone(),
-        unit.y_lp.clone(),
-        unit.tbar.clone(),
-        &unit,
-        caps,
-        settings,
+        blocks, horizon, dests, prep.econ, period, y_lp, tbar, unit, caps, settings,
     )
 }

@@ -73,62 +73,299 @@ impl LaneConfig {
     }
 }
 
-/// One reserve step: its rock tonnes and, for candidate c, the ore tonnes and contained metal
-/// of milling every parcel with grade at least `threshold[c]`. Candidate 0 mills nothing.
+/// One reserve step template: its rock tonnes and, for candidate `c`, the ore tonnes,
+/// contained metal, precomputed step duration `tau`, discount factor `df`, discounted cash `a`,
+/// invariant balancing cutoffs `(gmh, ghk, gmk)`, and optional upper-envelope hull for `O(log C)`
+/// Bellman queries. Candidate 0 mills nothing.
+#[derive(Clone, Debug)]
+struct HullLine {
+    c: usize,
+    m: f64,
+    a: f64,
+    x_start: f64,
+}
+
 #[derive(Clone, Debug)]
 struct Step {
     rock: f64,
     threshold: Vec<f64>,
     ore: Vec<f64>,
     metal: Vec<f64>,
+    tau: Vec<f64>,
+    df: Vec<f64>,
+    a: Vec<f64>,
+    gmh: f64,
+    ghk: f64,
+    gmk: f64,
+    hull: Vec<HullLine>,
+}
+
+const CHT_THRESHOLD: usize = 64;
+
+#[inline]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn best_candidate_avx2_fma(df: &[f64], a: &[f64], x: f64) -> (usize, f64) {
+    use std::arch::x86_64::{
+        _CMP_GT_OQ, _mm256_add_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_fmadd_pd,
+        _mm256_loadu_pd, _mm256_set1_pd, _mm256_setr_pd, _mm256_storeu_pd,
+    };
+    let n = df.len();
+    unsafe {
+        let vx = _mm256_set1_pd(x);
+        let mut vbest = _mm256_set1_pd(f64::NEG_INFINITY);
+        let mut vbest_idx = _mm256_set1_pd(0.0);
+        let mut vidx = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
+        let vstep = _mm256_set1_pd(4.0);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let vdf = _mm256_loadu_pd(df.as_ptr().add(i));
+            let va = _mm256_loadu_pd(a.as_ptr().add(i));
+            let val = _mm256_fmadd_pd(vx, vdf, va);
+            let gt = _mm256_cmp_pd(val, vbest, _CMP_GT_OQ);
+            vbest = _mm256_blendv_pd(vbest, val, gt);
+            vbest_idx = _mm256_blendv_pd(vbest_idx, vidx, gt);
+            vidx = _mm256_add_pd(vidx, vstep);
+            i += 4;
+        }
+        let mut vals = [0.0f64; 4];
+        let mut idxs = [0.0f64; 4];
+        _mm256_storeu_pd(vals.as_mut_ptr(), vbest);
+        _mm256_storeu_pd(idxs.as_mut_ptr(), vbest_idx);
+        let mut best_c = 0usize;
+        let mut best_v = f64::NEG_INFINITY;
+        for lane in 0..4 {
+            let v = vals[lane];
+            let c = idxs[lane] as usize;
+            if v > best_v || (v == best_v && c < best_c) {
+                best_v = v;
+                best_c = c;
+            }
+        }
+        while i < n {
+            let v = x.mul_add(*df.get_unchecked(i), *a.get_unchecked(i));
+            if v > best_v {
+                best_v = v;
+                best_c = i;
+            }
+            i += 1;
+        }
+        (best_c, best_v)
+    }
+}
+
+#[inline]
+fn median3(mut a: f64, mut b: f64, mut c: f64) -> f64 {
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if b > c {
+        std::mem::swap(&mut b, &mut c);
+    }
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    b
 }
 
 impl Step {
+    fn from_curves(
+        rock: f64,
+        threshold: Vec<f64>,
+        ore: Vec<f64>,
+        metal: Vec<f64>,
+        cfg: &LaneConfig,
+    ) -> Self {
+        let len = threshold.len();
+        let inv_m = 1.0 / cfg.mining_capacity_tpy;
+        let inv_h = 1.0 / cfg.milling_capacity_tpy;
+        let inv_k = 1.0 / cfg.refining_capacity_py;
+        let ln_disc = -cfg.discount_rate.ln_1p();
+        let net_price = cfg.net_price();
+        let rec = cfg.recovery;
+        let mill_cost = cfg.milling_cost_per_t;
+        let mine_base = cfg.mining_cost_per_t * rock;
+        let fixed = cfg.fixed_cost_per_year;
+        let base_tau = rock * inv_m;
+
+        let mut tau = Vec::with_capacity(len);
+        let mut df = Vec::with_capacity(len);
+        let mut a = Vec::with_capacity(len);
+        for c in 0..len {
+            let o = ore[c];
+            let recovered = rec * metal[c];
+            let t = base_tau.max(o * inv_h).max(recovered * inv_k);
+            let cash = net_price * recovered - mill_cost * o - mine_base - fixed * t;
+            let d = (t * ln_disc).exp();
+            tau.push(t);
+            df.push(d);
+            a.push(cash * d);
+        }
+
+        // Precompute invariant balancing cutoffs via O(log C) binary search.
+        let hm = cfg.milling_capacity_tpy / cfg.mining_capacity_tpy;
+        let km = cfg.refining_capacity_py / cfg.mining_capacity_tpy;
+        let pp_mh = ore.partition_point(|&o| o / rock <= hm);
+        let gmh = if pp_mh > 0 {
+            threshold[pp_mh - 1]
+        } else {
+            f64::INFINITY
+        };
+        let pp_mk = metal.partition_point(|&m| rec * m / rock <= km);
+        let gmk = if pp_mk > 0 {
+            threshold[pp_mk - 1]
+        } else {
+            f64::INFINITY
+        };
+        let (mut lo, mut hi) = (1usize, len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if rec * metal[mid] / ore[mid] * cfg.milling_capacity_tpy >= cfg.refining_capacity_py {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let ghk = if lo > 1 {
+            threshold[lo - 1]
+        } else {
+            f64::INFINITY
+        };
+
+        // Upper-envelope convex hull for O(log C) Bellman DP when C > CHT_THRESHOLD.
+        // Slopes df[c] are monotonically non-increasing in c, so reverse iteration visits
+        // slopes in non-decreasing order; smaller c wins ties on equal slope or intersection.
+        let mut hull: Vec<HullLine> = Vec::new();
+        if len > CHT_THRESHOLD {
+            hull.reserve(len.min(256));
+            for c in (0..len).rev() {
+                let m = df[c];
+                let ic = a[c];
+                let mut dominated = false;
+                while let Some(last) = hull.last() {
+                    if last.m == m {
+                        if ic >= last.a {
+                            hull.pop();
+                        } else {
+                            dominated = true;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if dominated {
+                    continue;
+                }
+                while hull.len() >= 2 {
+                    let l2 = &hull[hull.len() - 1];
+                    let x23 = (l2.a - ic) / (m - l2.m);
+                    if x23 <= l2.x_start {
+                        hull.pop();
+                    } else {
+                        break;
+                    }
+                }
+                let x_start = match hull.last() {
+                    None => f64::NEG_INFINITY,
+                    Some(prev) => (prev.a - ic) / (m - prev.m),
+                };
+                hull.push(HullLine {
+                    c,
+                    m,
+                    a: ic,
+                    x_start,
+                });
+            }
+        }
+
+        Step {
+            rock,
+            threshold,
+            ore,
+            metal,
+            tau,
+            df,
+            a,
+            gmh,
+            ghk,
+            gmk,
+            hull,
+        }
+    }
+
     /// Candidate that mills every parcel of grade at least `g`.
+    #[inline]
     fn candidate_for(&self, g: f64) -> usize {
-        self.threshold[1..].iter().take_while(|&&v| v >= g).count()
+        self.threshold[1..].partition_point(|&v| v >= g)
+    }
+
+    /// Best candidate `(c, value)` maximizing `next * df[c] + a[c]`, breaking ties to smallest `c`.
+    #[inline]
+    fn best_candidate(&self, next: f64, use_avx2_fma: bool) -> (usize, f64) {
+        if !self.hull.is_empty() {
+            let h = &self.hull;
+            let idx = h.partition_point(|l| l.x_start <= next).saturating_sub(1);
+            let lo = idx.saturating_sub(1);
+            let hi = (idx + 2).min(h.len());
+            let mut best_c = usize::MAX;
+            let mut best_v = f64::NEG_INFINITY;
+            for line in &h[lo..hi] {
+                let v = next.mul_add(line.m, line.a);
+                if v > best_v || (v == best_v && line.c < best_c) {
+                    best_v = v;
+                    best_c = line.c;
+                }
+            }
+            return (best_c, best_v);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_fma && self.df.len() >= 4 {
+            // SAFETY: AVX2+FMA checked at runtime by caller via `has_avx2_fma()`.
+            return unsafe { best_candidate_avx2_fma(&self.df, &self.a, next) };
+        }
+        let _ = use_avx2_fma;
+        let mut best_c = 0usize;
+        let mut best_v = f64::NEG_INFINITY;
+        for c in 0..self.df.len() {
+            let val = next.mul_add(self.df[c], self.a[c]);
+            if val > best_v {
+                best_v = val;
+                best_c = c;
+            }
+        }
+        (best_c, best_v)
     }
 }
 
-/// Outcome of one step under a candidate: years taken and value at the step's start.
-fn step_value(cfg: &LaneConfig, step: &Step, c: usize, next: f64) -> (f64, f64) {
-    let (rock, ore, metal) = (step.rock, step.ore[c], step.metal[c]);
-    let recovered = cfg.recovery * metal;
-    let mut rate = cfg.mining_capacity_tpy;
-    if ore > 0.0 {
-        rate = rate.min(cfg.milling_capacity_tpy * rock / ore);
+/// Evaluates `v[0..=G]` in place for a fixed candidate per step, closing at non-positive value.
+fn evaluate_into(templates: &[Step], step_template: &[usize], choice: &[usize], v: &mut [f64]) {
+    let g = step_template.len();
+    v[g] = 0.0;
+    for k in (0..g).rev() {
+        let tpl = &templates[step_template[k]];
+        let c = choice[k];
+        v[k] = v[k + 1].mul_add(tpl.df[c], tpl.a[c]).max(0.0);
     }
-    if recovered > 0.0 {
-        rate = rate.min(cfg.refining_capacity_py * rock / recovered);
-    }
-    let tau = rock / rate;
-    let cash = cfg.net_price() * recovered
-        - cfg.milling_cost_per_t * ore
-        - cfg.mining_cost_per_t * rock
-        - cfg.fixed_cost_per_year * tau;
-    let df = (-tau * cfg.discount_rate.ln_1p()).exp();
-    (tau, (cash + next) * df)
-}
-
-/// Value at the start of every step (index `G` is 0) of a fixed candidate per step, with the
-/// mine closing at the first step whose continuation value is not positive.
-fn evaluate(cfg: &LaneConfig, steps: &[Step], choice: &[usize]) -> Vec<f64> {
-    let mut v = vec![0.0; steps.len() + 1];
-    for k in (0..steps.len()).rev() {
-        v[k] = step_value(cfg, &steps[k], choice[k], v[k + 1]).1.max(0.0);
-    }
-    v
 }
 
 /// Limiting cut-offs `(gm, gh, gk)`, balancing cut-offs `(gmh, ghk, gmk)`, and Lane's optimum
 /// for a step whose remaining value is `value`.
+#[inline]
 fn lane_cutoffs(cfg: &LaneConfig, step: &Step, value: f64) -> ([f64; 6], f64) {
     let (s, y, c) = (cfg.net_price(), cfg.recovery, cfg.milling_cost_per_t);
-    let (m_cap, h_cap, k_cap) = (
-        cfg.mining_capacity_tpy,
-        cfg.milling_capacity_tpy,
-        cfg.refining_capacity_py,
-    );
+    let (h_cap, k_cap) = (cfg.milling_capacity_tpy, cfg.refining_capacity_py);
     let time_cost = cfg.fixed_cost_per_year + cfg.discount_rate * value;
     let gm = c / (y * s);
     let gh = (c + time_cost / h_cap) / (y * s);
@@ -138,33 +375,11 @@ fn lane_cutoffs(cfg: &LaneConfig, step: &Step, value: f64) -> ([f64; 6], f64) {
     } else {
         f64::INFINITY
     };
-    let n = step.threshold.len();
-    let rock = step.rock;
-    // Ore fraction and recovered metal per rock tonne rise with the candidate index, and the
-    // mean ore grade falls, so each balance is the deepest candidate that does not overshoot.
-    let deepest = |ok: &dyn Fn(usize) -> bool| -> f64 {
-        (0..n)
-            .rev()
-            .find(|&c| ok(c))
-            .map_or(f64::INFINITY, |c| step.threshold[c])
-    };
-    let gmh = deepest(&|c| step.ore[c] / rock <= h_cap / m_cap);
-    let ghk = deepest(&|c| c > 0 && y * step.metal[c] / step.ore[c] * h_cap >= k_cap);
-    let gmk = deepest(&|c| y * step.metal[c] / rock <= k_cap / m_cap);
-    // The median of (limit, limit, balance) clamps each balancing cut-off between its two
-    // limiting cut-offs (gk can fall below gh when refining is loose, so a plain clamp would
-    // see lo > hi). Lane's closed-form optimum is the median of the three clamped cut-offs;
-    // `cutoff_dp` solves the exact Bellman DP over all candidate grades without assuming
-    // `gh >= gk` (unimodal V_hk).
-    let median = |a: f64, b: f64, c: f64| {
-        let mut v = [a, b, c];
-        v.sort_by(f64::total_cmp);
-        v[1]
-    };
-    let g_mh = median(gm, gh, gmh);
-    let g_hk = median(gh, gk, ghk);
-    let g_mk = median(gm, gk, gmk);
-    ([gm, gh, gk, gmh, ghk, gmk], median(g_mh, g_hk, g_mk))
+    let (gmh, ghk, gmk) = (step.gmh, step.ghk, step.gmk);
+    let g_mh = median3(gm, gh, gmh);
+    let g_hk = median3(gh, gk, ghk);
+    let g_mk = median3(gm, gk, gmk);
+    ([gm, gh, gk, gmh, ghk, gmk], median3(g_mh, g_hk, g_mk))
 }
 
 /// Exact backward DP, Lane's fixed point, and the breakeven policy, step by step.
@@ -214,14 +429,67 @@ pub struct LaneCutoffSchedule {
 
 impl_json!(LaneCutoffSchedule, "lane schedule", |s| s.config.validate());
 
-/// Splits the stages, mined in order, into `num_steps` equal rock steps. Row `s` of
-/// `tonnes` and `grades` (each `num_stages * parcels` long) is stage `s`'s grade-tonnage curve.
+/// Pre-sorted grade-tonnage curve of one positive-tonne stage: `(grade, tonnes)` in strictly
+/// descending grade order.
+struct StageCurve {
+    total_rock: f64,
+    start: f64,
+    end: f64,
+    /// `(grade, tonnes)` with strictly decreasing grades and positive tonnes.
+    items: Vec<(f64, f64)>,
+}
+
+fn step_from_single_stage(stage: &StageCurve, rock: f64, cfg: &LaneConfig) -> Step {
+    let share = rock / stage.total_rock;
+    let m = stage.items.len();
+    let mut threshold = Vec::with_capacity(m + 1);
+    let mut ore = Vec::with_capacity(m + 1);
+    let mut metal = Vec::with_capacity(m + 1);
+    threshold.push(f64::INFINITY);
+    ore.push(0.0);
+    metal.push(0.0);
+    let (mut o, mut mt) = (0.0, 0.0);
+    for &(g, t) in &stage.items {
+        let ts = t * share;
+        o += ts;
+        mt += ts * g;
+        threshold.push(g);
+        ore.push(o);
+        metal.push(mt);
+    }
+    Step::from_curves(rock, threshold, ore, metal, cfg)
+}
+
+fn step_from_sorted_parts(rock: f64, parts: &[(f64, f64)], cfg: &LaneConfig) -> Step {
+    let mut threshold = Vec::with_capacity(parts.len() + 1);
+    let mut ore = Vec::with_capacity(parts.len() + 1);
+    let mut metal = Vec::with_capacity(parts.len() + 1);
+    threshold.push(f64::INFINITY);
+    ore.push(0.0);
+    metal.push(0.0);
+    for &(g, t) in parts {
+        let (o, mt) = (*ore.last().unwrap() + t, *metal.last().unwrap() + t * g);
+        if *threshold.last().unwrap() == g {
+            *ore.last_mut().unwrap() = o;
+            *metal.last_mut().unwrap() = mt;
+        } else {
+            threshold.push(g);
+            ore.push(o);
+            metal.push(mt);
+        }
+    }
+    Step::from_curves(rock, threshold, ore, metal, cfg)
+}
+
+/// Splits the stages, mined in order, into `num_steps` equal rock steps. Returns the unique
+/// `Step` templates and `step_template[k]` for each step `k in 0..num_steps`.
 fn build_steps(
     tonnes: &[f64],
     grades: &[f64],
     parcels: usize,
     num_steps: usize,
-) -> Result<Vec<Step>> {
+    cfg: &LaneConfig,
+) -> Result<(Vec<Step>, Vec<usize>)> {
     if parcels == 0 || tonnes.len() != grades.len() || !tonnes.len().is_multiple_of(parcels) {
         return Err(invalid(format!(
             "increment_tonnes and increment_grades need equal (stages, parcels) shapes; got {} and {} values for {parcels} parcels",
@@ -233,83 +501,158 @@ fn build_steps(
         return Err(invalid("num_reserve_steps must be at least 1"));
     }
     for (i, (&t, &g)) in tonnes.iter().zip(grades).enumerate() {
-        check_nonneg(t, &format!("increment_tonnes[{i}]"))?;
-        if t > 0.0 {
+        if !(t.is_finite() && t >= 0.0) {
+            check_nonneg(t, &format!("increment_tonnes[{i}]"))?;
+        }
+        if t > 0.0 && !(g.is_finite() && g >= 0.0) {
             check_nonneg(g, &format!("increment_grades[{i}]"))?;
         }
     }
-    let stages: Vec<(f64, &[f64], &[f64])> = tonnes
+
+    let mut stages: Vec<StageCurve> = Vec::new();
+    let mut acc = 0.0;
+    let mut scratch: Vec<(f64, f64)> = Vec::with_capacity(parcels);
+    for (t_chunk, g_chunk) in tonnes
         .chunks_exact(parcels)
         .zip(grades.chunks_exact(parcels))
-        .map(|(t, g)| (t.iter().sum::<f64>(), t, g))
-        .filter(|s| s.0 > 0.0)
-        .collect();
-    let total: f64 = stages.iter().map(|s| s.0).sum();
+    {
+        let total_rock: f64 = t_chunk.iter().sum();
+        if !(total_rock > 0.0) {
+            continue;
+        }
+        scratch.clear();
+        for (&t, &g) in t_chunk.iter().zip(g_chunk) {
+            if t > 0.0 {
+                scratch.push((g, t));
+            }
+        }
+        scratch.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
+        let mut items: Vec<(f64, f64)> = Vec::with_capacity(scratch.len());
+        for &(g, t) in &scratch {
+            if let Some(last) = items.last_mut()
+                && last.0 == g
+            {
+                last.1 += t;
+            } else {
+                items.push((g, t));
+            }
+        }
+        let start = acc;
+        acc += total_rock;
+        stages.push(StageCurve {
+            total_rock,
+            start,
+            end: acc,
+            items,
+        });
+    }
+    let total = acc;
     if !(total > 0.0) {
         return Err(invalid("the reserve has no tonnes"));
     }
-    let width = total / num_steps as f64;
-    let mut steps = Vec::with_capacity(num_steps);
-    let mut start_of: Vec<f64> = Vec::with_capacity(stages.len());
-    let mut acc = 0.0;
-    for s in &stages {
-        start_of.push(acc);
-        acc += s.0;
+    if let Some(last) = stages.last_mut() {
+        last.end = total;
     }
+
+    let width = total / num_steps as f64;
+    let n_stages = stages.len();
+    let mut templates: Vec<Step> = Vec::with_capacity(n_stages * 2 + 1);
+    let mut interior_tpl: Vec<Option<usize>> = vec![None; n_stages];
+    let mut step_template: Vec<usize> = Vec::with_capacity(num_steps);
+    let mut merge_buf: Vec<(f64, f64)> = Vec::new();
+    let mut si = 0usize;
+
     for k in 0..num_steps {
-        let (a, b) = (
-            k as f64 * width,
-            if k + 1 == num_steps {
-                total
+        let a = k as f64 * width;
+        let b = if k + 1 == num_steps {
+            total
+        } else {
+            (k + 1) as f64 * width
+        };
+        while si + 1 < n_stages && stages[si].end <= a {
+            si += 1;
+        }
+        // Fast path: step lies entirely inside stage `si`.
+        if stages[si].start <= a && b <= stages[si].end {
+            if k + 1 < num_steps {
+                let tid = match interior_tpl[si] {
+                    Some(id) => id,
+                    None => {
+                        let id = templates.len();
+                        templates.push(step_from_single_stage(&stages[si], width, cfg));
+                        interior_tpl[si] = Some(id);
+                        id
+                    }
+                };
+                step_template.push(tid);
             } else {
-                (k + 1) as f64 * width
-            },
-        );
-        let mut parts: Vec<(f64, f64)> = Vec::new();
-        let mut rock = 0.0;
-        for (si, s) in stages.iter().enumerate() {
-            let (sa, sb) = (
-                start_of[si],
-                if si + 1 == stages.len() {
-                    total
+                let rock = b - a;
+                if let Some(id) = interior_tpl[si]
+                    && templates[id].rock == rock
+                {
+                    step_template.push(id);
                 } else {
-                    start_of[si + 1]
-                },
-            );
-            let overlap = sb.min(b) - sa.max(a);
-            if overlap <= 0.0 {
-                continue;
-            }
-            let share = overlap / s.0;
-            rock += overlap;
-            for (&t, &g) in s.1.iter().zip(s.2) {
-                if t > 0.0 {
-                    parts.push((g, t * share));
+                    let id = templates.len();
+                    templates.push(step_from_single_stage(&stages[si], rock, cfg));
+                    step_template.push(id);
                 }
             }
+            continue;
         }
-        parts.sort_by(|x, y| y.0.total_cmp(&x.0));
-        let mut threshold = vec![f64::INFINITY];
-        let (mut ore, mut metal) = (vec![0.0], vec![0.0]);
-        for (g, t) in parts {
-            let (o, m) = (*ore.last().unwrap() + t, *metal.last().unwrap() + t * g);
-            if *threshold.last().unwrap() == g {
-                *ore.last_mut().unwrap() = o;
-                *metal.last_mut().unwrap() = m;
-            } else {
-                threshold.push(g);
-                ore.push(o);
-                metal.push(m);
+
+        // Boundary step overlapping 2+ stages: merge their pre-sorted curves.
+        let mut sj = si;
+        let mut rock = 0.0;
+        let mut overlaps: Vec<(usize, f64)> = Vec::with_capacity(4);
+        while sj < n_stages && stages[sj].start < b {
+            let ov = stages[sj].end.min(b) - stages[sj].start.max(a);
+            if ov > 0.0 {
+                rock += ov;
+                overlaps.push((sj, ov / stages[sj].total_rock));
             }
+            sj += 1;
         }
-        steps.push(Step {
-            rock,
-            threshold,
-            ore,
-            metal,
-        });
+        merge_buf.clear();
+        if overlaps.len() == 1 {
+            let (s_idx, _) = overlaps[0];
+            let id = templates.len();
+            templates.push(step_from_single_stage(&stages[s_idx], rock, cfg));
+            step_template.push(id);
+            continue;
+        } else if overlaps.len() == 2 {
+            let ((s0, sh0), (s1, sh1)) = (overlaps[0], overlaps[1]);
+            let (a0, a1) = (&stages[s0].items, &stages[s1].items);
+            let (mut i0, mut i1) = (0usize, 0usize);
+            while i0 < a0.len() && i1 < a1.len() {
+                if a0[i0].0 >= a1[i1].0 {
+                    merge_buf.push((a0[i0].0, a0[i0].1 * sh0));
+                    i0 += 1;
+                } else {
+                    merge_buf.push((a1[i1].0, a1[i1].1 * sh1));
+                    i1 += 1;
+                }
+            }
+            while i0 < a0.len() {
+                merge_buf.push((a0[i0].0, a0[i0].1 * sh0));
+                i0 += 1;
+            }
+            while i1 < a1.len() {
+                merge_buf.push((a1[i1].0, a1[i1].1 * sh1));
+                i1 += 1;
+            }
+        } else {
+            for &(s_idx, share) in &overlaps {
+                for &(g, t) in &stages[s_idx].items {
+                    merge_buf.push((g, t * share));
+                }
+            }
+            merge_buf.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
+        }
+        let id = templates.len();
+        templates.push(step_from_sorted_parts(rock, &merge_buf, cfg));
+        step_template.push(id);
     }
-    Ok(steps)
+    Ok((templates, step_template))
 }
 
 /// Optimizes the cut-off policy of an ordered reserve.
@@ -321,24 +664,20 @@ pub fn optimize_lane_cutoffs(
     num_steps: usize,
 ) -> Result<LaneCutoffSchedule> {
     cfg.validate()?;
-    let steps = build_steps(tonnes, grades, parcels, num_steps)?;
-    let g = steps.len();
+    let (templates, step_template) = build_steps(tonnes, grades, parcels, num_steps, cfg)?;
+    let g = step_template.len();
+    let use_avx2_fma = has_avx2_fma();
 
     // Backward DP: V(k) = max(0, max_c [cash(k, c) + V(k + 1)] (1 + d)^-tau(k, c)).
     let mut v = vec![0.0; g + 1];
     let mut choice = vec![0usize; g];
     let mut open = vec![false; g];
     for k in (0..g).rev() {
-        let mut best = (0usize, f64::NEG_INFINITY);
-        for c in 0..steps[k].threshold.len() {
-            let val = step_value(cfg, &steps[k], c, v[k + 1]).1;
-            if val > best.1 {
-                best = (c, val);
-            }
-        }
-        choice[k] = best.0;
-        open[k] = best.1 > 0.0;
-        v[k] = best.1.max(0.0);
+        let tpl = &templates[step_template[k]];
+        let (best_c, best_v) = tpl.best_candidate(v[k + 1], use_avx2_fma);
+        choice[k] = best_c;
+        open[k] = best_v > 0.0;
+        v[k] = best_v.max(0.0);
     }
 
     let mut cutoff_dp = vec![f64::NAN; g];
@@ -350,42 +689,52 @@ pub fn optimize_lane_cutoffs(
         if !open[k] {
             break;
         }
+        let tpl = &templates[step_template[k]];
         let c = choice[k];
         start[k] = year;
-        cutoff_dp[k] = steps[k].threshold[c];
-        ore_dp[k] = steps[k].ore[c];
-        metal_dp[k] = cfg.recovery * steps[k].metal[c];
-        year += step_value(cfg, &steps[k], c, 0.0).0;
+        cutoff_dp[k] = tpl.threshold[c];
+        ore_dp[k] = tpl.ore[c];
+        metal_dp[k] = cfg.recovery * tpl.metal[c];
+        year += tpl.tau[c];
     }
-    let mut limiting: [Vec<f64>; 6] = Default::default();
+    let mut limiting: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(g));
     for k in 0..g {
-        let (lim, _) = lane_cutoffs(cfg, &steps[k], v[k]);
+        let (lim, _) = lane_cutoffs(cfg, &templates[step_template[k]], v[k]);
         for (col, x) in limiting.iter_mut().zip(lim) {
             col.push(x);
         }
     }
 
     let breakeven = cfg.milling_cost_per_t / (cfg.recovery * cfg.net_price());
-    let be_choice: Vec<usize> = steps.iter().map(|s| s.candidate_for(breakeven)).collect();
-    let v_be = evaluate(cfg, &steps, &be_choice);
+    let be_by_tpl: Vec<usize> = templates
+        .iter()
+        .map(|tpl| tpl.candidate_for(breakeven))
+        .collect();
+    let mut lane_choice: Vec<usize> = step_template.iter().map(|&tid| be_by_tpl[tid]).collect();
+    let mut v_be = vec![0.0; g + 1];
+    evaluate_into(&templates, &step_template, &lane_choice, &mut v_be);
 
     // Lane's fixed point: cut-offs from the current value, then the value of those cut-offs.
     let mut v_lane = v_be.clone();
-    let mut lane_choice = be_choice;
+    let mut next = vec![0usize; g];
     let mut cutoff_lane = vec![f64::NAN; g];
     let (mut iterations, mut converged) = (0, false);
     let mut npv_one_pass = f64::NAN;
     for _ in 0..100 {
         iterations += 1;
-        let mut next = Vec::with_capacity(g);
+        let mut same = true;
         for k in 0..g {
-            let (_, opt) = lane_cutoffs(cfg, &steps[k], v_lane[k]);
+            let tpl = &templates[step_template[k]];
+            let (_, opt) = lane_cutoffs(cfg, tpl, v_lane[k]);
             cutoff_lane[k] = opt;
-            next.push(steps[k].candidate_for(opt));
+            let c = tpl.candidate_for(opt);
+            next[k] = c;
+            if c != lane_choice[k] {
+                same = false;
+            }
         }
-        let same = next == lane_choice;
-        lane_choice = next;
-        v_lane = evaluate(cfg, &steps, &lane_choice);
+        std::mem::swap(&mut lane_choice, &mut next);
+        evaluate_into(&templates, &step_template, &lane_choice, &mut v_lane);
         if iterations == 1 {
             npv_one_pass = v_lane[0];
         }
@@ -396,15 +745,18 @@ pub fn optimize_lane_cutoffs(
     }
 
     let mut remaining = Vec::with_capacity(g);
-    let mut left: f64 = steps.iter().map(|s| s.rock).sum();
-    for s in &steps {
+    let mut step_tonnes = Vec::with_capacity(g);
+    let mut left: f64 = step_template.iter().map(|&tid| templates[tid].rock).sum();
+    for &tid in &step_template {
+        let r = templates[tid].rock;
         remaining.push(left);
-        left -= s.rock;
+        step_tonnes.push(r);
+        left -= r;
     }
     Ok(LaneCutoffSchedule {
         config: cfg.clone(),
         remaining_reserve_tonnes: remaining,
-        step_tonnes: steps.iter().map(|s| s.rock).collect(),
+        step_tonnes,
         cutoff_dp,
         ore_tonnes_dp: ore_dp,
         recovered_metal_dp: metal_dp,
@@ -446,16 +798,64 @@ mod tests {
     fn dp_matches_enumeration_of_every_threshold_policy() {
         let tonnes = [30.0, 30.0, 40.0, 20.0, 50.0, 30.0];
         let grades = [0.2, 0.6, 1.5, 0.1, 0.9, 2.0];
-        let res = optimize_lane_cutoffs(&tonnes, &grades, 3, &cfg(), 2).unwrap();
-        let steps = build_steps(&tonnes, &grades, 3, 2).unwrap();
+        let c = cfg();
+        let res = optimize_lane_cutoffs(&tonnes, &grades, 3, &c, 2).unwrap();
+        let (templates, step_template) = build_steps(&tonnes, &grades, 3, 2, &c).unwrap();
         let mut best: f64 = 0.0;
-        for a in 0..steps[0].threshold.len() {
-            for b in 0..steps[1].threshold.len() {
-                best = best.max(evaluate(&cfg(), &steps, &[a, b])[0]);
+        let mut v = vec![0.0; 3];
+        for a in 0..templates[step_template[0]].threshold.len() {
+            for b in 0..templates[step_template[1]].threshold.len() {
+                evaluate_into(&templates, &step_template, &[a, b], &mut v);
+                best = best.max(v[0]);
             }
         }
         assert!((res.npv_dp - best).abs() <= 1e-12 * best.max(1.0));
         assert!(res.npv_dp >= res.npv_lane_fixed_point - 1e-9);
         assert!(res.npv_dp >= res.npv_breakeven - 1e-9);
+    }
+
+    #[test]
+    fn cht_matches_linear_scan_on_large_candidate_sets() {
+        let mut state = 0x55aa_1234_9876_fedcu64;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for discount_rate in [0.0, 0.05, 0.15] {
+            let c = LaneConfig {
+                discount_rate,
+                refining_capacity_py: if discount_rate == 0.05 {
+                    35.0
+                } else {
+                    f64::INFINITY
+                },
+                ..cfg()
+            };
+            let parcels = 250;
+            let tonnes: Vec<f64> = (0..parcels).map(|_| 1.0 + 10.0 * unit()).collect();
+            let grades: Vec<f64> = (0..parcels).map(|_| 3.0 * unit()).collect();
+            let (templates, _) = build_steps(&tonnes, &grades, parcels, 10, &c).unwrap();
+            let tpl = &templates[0];
+            assert!(!tpl.hull.is_empty());
+            for q in 0..200 {
+                let next = (q as f64).powi(2) * 0.5;
+                let (got_c, got_v) = tpl.best_candidate(next, false);
+                let mut want_c = 0usize;
+                let mut want_v = f64::NEG_INFINITY;
+                for idx in 0..tpl.df.len() {
+                    let val = next.mul_add(tpl.df[idx], tpl.a[idx]);
+                    if val > want_v {
+                        want_v = val;
+                        want_c = idx;
+                    }
+                }
+                assert!(
+                    (got_v - want_v).abs() <= 1e-12 * want_v.abs().max(1.0),
+                    "discount={discount_rate} next={next}: got=({got_c}, {got_v}) vs want=({want_c}, {want_v})"
+                );
+            }
+        }
     }
 }

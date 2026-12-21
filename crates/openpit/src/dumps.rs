@@ -260,10 +260,30 @@ pub fn schedule_waste_dumps(
 ) -> Result<DumpSchedule> {
     inputs.validate(&objective)?;
     let (ns, nj, nt) = (inputs.num_sources, inputs.num_dumps, inputs.num_periods);
-    let lowers = inputs.lowers();
-    let mut uppers_of = vec![0usize; nj];
-    for &(l, _) in &inputs.lifts {
-        uppers_of[l as usize] += 1;
+    let mut from_deg = vec![0usize; nj];
+    let mut to_deg = vec![0usize; nj];
+    for &(l, u) in &inputs.lifts {
+        from_deg[l as usize] += 1;
+        to_deg[u as usize] += 1;
+    }
+    let mut from_off = vec![0usize; nj + 1];
+    let mut to_off = vec![0usize; nj + 1];
+    for j in 0..nj {
+        from_off[j + 1] = from_off[j] + from_deg[j];
+        to_off[j + 1] = to_off[j] + to_deg[j];
+    }
+    let mut from_cur = from_off[..nj].to_vec();
+    let mut to_cur = to_off[..nj].to_vec();
+    let mut from_arcs = vec![0usize; inputs.lifts.len()];
+    let mut to_arcs = vec![(0usize, 0usize); inputs.lifts.len()];
+    for (a, &(l, u)) in inputs.lifts.iter().enumerate() {
+        let (l, u) = (l as usize, u as usize);
+        let fp = from_cur[l];
+        from_arcs[fp] = a;
+        from_cur[l] = fp + 1;
+        let tp = to_cur[u];
+        to_arcs[tp] = (a, l);
+        to_cur[u] = tp + 1;
     }
     let balance = matches!(
         objective,
@@ -276,8 +296,8 @@ pub fn schedule_waste_dumps(
         .iter()
         .filter(|d| admissible(**d))
         .count() as u64;
-    let n_z = lowers.iter().filter(|l| !l.is_empty()).count() as u64 * nt as u64;
-    let per_col = 6 + nt as u64 * (2 + *uppers_of.iter().max().unwrap_or(&0) as u64);
+    let n_z = to_deg.iter().filter(|&&d| d > 0).count() as u64 * nt as u64;
+    let per_col = 6 + nt as u64 * (2 + *from_deg.iter().max().unwrap_or(&0) as u64);
     let cols = n_x + n_r + n_z + 2 * nt as u64;
     let rows = (ns * nt + nj * nt * 2 + inputs.lifts.len() * nt + nt) as u64;
     ensure_budget(
@@ -324,7 +344,7 @@ pub fn schedule_waste_dumps(
         .collect::<Result<_>>()?;
     let mut open = vec![Vec::new(); nj];
     for j in 0..nj {
-        if !lowers[j].is_empty() {
+        if to_deg[j] > 0 {
             open[j] = (0..nt)
                 .map(|_| mip.add_row(-inf, 0.0, &[]))
                 .collect::<std::result::Result<_, _>>()?;
@@ -366,10 +386,8 @@ pub fn schedule_waste_dumps(
         if !open[j].is_empty() {
             e.push((open[j][t], 1.0));
         }
-        for (a, &(l, _)) in inputs.lifts.iter().enumerate() {
-            if l as usize == j {
-                e.extend(full[a][t + 1..].iter().map(|&i| (i, 1.0)));
-            }
+        for &a in &from_arcs[from_off[j]..from_off[j + 1]] {
+            e.extend(full[a][t + 1..].iter().map(|&i| (i, 1.0)));
         }
         if balance {
             if t >= 1 {
@@ -417,16 +435,15 @@ pub fn schedule_waste_dumps(
         }
     }
     for j in 0..nj {
-        if lowers[j].is_empty() {
+        let lift_slice = &to_arcs[to_off[j]..to_off[j + 1]];
+        if lift_slice.is_empty() {
             continue;
         }
         for t in 0..nt {
             entries.clear();
             entries.push((open[j][t], -inputs.capacity[j]));
-            for (a, &(l, u)) in inputs.lifts.iter().enumerate() {
-                if u as usize == j {
-                    entries.push((full[a][t], -inputs.capacity[l as usize]));
-                }
+            for &(a, l) in lift_slice {
+                entries.push((full[a][t], -inputs.capacity[l]));
             }
             mip.add_col_with(0.0, 0.0, 1.0, true, &entries)?;
         }
@@ -503,12 +520,17 @@ impl DumpSchedule {
     /// `in[j, t]`: volume placed in block `j` in period `t`, at `j * T + t`.
     pub fn placed(&self) -> Vec<f64> {
         let (nj, nt) = (self.inputs.num_dumps, self.inputs.num_periods);
-        let mut out = vec![0.0; nj * nt];
-        for (i, &f) in self.flow.iter().enumerate() {
-            out[((i / nt) % nj) * nt + i % nt] += f;
+        let stride = nj * nt;
+        let mut out = vec![0.0; stride];
+        for src in self.flow.chunks_exact(stride) {
+            for (o, &f) in out.iter_mut().zip(src) {
+                *o += f;
+            }
         }
-        for (i, &r) in self.rehandle.iter().enumerate() {
-            out[((i / nt) % nj) * nt + i % nt] += r;
+        for src in self.rehandle.chunks_exact(stride) {
+            for (o, &r) in out.iter_mut().zip(src) {
+                *o += r;
+            }
         }
         out
     }
@@ -516,26 +538,38 @@ impl DumpSchedule {
     /// `out[k, t]`: volume rehandled out of block `k` in period `t`, at `k * T + t`.
     pub fn rehandled(&self) -> Vec<f64> {
         let (nj, nt) = (self.inputs.num_dumps, self.inputs.num_periods);
-        let mut out = vec![0.0; nj * nt];
-        for (i, &r) in self.rehandle.iter().enumerate() {
-            out[(i / (nj * nt)) * nt + i % nt] += r;
+        let stride = nj * nt;
+        let mut out = vec![0.0; stride];
+        for (k, block) in self.rehandle.chunks_exact(stride).enumerate() {
+            let dst = &mut out[k * nt..(k + 1) * nt];
+            for j_slice in block.chunks_exact(nt) {
+                for (o, &r) in dst.iter_mut().zip(j_slice) {
+                    *o += r;
+                }
+            }
         }
         out
     }
 
-    /// Volume in each block at the end of each period, at `j * T + t`.
-    pub fn content(&self) -> Vec<f64> {
-        let nt = self.inputs.num_periods;
-        let (placed, out) = (self.placed(), self.rehandled());
+    fn content_from(nj: usize, nt: usize, placed: &[f64], rehandled: &[f64]) -> Vec<f64> {
         let mut c = vec![0.0; placed.len()];
-        for j in 0..self.inputs.num_dumps {
+        for j in 0..nj {
+            let base = j * nt;
             let mut acc = 0.0;
             for t in 0..nt {
-                acc += placed[j * nt + t] - out[j * nt + t];
-                c[j * nt + t] = acc;
+                acc += placed[base + t] - rehandled[base + t];
+                c[base + t] = acc;
             }
         }
         c
+    }
+
+    /// Volume in each block at the end of each period, at `j * T + t`.
+    pub fn content(&self) -> Vec<f64> {
+        let (nj, nt) = (self.inputs.num_dumps, self.inputs.num_periods);
+        let placed = self.placed();
+        let out = self.rehandled();
+        Self::content_from(nj, nt, &placed, &out)
     }
 
     fn tol(&self) -> f64 {
@@ -548,10 +582,9 @@ impl DumpSchedule {
         1e-7 * scale
     }
 
-    fn open_periods(&self) -> Vec<i64> {
+    fn open_periods_from(&self, content: &[f64]) -> Vec<i64> {
         let p = &self.inputs;
         let nt = p.num_periods;
-        let content = self.content();
         let lowers = p.lowers();
         let tol = self.tol();
         (0..p.num_dumps)
@@ -568,19 +601,30 @@ impl DumpSchedule {
             .collect()
     }
 
+    fn open_periods(&self) -> Vec<i64> {
+        let content = self.content();
+        self.open_periods_from(&content)
+    }
+
     fn haulage_work(&self) -> Vec<f64> {
         let p = &self.inputs;
         let nt = p.num_periods;
         let mut w = vec![0.0; nt];
-        for (i, (&f, &d)) in self
+        for (f_row, d_row) in self
             .flow
-            .iter()
-            .zip(&p.distance)
-            .enumerate()
-            .chain(self.rehandle.iter().zip(&p.rehandle_distance).enumerate())
+            .chunks_exact(nt)
+            .zip(p.distance.chunks_exact(nt))
+            .chain(
+                self.rehandle
+                    .chunks_exact(nt)
+                    .zip(p.rehandle_distance.chunks_exact(nt)),
+            )
         {
-            if admissible(d) {
-                w[i % nt] += f * d;
+            for t in 0..nt {
+                let d = d_row[t];
+                if admissible(d) {
+                    w[t] += f_row[t] * d;
+                }
             }
         }
         w
@@ -654,24 +698,57 @@ impl DumpSchedule {
             worst = worst.max(rel);
             Ok(())
         };
-        for (&f, &d) in self
-            .flow
-            .iter()
-            .zip(&p.distance)
-            .chain(self.rehandle.iter().zip(&p.rehandle_distance))
-        {
-            see(-f)?;
-            if !admissible(d) {
-                see(f.abs())?;
-            }
-        }
+        let stride = nj * nt;
+        let mut placed = vec![0.0; stride];
+        let mut rehandled = vec![0.0; stride];
+        let mut work = vec![0.0; nt];
+        let mut sent = vec![0.0; nt];
         for s in 0..ns {
+            sent.fill(0.0);
+            let s_off = s * stride;
+            for j in 0..nj {
+                let jt_off = j * nt;
+                let base = s_off + jt_off;
+                for t in 0..nt {
+                    let f = self.flow[base + t];
+                    let d = p.distance[base + t];
+                    see(-f)?;
+                    if !admissible(d) {
+                        see(f.abs())?;
+                    } else {
+                        work[t] += f * d;
+                    }
+                    sent[t] += f;
+                    placed[jt_off + t] += f;
+                }
+            }
             for t in 0..nt {
-                let sent: f64 = (0..nj).map(|j| self.flow[p.d(s, j, t)]).sum();
-                see((sent - p.volume[s * nt + t]).abs())?;
+                see((sent[t] - p.volume[s * nt + t]).abs())?;
             }
         }
-        let (placed, content) = (self.placed(), self.content());
+        if !self.rehandle.is_empty() {
+            for k in 0..nj {
+                let k_off = k * stride;
+                let kt_off = k * nt;
+                for j in 0..nj {
+                    let jt_off = j * nt;
+                    let base = k_off + jt_off;
+                    for t in 0..nt {
+                        let r = self.rehandle[base + t];
+                        let d = p.rehandle_distance[base + t];
+                        see(-r)?;
+                        if !admissible(d) {
+                            see(r.abs())?;
+                        } else {
+                            work[t] += r * d;
+                        }
+                        placed[jt_off + t] += r;
+                        rehandled[kt_off + t] += r;
+                    }
+                }
+            }
+        }
+        let content = Self::content_from(nj, nt, &placed, &rehandled);
         for j in 0..nj {
             let c = p.capacity[j];
             for t in 0..nt {
@@ -686,7 +763,7 @@ impl DumpSchedule {
                 see(c - content[j * nt + p.full_by[j] as usize])?;
             }
         }
-        let open = self.open_periods();
+        let open = self.open_periods_from(&content);
         for j in 0..nj {
             let first = if open[j] < 0 { nt } else { open[j] as usize };
             for t in 0..first {
@@ -698,7 +775,7 @@ impl DumpSchedule {
                 "dump schedule: stored open periods do not match the flows".into(),
             ));
         }
-        for (a, b) in self.haulage_work().iter().zip(&self.work) {
+        for (a, b) in work.iter().zip(&self.work) {
             see((a - b).abs() / (1.0 + a.abs()) * scale)?;
         }
         if !(worst <= 1e-6) {

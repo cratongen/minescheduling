@@ -2,13 +2,16 @@
 //! and the phase-bench schedule of each designed phase set, under the horizon, destinations,
 //! capacities, sinking rate, memory budget, and seed of a block schedule.
 
+use minescheduling_core::bz::{TimeExpandedGraph, solve_bz};
 use minescheduling_core::error::invalid;
-use minescheduling_core::{Result, UnitSettings, impl_json};
+use minescheduling_core::memory::ensure_budget;
+use minescheduling_core::schedule::estimate_bytes;
+use minescheduling_core::{Problem, Result, UnitSettings, impl_json};
 use serde::{Deserialize, Serialize};
 
 use crate::dbs::{
-    BlockInput, DbsSettings, OpenPitSchedule, feasible_only, inherited_settings,
-    schedule_openpit_dbs,
+    BlockInput, DbsSettings, OpenPitSchedule, earliest_from_bench, extraction_rows, feasible_only,
+    inherited_settings, prepare, schedule_openpit_dbs,
 };
 use crate::panels::schedule_phase_benches;
 
@@ -68,14 +71,21 @@ impl_json!(
     PhaseBenchmark::check_json
 );
 
-fn designed_path(
+struct PreparedPath {
+    blocks: Vec<u32>,
+    tonnes: f64,
+    input: BlockInput,
+    sub_arcs: Vec<(u32, u32)>,
+    sub_phase: Vec<i32>,
+}
+
+fn prepare_path(
     sched: &OpenPitSchedule,
     arcs: &[(u32, u32)],
     phase: &[i32],
     fraction: &[f64],
     what: &str,
-    bench_lag: usize,
-) -> Result<DesignedPath> {
+) -> Result<PreparedPath> {
     let n = sched.num_blocks();
     if phase.len() != n || fraction.len() != n {
         return Err(invalid(format!(
@@ -133,40 +143,70 @@ fn designed_path(
         .map(|&(i, j)| (sub[i as usize], sub[j as usize]))
         .collect();
     let sub_phase: Vec<i32> = blocks.iter().map(|&b| phase[b as usize]).collect();
-    let panel_settings = inherited_settings(sched);
-    // Only the LP bound of the block schedule is reported, so skip its exact MIP.
+    Ok(PreparedPath {
+        blocks,
+        tonnes,
+        input,
+        sub_arcs,
+        sub_phase,
+    })
+}
+
+fn solve_design_lp(
+    sched: &OpenPitSchedule,
+    mut input: BlockInput,
+    sub_arcs: Vec<(u32, u32)>,
+    has_lower_bounds: bool,
+    panel_settings: &DbsSettings,
+) -> Result<Option<f64>> {
     let lp_settings = DbsSettings {
         engine: UnitSettings {
             exact_threshold: 0,
             ..panel_settings.engine.clone()
         },
-        ..panel_settings
+        ..panel_settings.clone()
     };
-    let v_lp_design = feasible_only(schedule_openpit_dbs(
-        input.clone(),
-        sub_arcs.clone(),
+    if !has_lower_bounds {
+        // Without positive lower capacity bounds, the all-unmined schedule is always feasible,
+        // so the BZ LP relaxation directly gives the exact `v_lp_design` without running
+        // TopoSort, local search, or window MIPs only to discard the integer schedule.
+        let prep = prepare(
+            &mut input,
+            sub_arcs,
+            &sched.horizon,
+            &sched.destinations,
+            &sched.capacities,
+        )?;
+        let earliest =
+            earliest_from_bench(&prep.bench, lp_settings.sinking_rate_benches_per_period)?;
+        let problem = Problem::new(
+            prep.graph,
+            prep.econ.value,
+            sched.horizon.economic_df.clone(),
+            prep.rows,
+            earliest,
+            prep.bench,
+        )?
+        .restrict_to_ultimate_pit()?
+        .with_extraction_rows(extraction_rows(&sched.capacities))?;
+        ensure_budget(
+            estimate_bytes(&problem, lp_settings.engine.alpha_points.len()),
+            lp_settings.engine.max_memory_bytes,
+            "the time-expanded schedule",
+        )?;
+        let te = TimeExpandedGraph::build(&problem)?;
+        let bz = solve_bz(&problem, &te, &lp_settings.engine.bz)?;
+        return Ok(Some(bz.lp_upper_bound));
+    }
+    Ok(feasible_only(schedule_openpit_dbs(
+        input,
+        sub_arcs,
         &sched.horizon,
         &sched.destinations,
         &sched.capacities,
         &lp_settings,
     ))?
-    .map(|s| s.lp_upper_bound);
-    let schedule = feasible_only(schedule_phase_benches(
-        input,
-        &sub_phase,
-        sub_arcs,
-        &sched.horizon,
-        &sched.destinations,
-        &sched.capacities,
-        bench_lag,
-        &panel_settings,
-    ))?;
-    Ok(DesignedPath {
-        blocks,
-        tonnes,
-        v_lp_design,
-        schedule,
-    })
+    .map(|s| s.lp_upper_bound))
 }
 
 /// Schedules designed schedule-driven phases and designed nested-shell phases as phase-bench
@@ -185,17 +225,173 @@ pub fn benchmark_designed_phases(
             "precedence arc ({i}, {j}) is outside [0, {n})"
         )));
     }
+    let sd = prepare_path(sched, arcs, design.0, design.1, "design")?;
+    let ns = prepare_path(sched, arcs, nested_shell.0, nested_shell.1, "nested_shell")?;
+    let panel_settings = inherited_settings(sched);
+    let has_lower_bounds = sched.capacities.iter().any(|c| {
+        c.lower
+            .as_ref()
+            .is_some_and(|lo| lo.iter().any(|v| v.is_some_and(|x| x > 0.0)))
+    });
+
+    let sd_lp_task = || {
+        solve_design_lp(
+            sched,
+            sd.input.clone(),
+            sd.sub_arcs.clone(),
+            has_lower_bounds,
+            &panel_settings,
+        )
+    };
+    let ns_lp_task = || {
+        solve_design_lp(
+            sched,
+            ns.input.clone(),
+            ns.sub_arcs.clone(),
+            has_lower_bounds,
+            &panel_settings,
+        )
+    };
+    let sd_sched_task = || {
+        feasible_only(schedule_phase_benches(
+            sd.input.clone(),
+            &sd.sub_phase,
+            sd.sub_arcs.clone(),
+            &sched.horizon,
+            &sched.destinations,
+            &sched.capacities,
+            bench_lag,
+            &panel_settings,
+        ))
+    };
+    let ns_sched_task = || {
+        feasible_only(schedule_phase_benches(
+            ns.input.clone(),
+            &ns.sub_phase,
+            ns.sub_arcs.clone(),
+            &sched.horizon,
+            &sched.destinations,
+            &sched.capacities,
+            bench_lag,
+            &panel_settings,
+        ))
+    };
+
+    let (sd_lp, sd_sched, ns_lp, ns_sched) = if sched.max_memory_bytes.is_none() {
+        let ((sd_lp, ns_lp), (sd_sched, ns_sched)) = rayon::join(
+            || rayon::join(sd_lp_task, ns_lp_task),
+            || rayon::join(sd_sched_task, ns_sched_task),
+        );
+        (sd_lp?, sd_sched?, ns_lp?, ns_sched?)
+    } else {
+        (
+            sd_lp_task()?,
+            sd_sched_task()?,
+            ns_lp_task()?,
+            ns_sched_task()?,
+        )
+    };
+
     Ok(PhaseBenchmark {
         v_lp: sched.lp_upper_bound,
-        schedule_driven: designed_path(sched, arcs, design.0, design.1, "design", bench_lag)?,
-        nested_shell: designed_path(
-            sched,
-            arcs,
-            nested_shell.0,
-            nested_shell.1,
-            "nested_shell",
-            bench_lag,
-        )?,
+        schedule_driven: DesignedPath {
+            blocks: sd.blocks,
+            tonnes: sd.tonnes,
+            v_lp_design: sd_lp,
+            schedule: sd_sched,
+        },
+        nested_shell: DesignedPath {
+            blocks: ns.blocks,
+            tonnes: ns.tonnes,
+            v_lp_design: ns_lp,
+            schedule: ns_sched,
+        },
         bench_lag,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use minescheduling_core::{CapacityLimit, DestinationKind, DestinationRule, Horizon};
+
+    use super::*;
+
+    #[test]
+    fn direct_bz_lp_design_bound_matches_dbs_schedule_lp_bound() {
+        let (nx, ny, nz) = (4usize, 3usize, 2usize);
+        let n = nx * ny * nz;
+        let mut coords = Vec::with_capacity(n);
+        let mut tonnes = Vec::with_capacity(n);
+        let mut cu = Vec::with_capacity(n);
+        let mut arcs = Vec::new();
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let i = ix + nx * (iy + ny * iz);
+                    coords.push([ix as f64 * 10.0, iy as f64 * 10.0, -(iz as f64) * 10.0]);
+                    tonnes.push(1000.0);
+                    cu.push(if (ix + iy + iz) % 2 == 0 { 1.4 } else { 0.1 });
+                    if iz > 0 {
+                        let above = ix + nx * (iy + ny * (iz - 1));
+                        arcs.push((i as u32, above as u32));
+                    }
+                }
+            }
+        }
+        let blocks = BlockInput {
+            coords,
+            tonnes,
+            attributes: BTreeMap::from([("cu".to_string(), cu)]),
+        };
+        let horizon = Horizon::new(vec![1.0; 3], 0.1, None, None).unwrap();
+        let dests = vec![
+            DestinationRule::new(
+                "mill".into(),
+                DestinationKind::Mill,
+                Some("cu".into()),
+                0.9,
+                50.0,
+                10.0,
+                2.0,
+            )
+            .unwrap(),
+            DestinationRule::new(
+                "waste".into(),
+                DestinationKind::Waste,
+                None,
+                0.0,
+                0.0,
+                0.0,
+                2.0,
+            )
+            .unwrap(),
+        ];
+        let caps = vec![
+            CapacityLimit::new(
+                "mining".into(),
+                "total_tonnes".into(),
+                vec![Some(9000.0); 3],
+                None,
+            )
+            .unwrap(),
+        ];
+        let dbs = schedule_openpit_dbs(
+            blocks,
+            arcs.clone(),
+            &horizon,
+            &dests,
+            &caps,
+            &DbsSettings::default(),
+        )
+        .unwrap();
+        let phase: Vec<i32> = (0..n).map(|i| if i % nx < 2 { 0 } else { 1 }).collect();
+        let frac = vec![1.0; n];
+        let bm =
+            benchmark_designed_phases(&dbs, &arcs, (&phase, &frac), (&phase, &frac), 1).unwrap();
+        assert_eq!(bm.schedule_driven.v_lp_design, Some(dbs.lp_upper_bound));
+        assert_eq!(bm.nested_shell.v_lp_design, Some(dbs.lp_upper_bound));
+        assert!(bm.schedule_driven.schedule.is_some());
+    }
 }

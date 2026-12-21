@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::NeumaierSum;
-use mineplanning_solver::{LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
+use mineplanning_solver::{Basis, LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
 use minescheduling_core::economics::{check_blocks, check_destinations};
 use minescheduling_core::error::{check_len, invalid};
 use minescheduling_core::memory::ensure_budget;
@@ -30,11 +30,12 @@ use minescheduling_core::{
     Problem, Result, SchedulingError, SideRow, UnitSettings, capacity_rows, evaluate_blocks,
     impl_json, schedule_units,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::blending::BlendingConstraint;
 use crate::dbs::{BlockInput, bench_ranks};
-use crate::restricted::{RestrictedMilp, solve_restricted};
+use crate::restricted::{RestrictedMilp, solve_restricted_owned};
 use crate::slp_mixing::{SlpSettings, mixing_pass};
 use crate::stockpile::{StockpileSpec, bin_edges, bin_of};
 
@@ -382,7 +383,7 @@ pub struct LpVars {
     pub y: Vec<usize>,
 }
 
-fn lp_budget(m: &Model, ext: &Extraction, max_memory_bytes: Option<u64>) -> Result<()> {
+fn lp_estimate_bytes(m: &Model, ext: &Extraction) -> u64 {
     let tt = m.tt as u64;
     let per_block = m.sinks() as u64
         * match ext {
@@ -396,8 +397,12 @@ fn lp_budget(m: &Model, ext: &Extraction, max_memory_bytes: Option<u64>) -> Resu
         Extraction::Free(a) => a.len() as u64 * tt,
     };
     let nnz = w * rows_per_w + arcs * 2 + m.n() as u64 * tt * 2;
+    nnz * 48 + (w + arcs) * 256
+}
+
+fn lp_budget(m: &Model, ext: &Extraction, max_memory_bytes: Option<u64>) -> Result<()> {
     ensure_budget(
-        nnz * 48 + (w + arcs) * 256,
+        lp_estimate_bytes(m, ext),
         max_memory_bytes,
         "the stockpile routing LP",
     )
@@ -413,33 +418,69 @@ pub fn build_lp(
 ) -> Result<(LpModel, LpVars)> {
     let (n, tt, nd, ns) = (m.n(), m.tt, m.nd(), m.sinks());
     let nq = m.attrs.len();
+    let sidx_len = m.piles.len() * m.jmax * tt;
     let mut lp = LpModel::new(Sense::Maximize);
     let mut w: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n];
-    let mut by_t: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); tt];
-    let mut y = Vec::new();
+    let need_by_t = m
+        .caps
+        .iter()
+        .any(|c| matches!(c.kind, CapKind::Total | CapKind::Metal(_)));
+    let mut by_t: Vec<Vec<(usize, usize, usize)>> = if need_by_t {
+        vec![Vec::new(); tt]
+    } else {
+        Vec::new()
+    };
+    let mut by_ts: Vec<Vec<(usize, usize)>> = vec![Vec::new(); tt * ns];
+    let mut inflow_by_sidx: Vec<Vec<(usize, usize)>> = vec![Vec::new(); sidx_len];
+    let mut y = Vec::with_capacity(if matches!(ext, Extraction::Free(_)) {
+        n * tt
+    } else {
+        0
+    });
     for i in 0..n {
-        let periods: Vec<usize> = match ext {
-            Extraction::Fixed(p) if p[i] >= 0 => vec![p[i] as usize],
-            Extraction::Fixed(_) => vec![],
-            Extraction::Free(_) => (0..tt).collect(),
+        let period_range = match ext {
+            Extraction::Fixed(p) if p[i] >= 0 => {
+                let t = p[i] as usize;
+                t..t + 1
+            }
+            Extraction::Fixed(_) => 0..0,
+            Extraction::Free(_) => 0..tt,
         };
-        for &t in &periods {
+        if !period_range.is_empty() {
+            w[i].reserve(period_range.len() * ns);
+        }
+        for t in period_range {
+            let ts_base = t * ns;
             for s in 0..ns {
-                if !m.allowed(i, s) {
-                    continue;
+                if s >= nd {
+                    let k = s - nd;
+                    let b = m.piles[k].bin_of[i];
+                    if b < 0 {
+                        continue;
+                    }
+                    let (mut lo, mut up) = (0.0, 1.0);
+                    if let Some(mx) = mix
+                        && m.tonnes[i] > 0.0
+                    {
+                        let w0 = mx.plan.route[i * ns + s];
+                        lo = (w0 - mx.trust / m.tonnes[i]).max(0.0);
+                        up = (w0 + mx.trust / m.tonnes[i]).min(1.0);
+                    }
+                    let col = lp.add_col(m.df[t] * m.sink_value(i, s), lo, up)?;
+                    w[i].push((s, t, col));
+                    if need_by_t {
+                        by_t[t].push((i, s, col));
+                    }
+                    by_ts[ts_base + s].push((i, col));
+                    inflow_by_sidx[m.sidx(k, b as usize, t)].push((i, col));
+                } else {
+                    let col = lp.add_col(m.df[t] * m.sink_value(i, s), 0.0, 1.0)?;
+                    w[i].push((s, t, col));
+                    if need_by_t {
+                        by_t[t].push((i, s, col));
+                    }
+                    by_ts[ts_base + s].push((i, col));
                 }
-                let (mut lo, mut up) = (0.0, 1.0);
-                if let Some(mx) = mix
-                    && s >= nd
-                    && m.tonnes[i] > 0.0
-                {
-                    let w0 = mx.plan.route[i * ns + s];
-                    lo = (w0 - mx.trust / m.tonnes[i]).max(0.0);
-                    up = (w0 + mx.trust / m.tonnes[i]).min(1.0);
-                }
-                let col = lp.add_col(m.df[t] * m.sink_value(i, s), lo, up)?;
-                w[i].push((s, t, col));
-                by_t[t].push((i, s, col));
             }
         }
         if let Extraction::Free(_) = ext {
@@ -450,12 +491,11 @@ pub fn build_lp(
     }
     let nr = m.piles.len() * m.jmax * nd * tt;
     let mut r: Vec<Option<usize>> = vec![None; nr];
-    let mut s_col: Vec<Option<usize>> = vec![None; m.piles.len() * m.jmax * tt];
+    let mut s_col: Vec<Option<usize>> = vec![None; sidx_len];
     // Mixing pass only: reclaimed attribute mass f per (ridx, q) and closing attribute mass C
     // per (sidx, q).
     let mut f_col: Vec<Option<usize>> = vec![None; if mix.is_some() { nr * nq } else { 0 }];
-    let mut c_col: Vec<Option<usize>> =
-        vec![None; if mix.is_some() { s_col.len() * nq } else { 0 }];
+    let mut c_col: Vec<Option<usize>> = vec![None; if mix.is_some() { sidx_len * nq } else { 0 }];
     for (k, pile) in m.piles.iter().enumerate() {
         for (j, bin) in pile.bins.iter().enumerate() {
             if bin.members.is_empty() {
@@ -525,49 +565,58 @@ pub fn build_lp(
                 ),
             }
         };
-    let reclaim_into = |d: usize, t: usize| -> Vec<(usize, usize, usize)> {
-        let mut out = Vec::new();
+    let fill_reclaim_into = |d: usize, t: usize, buf: &mut Vec<(usize, usize, usize)>| {
+        buf.clear();
         for (k, pile) in m.piles.iter().enumerate() {
             if pile.reclaim.contains(&d) {
                 for j in 0..pile.bins.len() {
-                    if r[m.ridx(k, j, d, t)].is_some() {
-                        out.push((k, j, r[m.ridx(k, j, d, t)].unwrap()));
+                    if let Some(rc) = r[m.ridx(k, j, d, t)] {
+                        buf.push((k, j, rc));
                     }
                 }
             }
         }
-        out
     };
+
+    let mut row_buf: Vec<(usize, f64)> = Vec::with_capacity(ns + 4);
+    let mut cap_row: Vec<(usize, f64)> = Vec::new();
+    let mut reclaim_buf: Vec<(usize, usize, usize)> = Vec::new();
 
     match ext {
         Extraction::Fixed(_) => {
             for cols in &w {
                 if !cols.is_empty() {
-                    let e: Vec<(usize, f64)> = cols.iter().map(|&(_, _, c)| (c, 1.0)).collect();
-                    lp.add_row(1.0, 1.0, &e)?;
+                    row_buf.clear();
+                    row_buf.extend(cols.iter().map(|&(_, _, c)| (c, 1.0)));
+                    lp.add_row(1.0, 1.0, &row_buf)?;
                 }
             }
         }
         Extraction::Free(arcs) => {
             for i in 0..n {
+                let wi = &w[i];
+                let mut pos = 0usize;
                 for t in 0..tt {
-                    let mut e = vec![(y[i * tt + t], 1.0)];
+                    row_buf.clear();
+                    row_buf.push((y[i * tt + t], 1.0));
                     if t > 0 {
-                        e.push((y[i * tt + t - 1], -1.0));
+                        row_buf.push((y[i * tt + t - 1], -1.0));
                     }
-                    e.extend(w[i].iter().filter(|c| c.1 == t).map(|&(_, _, c)| (c, -1.0)));
-                    lp.add_row(0.0, 0.0, &e)?;
+                    while pos < wi.len() && wi[pos].1 == t {
+                        row_buf.push((wi[pos].2, -1.0));
+                        pos += 1;
+                    }
+                    lp.add_row(0.0, 0.0, &row_buf)?;
                 }
             }
             for &(a, b) in arcs.iter() {
+                let a_off = a as usize * tt;
+                let b_off = b as usize * tt;
                 for t in 0..tt {
                     lp.add_row(
                         f64::NEG_INFINITY,
                         0.0,
-                        &[
-                            (y[a as usize * tt + t], 1.0),
-                            (y[b as usize * tt + t], -1.0),
-                        ],
+                        &[(y[a_off + t], 1.0), (y[b_off + t], -1.0)],
                     )?;
                 }
             }
@@ -576,7 +625,7 @@ pub fn build_lp(
 
     for (k, pile) in m.piles.iter().enumerate() {
         for t in 0..tt {
-            let mut cap_row = Vec::new();
+            cap_row.clear();
             for (j, bin) in pile.bins.iter().enumerate() {
                 if bin.members.is_empty() {
                     continue;
@@ -584,42 +633,34 @@ pub fn build_lp(
                 let si = m.sidx(k, j, t);
                 let sc = s_col[si].unwrap();
                 cap_row.push((sc, 1.0));
-                let inflow: Vec<(usize, usize)> = by_t[t]
-                    .iter()
-                    .filter(|&&(i, s, _)| s == nd + k && pile.bin_of[i] == j as i32)
-                    .map(|&(i, _, c)| (i, c))
-                    .collect();
-                let add_balance = |lp: &mut LpModel,
-                                   cur: usize,
-                                   prev: Option<usize>,
-                                   weight: &dyn Fn(usize) -> f64,
-                                   out_col: &dyn Fn(usize) -> usize|
-                 -> Result<()> {
-                    let mut e = vec![(cur, 1.0)];
-                    if let Some(p) = prev {
-                        e.push((p, -1.0));
-                    }
-                    e.extend(inflow.iter().map(|&(i, c)| (c, -weight(i))));
-                    e.extend(pile.reclaim.iter().map(|&d| (out_col(d), 1.0)));
-                    lp.add_row(0.0, 0.0, &e)?;
-                    Ok(())
-                };
-                add_balance(
-                    &mut lp,
-                    sc,
-                    (t > 0).then(|| s_col[si - 1].unwrap()),
-                    &|i| m.tonnes[i],
-                    &|d| r[m.ridx(k, j, d, t)].unwrap(),
-                )?;
+                let inflow = &inflow_by_sidx[si];
+                row_buf.clear();
+                row_buf.push((sc, 1.0));
+                if t > 0 {
+                    row_buf.push((s_col[si - 1].unwrap(), -1.0));
+                }
+                row_buf.extend(inflow.iter().map(|&(i, c)| (c, -m.tonnes[i])));
+                row_buf.extend(
+                    pile.reclaim
+                        .iter()
+                        .map(|&d| (r[m.ridx(k, j, d, t)].unwrap(), 1.0)),
+                );
+                lp.add_row(0.0, 0.0, &row_buf)?;
                 if let Some(mx) = mix {
                     for &q in &m.mix_attrs {
-                        add_balance(
-                            &mut lp,
-                            c_col[si * nq + q].unwrap(),
-                            (t > 0).then(|| c_col[(si - 1) * nq + q].unwrap()),
-                            &|i| m.tonnes[i] * m.attrs[q][i],
-                            &|d| f_col[m.ridx(k, j, d, t) * nq + q].unwrap(),
-                        )?;
+                        let attr_q = &m.attrs[q];
+                        row_buf.clear();
+                        row_buf.push((c_col[si * nq + q].unwrap(), 1.0));
+                        if t > 0 {
+                            row_buf.push((c_col[(si - 1) * nq + q].unwrap(), -1.0));
+                        }
+                        row_buf.extend(inflow.iter().map(|&(i, c)| (c, -m.tonnes[i] * attr_q[i])));
+                        row_buf.extend(
+                            pile.reclaim
+                                .iter()
+                                .map(|&d| (f_col[m.ridx(k, j, d, t) * nq + q].unwrap(), 1.0)),
+                        );
+                        lp.add_row(0.0, 0.0, &row_buf)?;
                         let (p0, g0) = (mx.pre_tonnes[si], mx.grade[si * nq + q]);
                         for &d in &pile.reclaim {
                             let ri = m.ridx(k, j, d, t);
@@ -631,17 +672,19 @@ pub fn build_lp(
                             // f - g0 r - (r0 / P0)(A - g0 P) = 0 with A = C[t-1] + inflow mass and
                             // P = s[t-1] + inflow tonnes.
                             let slope = mx.plan.reclaim[ri] / p0;
-                            let mut e = vec![(fc, 1.0), (rc, -g0)];
+                            row_buf.clear();
+                            row_buf.push((fc, 1.0));
+                            row_buf.push((rc, -g0));
                             if t > 0 {
-                                e.push((c_col[(si - 1) * nq + q].unwrap(), -slope));
-                                e.push((s_col[si - 1].unwrap(), slope * g0));
+                                row_buf.push((c_col[(si - 1) * nq + q].unwrap(), -slope));
+                                row_buf.push((s_col[si - 1].unwrap(), slope * g0));
                             }
-                            e.extend(
-                                inflow.iter().map(|&(i, c)| {
-                                    (c, -slope * m.tonnes[i] * (m.attrs[q][i] - g0))
-                                }),
+                            row_buf.extend(
+                                inflow
+                                    .iter()
+                                    .map(|&(i, c)| (c, -slope * m.tonnes[i] * (attr_q[i] - g0))),
                             );
-                            lp.add_row(0.0, 0.0, &e)?;
+                            lp.add_row(0.0, 0.0, &row_buf)?;
                         }
                     }
                 }
@@ -658,8 +701,10 @@ pub fn build_lp(
             if up == f64::INFINITY && lo <= 0.0 {
                 continue;
             }
+            let ts_base = t * ns;
             match cap.kind {
                 CapKind::Metal(q) => {
+                    let attr_q = &m.attrs[q];
                     for (side, lo, up) in [
                         (Side::High, f64::NEG_INFINITY, up),
                         (Side::Low, lo, f64::INFINITY),
@@ -669,34 +714,45 @@ pub fn build_lp(
                         {
                             continue;
                         }
-                        let mut e: Vec<(usize, f64)> = by_t[t]
-                            .iter()
-                            .filter(|&&(_, s, _)| s < nd && m.dests[s].kind.is_processing())
-                            .map(|&(i, _, c)| (c, m.tonnes[i] * m.attrs[q][i]))
-                            .collect();
-                        for d in (0..nd).filter(|&d| m.dests[d].kind.is_processing()) {
-                            for (k, j, _) in reclaim_into(d, t) {
-                                e.push(attr_terms(k, j, d, t, q, side));
+                        row_buf.clear();
+                        for &(i, s, c) in &by_t[t] {
+                            if s < nd && m.dests[s].kind.is_processing() {
+                                row_buf.push((c, m.tonnes[i] * attr_q[i]));
                             }
                         }
-                        lp.add_row(lo, up, &e)?;
+                        for d in 0..nd {
+                            if m.dests[d].kind.is_processing() {
+                                fill_reclaim_into(d, t, &mut reclaim_buf);
+                                for &(k, j, _) in &reclaim_buf {
+                                    row_buf.push(attr_terms(k, j, d, t, q, side));
+                                }
+                            }
+                        }
+                        lp.add_row(lo, up, &row_buf)?;
                     }
                 }
-                CapKind::Total | CapKind::Pile(_) | CapKind::Dest(_) => {
-                    let mut e: Vec<(usize, f64)> = by_t[t]
-                        .iter()
-                        .filter(|&&(_, s, _)| match cap.kind {
-                            CapKind::Total => true,
-                            CapKind::Pile(k) => s == nd + k,
-                            CapKind::Dest(d) => s == d,
-                            CapKind::Metal(_) => unreachable!(),
-                        })
-                        .map(|&(i, _, c)| (c, m.tonnes[i]))
-                        .collect();
-                    if let CapKind::Dest(d) = cap.kind {
-                        e.extend(reclaim_into(d, t).into_iter().map(|(_, _, c)| (c, 1.0)));
+                CapKind::Total => {
+                    row_buf.clear();
+                    for &(i, _, c) in &by_t[t] {
+                        row_buf.push((c, m.tonnes[i]));
                     }
-                    lp.add_row(lo, up, &e)?;
+                    lp.add_row(lo, up, &row_buf)?;
+                }
+                CapKind::Pile(k) => {
+                    row_buf.clear();
+                    for &(i, c) in &by_ts[ts_base + nd + k] {
+                        row_buf.push((c, m.tonnes[i]));
+                    }
+                    lp.add_row(lo, up, &row_buf)?;
+                }
+                CapKind::Dest(d) => {
+                    row_buf.clear();
+                    for &(i, c) in &by_ts[ts_base + d] {
+                        row_buf.push((c, m.tonnes[i]));
+                    }
+                    fill_reclaim_into(d, t, &mut reclaim_buf);
+                    row_buf.extend(reclaim_buf.iter().map(|&(_, _, c)| (c, 1.0)));
+                    lp.add_row(lo, up, &row_buf)?;
                 }
             }
         }
@@ -704,42 +760,47 @@ pub fn build_lp(
 
     for (b, bl) in m.blends.iter().enumerate() {
         let (d, q) = (bl.dest, bl.q);
+        let attr_q = &m.attrs[q];
         for t in 0..tt {
+            let bucket = &by_ts[t * ns + d];
             for (side_idx, bound) in [bl.lower[t], bl.upper[t]].into_iter().enumerate() {
                 let Some(g) = bound else { continue };
                 // Upper: sum M (g_i - G) w + sum (q-mass - G r) <= 0; lower: the negation.
                 let sign = if side_idx == 1 { 1.0 } else { -1.0 };
                 let side = if side_idx == 1 { Side::High } else { Side::Low };
-                let mut e: Vec<(usize, f64)> = by_t[t]
-                    .iter()
-                    .filter(|&&(_, s, _)| s == d)
-                    .map(|&(i, _, c)| (c, sign * m.tonnes[i] * (m.attrs[q][i] - g)))
-                    .collect();
-                for (k, j, rc) in reclaim_into(d, t) {
+                row_buf.clear();
+                for &(i, c) in bucket {
+                    row_buf.push((c, sign * m.tonnes[i] * (attr_q[i] - g)));
+                }
+                fill_reclaim_into(d, t, &mut reclaim_buf);
+                for &(k, j, rc) in &reclaim_buf {
                     let (col, coef) = attr_terms(k, j, d, t, q, side);
-                    e.push((col, sign * coef));
-                    e.push((rc, -sign * g));
+                    row_buf.push((col, sign * coef));
+                    row_buf.push((rc, -sign * g));
                 }
                 if let Some(ec) = e_col[b * tt + t][side_idx] {
-                    e.push((ec, -1.0));
+                    row_buf.push((ec, -1.0));
                 }
-                lp.add_row(f64::NEG_INFINITY, 0.0, &e)?;
+                lp.add_row(f64::NEG_INFINITY, 0.0, &row_buf)?;
             }
         }
     }
     Ok((lp, LpVars { w, r, y }))
 }
 
-/// Optimal `x` and objective, or `InfeasibleSchedule`.
-pub fn solve_lp(lp: &LpModel) -> Result<(Vec<f64>, f64)> {
-    let solver = SimplexSolver::new(LpSettings {
+pub(crate) fn routing_lp_solver() -> SimplexSolver {
+    SimplexSolver::new(LpSettings {
         primal_tol: 1e-9,
         dual_tol: 1e-9,
         ..LpSettings::default()
-    });
-    let sol = solver.solve(lp)?;
+    })
+}
+
+fn interpret_lp_solution(
+    sol: mineplanning_solver::LpSolution,
+) -> Result<(Vec<f64>, f64, Option<Basis>)> {
     match sol.status {
-        LpStatus::Optimal => Ok((sol.x, sol.objective)),
+        LpStatus::Optimal => Ok((sol.x, sol.objective, sol.basis)),
         LpStatus::Infeasible => Err(SchedulingError::InfeasibleSchedule {
             period: 0,
             row: "the capacity, stockpile, and blending rows of the routing LP".into(),
@@ -752,6 +813,31 @@ pub fn solve_lp(lp: &LpModel) -> Result<(Vec<f64>, f64)> {
     }
 }
 
+pub(crate) fn solve_lp_with_basis(lp: &LpModel) -> Result<(Vec<f64>, f64, Option<Basis>)> {
+    let solver = routing_lp_solver();
+    interpret_lp_solution(solver.solve(lp)?)
+}
+
+pub(crate) fn solve_lp_warm(
+    lp: &LpModel,
+    basis: Option<&Basis>,
+) -> Result<(Vec<f64>, f64, Option<Basis>)> {
+    let solver = routing_lp_solver();
+    if let Some(b) = basis
+        && let Ok(sol) = solver.solve_warm(lp, b)
+        && sol.status == LpStatus::Optimal
+    {
+        return Ok((sol.x, sol.objective, sol.basis));
+    }
+    interpret_lp_solution(solver.solve(lp)?)
+}
+
+/// Optimal `x` and objective, or `InfeasibleSchedule`.
+pub fn solve_lp(lp: &LpModel) -> Result<(Vec<f64>, f64)> {
+    let (x, obj, _) = solve_lp_with_basis(lp)?;
+    Ok((x, obj))
+}
+
 /// A routing plan: each block's period and sink fractions, and the reclaim tonnes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
@@ -762,9 +848,7 @@ pub struct Plan {
     pub reclaim: Vec<f64>,
 }
 
-/// The plan of a fixed-extraction LP solution, with fractions summing to 1 and reclaim
-/// scaled down where solver tolerance overdraws a bin.
-pub fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
+fn raw_plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
     let ns = m.sinks();
     let mut route = vec![0.0; m.n() * ns];
     for (i, cols) in vars.w.iter().enumerate() {
@@ -775,8 +859,9 @@ pub fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
             sum += v;
         }
         if sum > 0.0 {
-            for s in 0..ns {
-                route[i * ns + s] /= sum;
+            let row = &mut route[i * ns..(i + 1) * ns];
+            for v in row {
+                *v /= sum;
             }
         }
     }
@@ -785,13 +870,34 @@ pub fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
         .iter()
         .map(|c| c.map_or(0.0, |c| x[c].max(0.0)))
         .collect();
-    let mut plan = Plan {
+    Plan {
         period: period.to_vec(),
         route,
         reclaim,
-    };
-    settle(m, &mut plan);
+    }
+}
+
+/// The plan of a fixed-extraction LP solution, with fractions summing to 1 and reclaim
+/// scaled down where solver tolerance overdraws a bin.
+pub fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
+    let mut plan = raw_plan_from(m, period, vars, x);
+    let (inflow, _) = inflows(m, &plan);
+    settle_with_inflow(m, &mut plan, &inflow);
     plan
+}
+
+/// Fuses `plan_from` (`settle`) and `evaluate` so `inflows()` is computed only once.
+pub(crate) fn plan_and_evaluate(
+    m: &Model,
+    period: &[i32],
+    vars: &LpVars,
+    x: &[f64],
+) -> (Plan, Evaluation) {
+    let mut plan = raw_plan_from(m, period, vars, x);
+    let (inflow, in_mass) = inflows(m, &plan);
+    settle_with_inflow(m, &mut plan, &inflow);
+    let ev = evaluate_with_inflows(m, &plan, inflow, in_mass);
+    (plan, ev)
 }
 
 /// Bin inflow tonnes and attribute masses of a plan, indexed `sidx` and `sidx * Q + q`.
@@ -821,8 +927,7 @@ pub fn inflows(m: &Model, plan: &Plan) -> (Vec<f64>, Vec<f64>) {
     )
 }
 
-fn settle(m: &Model, plan: &mut Plan) {
-    let (inflow, _) = inflows(m, plan);
+fn settle_with_inflow(m: &Model, plan: &mut Plan, inflow: &[f64]) {
     for (k, pile) in m.piles.iter().enumerate() {
         for j in 0..pile.bins.len() {
             let mut closing = 0.0;
@@ -870,8 +975,17 @@ pub struct Evaluation {
 }
 
 pub fn evaluate(m: &Model, plan: &Plan) -> Evaluation {
-    let (tt, nd, ns, nq) = (m.tt, m.nd(), m.sinks(), m.attrs.len());
     let (inflow, in_mass) = inflows(m, plan);
+    evaluate_with_inflows(m, plan, inflow, in_mass)
+}
+
+fn evaluate_with_inflows(
+    m: &Model,
+    plan: &Plan,
+    inflow: Vec<f64>,
+    in_mass: Vec<f64>,
+) -> Evaluation {
+    let (tt, nd, ns, nq) = (m.tt, m.nd(), m.sinks(), m.attrs.len());
     let len = inflow.len();
     let mut closing = vec![0.0; len];
     let mut pre = vec![0.0; len];
@@ -1159,58 +1273,75 @@ impl StockpileSchedule {
             let want = if self.period[i] >= 0 { 1.0 } else { 0.0 };
             see((sum - want).abs())?;
         }
-        for k in 0..nk {
-            for j in 0..jj {
-                let mut bin_tonnes = 0.0;
-                let mut tons = vec![0.0; tt];
-                let mut mass = vec![vec![0.0; nq]; tt];
+        if nk > 0 && jj > 0 {
+            let mut bin_tonnes = vec![0.0; nk * jj];
+            let mut tons = vec![0.0; nk * jj * tt];
+            let mut mass = vec![0.0; nk * jj * tt * nq];
+            for k in 0..nk {
+                let k_off = k * n;
+                let kj_base = k * jj;
                 for i in 0..n {
-                    if self.bin_of[k * n + i] == j as i32 {
-                        bin_tonnes += self.tonnes[i];
-                        if self.period[i] >= 0 {
+                    let b = self.bin_of[k_off + i];
+                    if b >= 0 {
+                        let kj = kj_base + b as usize;
+                        bin_tonnes[kj] += self.tonnes[i];
+                        let p = self.period[i];
+                        if p >= 0 {
                             let f = self.routing[i * ns + nd + k] * self.tonnes[i];
-                            tons[self.period[i] as usize] += f;
+                            let si = kj * tt + p as usize;
+                            tons[si] += f;
+                            let m_off = si * nq;
                             for q in 0..nq {
-                                if !attrs[q][i].is_finite() {
+                                let g = attrs[q][i];
+                                if !g.is_finite() {
                                     return Err(fail(format!(
                                         "non-finite attribute {q} on block {i}"
                                     )));
                                 }
-                                mass[self.period[i] as usize][q] += f * attrs[q][i];
+                                mass[m_off + q] += f * g;
                             }
                         }
                     }
                 }
-                let (mut close, mut close_mass) = (0.0, vec![0.0; nq]);
-                for t in 0..tt {
-                    let si = (k * jj + j) * tt + t;
-                    let mut out = 0.0;
-                    for d in 0..nd {
-                        let r = self.bin_reclaim_tonnes[((k * jj + j) * nd + d) * tt + t];
-                        see((-r).max(0.0) / scale)?;
-                        out += r;
-                    }
-                    see((tons[t] - self.bin_inflow_tonnes[si]).abs() / scale)?;
-                    let expect = close + tons[t] - out;
-                    see((expect - self.bin_closing_tonnes[si]).abs() / scale)?;
-                    see((-expect).max(0.0) / scale)?;
-                    see((-self.bin_closing_tonnes[si]).max(0.0) / scale)?;
-                    if bin_tonnes > 0.0 {
-                        for q in 0..nq {
-                            let g = self.mixed_grade[si * nq + q];
-                            if !g.is_finite() {
-                                return Err(fail(format!(
-                                    "non-finite mixed_grade at pile {k}, bin {j}, period {t}, attr {q}"
-                                )));
-                            }
-                            let m = close_mass[q] + mass[t][q] - g * out;
-                            let mscale = (close_mass[q] + mass[t][q]).abs().max(1.0);
-                            see((-m).max(0.0) / mscale)?;
-                            see((m - g * self.bin_closing_tonnes[si]).abs() / mscale)?;
-                            close_mass[q] = m;
+            }
+            let mut close_mass = vec![0.0; nq];
+            for k in 0..nk {
+                for j in 0..jj {
+                    let kj = k * jj + j;
+                    let has_bin_tonnes = bin_tonnes[kj] > 0.0;
+                    let mut close = 0.0;
+                    close_mass.fill(0.0);
+                    for t in 0..tt {
+                        let si = kj * tt + t;
+                        let mut out = 0.0;
+                        for d in 0..nd {
+                            let r = self.bin_reclaim_tonnes[(kj * nd + d) * tt + t];
+                            see((-r).max(0.0) / scale)?;
+                            out += r;
                         }
+                        see((tons[si] - self.bin_inflow_tonnes[si]).abs() / scale)?;
+                        let expect = close + tons[si] - out;
+                        see((expect - self.bin_closing_tonnes[si]).abs() / scale)?;
+                        see((-expect).max(0.0) / scale)?;
+                        see((-self.bin_closing_tonnes[si]).max(0.0) / scale)?;
+                        if has_bin_tonnes {
+                            let m_off = si * nq;
+                            for q in 0..nq {
+                                let g = self.mixed_grade[m_off + q];
+                                if !g.is_finite() {
+                                    return Err(fail(format!(
+                                        "non-finite mixed_grade at pile {k}, bin {j}, period {t}, attr {q}"
+                                    )));
+                                }
+                                let m_val = close_mass[q] + mass[m_off + q] - g * out;
+                                let mscale = (close_mass[q] + mass[m_off + q]).abs().max(1.0);
+                                see((-m_val).max(0.0) / mscale)?;
+                                see((m_val - g * self.bin_closing_tonnes[si]).abs() / mscale)?;
+                                close_mass[q] = m_val;
+                            }
+                        }
+                        close = self.bin_closing_tonnes[si];
                     }
-                    close = self.bin_closing_tonnes[si];
                 }
             }
         }
@@ -1410,9 +1541,9 @@ pub fn schedule_openpit_stockpiles_blending(
             let mut y: Vec<f64> = vars.y.iter().map(|&c| x[c]).collect();
             clean_fractions(&problem, &mut y);
             if let Some(mode) = settings.restricted_milp {
-                let out = solve_restricted(
+                let out = solve_restricted_owned(
                     &m,
-                    &lp,
+                    lp,
                     &vars,
                     &x,
                     &y,
@@ -1465,25 +1596,61 @@ pub fn schedule_openpit_stockpiles_blending(
         }
     }
 
-    let mut best: Option<(Plan, Evaluation, Option<f64>, Option<usize>)> = None;
+    if !candidates.is_empty() {
+        lp_budget(
+            &m,
+            &Extraction::Fixed(&candidates[0].0),
+            settings.engine.max_memory_bytes,
+        )?;
+    }
+    let per_cand_bytes = lp_estimate_bytes(&m, &Extraction::Fixed(&[])).max(1);
+    let max_threads = rayon::current_num_threads().max(1);
+    let max_conc = match settings.engine.max_memory_bytes {
+        Some(budget) => (budget / per_cand_bytes).clamp(1, max_threads as u64) as usize,
+        None => max_threads,
+    };
+
+    type CandEval = Result<(Plan, Evaluation, Option<f64>, Option<usize>, Option<Basis>)>;
+    let eval_cand =
+        |(period, alpha, variant): &(Vec<i32>, Option<f64>, Option<usize>)| -> CandEval {
+            let ext = Extraction::Fixed(period);
+            let (lp, vars) = build_lp(&m, &ext, Edges::Conservative, None)?;
+            let (x, _, basis) = solve_lp_with_basis(&lp)?;
+            let (plan, ev) = plan_and_evaluate(&m, period, &vars, &x);
+            Ok((plan, ev, *alpha, *variant, basis))
+        };
+
+    let mut best: Option<(Plan, Evaluation, Option<f64>, Option<usize>, Option<Basis>)> = None;
     let mut last_err = None;
-    for (period, alpha, variant) in candidates.drain(..) {
-        let ext = Extraction::Fixed(&period);
-        lp_budget(&m, &ext, settings.engine.max_memory_bytes)?;
-        let (lp, vars) = build_lp(&m, &ext, Edges::Conservative, None)?;
-        match solve_lp(&lp) {
-            Ok((x, _)) => {
-                let plan = plan_from(&m, &period, &vars, &x);
-                let ev = evaluate(&m, &plan);
-                if best.as_ref().is_none_or(|b| ev.v_bin > b.1.v_bin) {
-                    best = Some((plan, ev, alpha, variant));
+    if candidates.len() > 1 && max_conc > 1 {
+        for chunk in candidates.chunks(max_conc) {
+            let results: Vec<CandEval> = chunk.par_iter().map(eval_cand).collect();
+            for res in results {
+                match res {
+                    Ok((plan, ev, alpha, variant, basis)) => {
+                        if best.as_ref().is_none_or(|b| ev.v_bin > b.1.v_bin) {
+                            best = Some((plan, ev, alpha, variant, basis));
+                        }
+                    }
+                    Err(e @ SchedulingError::InfeasibleSchedule { .. }) => last_err = Some(e),
+                    Err(e) => return Err(e),
                 }
             }
-            Err(e @ SchedulingError::InfeasibleSchedule { .. }) => last_err = Some(e),
-            Err(e) => return Err(e),
+        }
+    } else {
+        for cand in &candidates {
+            match eval_cand(cand) {
+                Ok((plan, ev, alpha, variant, basis)) => {
+                    if best.as_ref().is_none_or(|b| ev.v_bin > b.1.v_bin) {
+                        best = Some((plan, ev, alpha, variant, basis));
+                    }
+                }
+                Err(e @ SchedulingError::InfeasibleSchedule { .. }) => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
         }
     }
-    let Some((plan0, ev0, alpha, variant)) = best else {
+    let Some((plan0, ev0, alpha, variant, plan0_basis)) = best else {
         return Err(last_err.expect("at least one candidate ran"));
     };
     let milp = settings
@@ -1502,7 +1669,7 @@ pub fn schedule_openpit_stockpiles_blending(
         Edges::Optimistic,
         None,
     )?;
-    let v_mix_upper_bound = solve_lp(&lp)?.1;
+    let v_mix_upper_bound = solve_lp_warm(&lp, plan0_basis.as_ref())?.1;
 
     let (plan, ev, v_mix, iters, accepted) = if settings.run_mixing_pass {
         let (p, e, it, acc) = mixing_pass(&m, &plan0, &ev0, &settings.slp)?;

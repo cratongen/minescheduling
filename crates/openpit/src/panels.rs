@@ -89,63 +89,162 @@ fn schedule_panels(
     let prep = prepare(&mut blocks, arcs, horizon, dests, caps)?;
     let tt = horizon.num_periods();
 
-    let mut panel_of_key: BTreeMap<(i32, i64), u32> = BTreeMap::new();
+    let mut max_phase = -1i32;
+    let mut max_bench = -1i64;
     for i in 0..n {
         if phase_id[i] >= 0 {
-            panel_of_key.insert((phase_id[i], prep.bench[i]), 0);
+            max_phase = max_phase.max(phase_id[i]);
+            max_bench = max_bench.max(prep.bench[i]);
         }
     }
-    if panel_of_key.is_empty() {
+    if max_phase < 0 {
         return Err(invalid("phase_id puts no block in a phase"));
     }
-    let keys: Vec<(i32, i64)> = panel_of_key.keys().copied().collect();
-    for (id, key) in keys.iter().enumerate() {
-        panel_of_key.insert(*key, id as u32);
-    }
-    let np = keys.len();
-    let panel: Vec<u32> = (0..n)
-        .map(|i| {
+    let num_phases_span = (max_phase as usize) + 1;
+    let num_benches = (max_bench as usize) + 1;
+    let dense_limit = (16usize.saturating_mul(n.max(1024))).min(4_194_304);
+    let (keys, panel): (Vec<(i32, i64)>, Vec<u32>) = if let Some(grid_len) =
+        num_phases_span.checked_mul(num_benches)
+        && grid_len <= dense_limit
+    {
+        let mut grid = vec![u32::MAX; grid_len];
+        for i in 0..n {
+            let ph = phase_id[i];
+            if ph >= 0 {
+                grid[ph as usize * num_benches + prep.bench[i] as usize] = 1;
+            }
+        }
+        let mut keys = Vec::new();
+        for ph in 0..num_phases_span {
+            let row_off = ph * num_benches;
+            for b in 0..num_benches {
+                if grid[row_off + b] != u32::MAX {
+                    grid[row_off + b] = keys.len() as u32;
+                    keys.push((ph as i32, b as i64));
+                }
+            }
+        }
+        let panel: Vec<u32> = (0..n)
+            .map(|i| {
+                let ph = phase_id[i];
+                if ph >= 0 {
+                    grid[ph as usize * num_benches + prep.bench[i] as usize]
+                } else {
+                    u32::MAX
+                }
+            })
+            .collect();
+        (keys, panel)
+    } else {
+        let mut panel_of_key: BTreeMap<(i32, i64), u32> = BTreeMap::new();
+        for i in 0..n {
             if phase_id[i] >= 0 {
-                panel_of_key[&(phase_id[i], prep.bench[i])]
-            } else {
-                u32::MAX
+                panel_of_key.insert((phase_id[i], prep.bench[i]), 0);
             }
-        })
-        .collect();
+        }
+        let keys: Vec<(i32, i64)> = panel_of_key.keys().copied().collect();
+        for (id, key) in keys.iter().enumerate() {
+            panel_of_key.insert(*key, id as u32);
+        }
+        let panel: Vec<u32> = (0..n)
+            .map(|i| {
+                if phase_id[i] >= 0 {
+                    panel_of_key[&(phase_id[i], prep.bench[i])]
+                } else {
+                    u32::MAX
+                }
+            })
+            .collect();
+        (keys, panel)
+    };
+    let np = keys.len();
 
-    let mut arcs = Vec::new();
-    for i in 0..n {
-        if panel[i] == u32::MAX {
-            continue;
+    // Group active blocks by panel (CSR) and deduplicate inter-panel arcs via generation stamp.
+    let mut p_off = vec![0usize; np + 1];
+    for &p in &panel {
+        if p != u32::MAX {
+            p_off[p as usize + 1] += 1;
         }
-        for &j in prep.graph.predecessors(i as u32) {
-            let j = j as usize;
-            if panel[j] == u32::MAX {
-                return Err(invalid(format!(
-                    "block {i} in phase {} needs block {j}, which is outside every phase",
-                    phase_id[i]
-                )));
-            }
-            if panel[i] != panel[j] {
-                arcs.push((panel[i], panel[j]));
-            } else if let Some(seq) = bin_sequence
-                && seq[i] < seq[j]
-            {
-                return Err(invalid(format!(
-                    "bin_sequence puts block {i} before block {j} of the same panel, which it needs"
-                )));
+    }
+    for p in 0..np {
+        p_off[p + 1] += p_off[p];
+    }
+    let mut p_cur = p_off[..np].to_vec();
+    let mut p_blocks = vec![0u32; p_off[np]];
+    for (i, &p) in panel.iter().enumerate() {
+        if p != u32::MAX {
+            let pos = p_cur[p as usize];
+            p_blocks[pos] = i as u32;
+            p_cur[p as usize] = pos + 1;
+        }
+    }
+
+    // Group `keys` (already sorted by `(phase, bench)`) into contiguous per-phase ranges for
+    // O(log B) binary-search `bench_lag` lookup.
+    let mut phase_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < np {
+        let ph = keys[idx].0;
+        let start = idx;
+        idx += 1;
+        while idx < np && keys[idx].0 == ph {
+            idx += 1;
+        }
+        phase_ranges.push((start, idx));
+    }
+    let mut lead_of_panel = vec![u32::MAX; np];
+    for w in phase_ranges.windows(2) {
+        let (prev_start, prev_end) = w[0];
+        let (cur_start, cur_end) = w[1];
+        let prev_slice = &keys[prev_start..prev_end];
+        for id in cur_start..cur_end {
+            let target = keys[id].1.saturating_add(bench_lag as i64);
+            let pp = prev_slice.partition_point(|&(_, pb)| pb <= target);
+            if pp > 0 {
+                lead_of_panel[id] = (prev_start + pp - 1) as u32;
             }
         }
     }
-    let mut benches: BTreeMap<i32, Vec<i64>> = BTreeMap::new();
-    for &(ph, b) in &keys {
-        benches.entry(ph).or_default().push(b);
-    }
-    for (id, &(ph, b)) in keys.iter().enumerate() {
-        if let Some((&prev_phase, prev)) = benches.range(..ph).next_back()
-            && let Some(&lead) = prev.iter().rev().find(|&&pb| pb <= b + bench_lag as i64)
-        {
-            arcs.push((id as u32, panel_of_key[&(prev_phase, lead)]));
+
+    let mut seen = vec![0u32; np];
+    let mut stamp = 0u32;
+    let mut arcs = Vec::with_capacity(np * 4);
+    for p in 0..np {
+        if stamp == u32::MAX {
+            seen.fill(0);
+            stamp = 0;
+        }
+        stamp += 1;
+        let p_u32 = p as u32;
+        for &i_u32 in &p_blocks[p_off[p]..p_off[p + 1]] {
+            let i = i_u32 as usize;
+            for &j_u32 in prep.graph.predecessors(i_u32) {
+                let j = j_u32 as usize;
+                let pj = panel[j];
+                if pj == u32::MAX {
+                    return Err(invalid(format!(
+                        "block {i} in phase {} needs block {j}, which is outside every phase",
+                        phase_id[i]
+                    )));
+                }
+                if pj != p_u32 {
+                    if seen[pj as usize] != stamp {
+                        seen[pj as usize] = stamp;
+                        arcs.push((p_u32, pj));
+                    }
+                } else if let Some(seq) = bin_sequence
+                    && seq[i] < seq[j]
+                {
+                    return Err(invalid(format!(
+                        "bin_sequence puts block {i} before block {j} of the same panel, which it needs"
+                    )));
+                }
+            }
+        }
+        let lead = lead_of_panel[p];
+        if lead != u32::MAX && seen[lead as usize] != stamp {
+            seen[lead as usize] = stamp;
+            arcs.push((p_u32, lead));
         }
     }
     let graph = PrecedenceGraph::from_arcs(np as u32, arcs).map_err(|e| match e {
@@ -215,7 +314,7 @@ fn schedule_panels(
 
     let (period, lp, tbar) = expand_schedule(&unit, &unit_of, tt);
     assemble(
-        blocks, horizon, dests, &prep.econ, period, lp, tbar, &unit, caps, settings,
+        blocks, horizon, dests, prep.econ, period, lp, tbar, unit, caps, settings,
     )
 }
 

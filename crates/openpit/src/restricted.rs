@@ -74,9 +74,37 @@ pub struct Restricted {
 /// extraction and its optimum, `y` its cumulative fractions after projection (`i * T + t`),
 /// and `econ` the best destination of each block. Without `node_limit` the search gets the
 /// nodes the work budget of the exact MIP buys (`search::affordable_nodes`), 200 at least.
+#[allow(clippy::too_many_arguments)]
 pub fn solve_restricted(
     m: &Model,
     lp: &LpModel,
+    vars: &LpVars,
+    x: &[f64],
+    y: &[f64],
+    econ: &BlockEconomics,
+    mode: RestrictedMilp,
+    node_limit: Option<u64>,
+    seed: u64,
+    max_memory_bytes: Option<u64>,
+) -> Result<Restricted> {
+    solve_restricted_owned(
+        m,
+        lp.clone(),
+        vars,
+        x,
+        y,
+        econ,
+        mode,
+        node_limit,
+        seed,
+        max_memory_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_restricted_owned(
+    m: &Model,
+    lp: LpModel,
     vars: &LpVars,
     x: &[f64],
     y: &[f64],
@@ -98,7 +126,14 @@ pub fn solve_restricted(
     for &c in &vars.y {
         integer[c] = true;
     }
-    let mut mip = MipModel::from_lp(lp.clone(), integer)?;
+    let mut mip = MipModel::from_lp(lp, integer)?;
+    let mut split = vec![0.0; ns];
+    let mut at_split = Vec::with_capacity(tt);
+    let diverts = |s: usize| match mode {
+        RestrictedMilp::WasteDest => s < nd && !m.dests[s].kind.is_processing(),
+        RestrictedMilp::StockpileDest => s >= nd,
+        _ => false,
+    };
     for i in 0..n {
         if mode == RestrictedMilp::TimeWindow {
             let share = &y[i * tt..(i + 1) * tt];
@@ -116,35 +151,57 @@ pub fn solve_restricted(
                     mip.set_col_bounds(vars.y[i * tt + t], 1.0, 1.0)?;
                 }
             }
+            for &(_, t, c) in &vars.w[i] {
+                if t < start || t > finish {
+                    mip.set_col_bounds(c, 0.0, 0.0)?;
+                }
+            }
             continue;
         }
-        let mut split = vec![0.0; ns];
+        split.fill(0.0);
         for &(s, _, c) in &vars.w[i] {
             split[s] += x[c].max(0.0);
         }
         let mined: f64 = split.iter().sum();
+        let mut nonzero_sinks = 0usize;
+        let mut single_sink = 0usize;
         if mined > SHARE_TOL {
-            for v in &mut split {
-                *v = if *v > 1e-9 * mined { *v } else { 0.0 };
+            let mut kept = 0.0;
+            for (s, v) in split.iter_mut().enumerate() {
+                if *v > 1e-9 * mined {
+                    kept += *v;
+                    nonzero_sinks += 1;
+                    single_sink = s;
+                } else {
+                    *v = 0.0;
+                }
             }
-            let kept: f64 = split.iter().sum();
             for v in &mut split {
                 *v /= kept;
             }
         } else {
             split.fill(0.0);
-            split[econ.destination[i] as usize] = 1.0;
+            let d = econ.destination[i] as usize;
+            split[d] = 1.0;
+            nonzero_sinks = 1;
+            single_sink = d;
         }
-        let diverts = |s: usize| match mode {
-            RestrictedMilp::WasteDest => s < nd && !m.dests[s].kind.is_processing(),
-            RestrictedMilp::StockpileDest => s >= nd,
-            _ => false,
-        };
+        if nonzero_sinks <= 1 {
+            // Single nonzero sink s*: at_split[t] would appear in at most one row per period
+            // (w[i, s*, t] == at_split[t] or >= at_split[t]), which is always redundant.
+            for &(s, _, c) in &vars.w[i] {
+                if s != single_sink && !diverts(s) {
+                    mip.set_col_bounds(c, 0.0, 0.0)?;
+                }
+            }
+            continue;
+        }
         // w[i, s, t] = split[s] * a[i, t] + d[i, s, t]: a[i, t] is the part of the block mined
         // in t at the LP split, and d >= 0 what a diverting sink takes above its share.
-        let at_split: Vec<usize> = (0..tt)
-            .map(|_| mip.add_col(0.0, 0.0, 1.0, false))
-            .collect::<std::result::Result<_, _>>()?;
+        at_split.clear();
+        for _ in 0..tt {
+            at_split.push(mip.add_col(0.0, 0.0, 1.0, false)?);
+        }
         for &(s, t, c) in &vars.w[i] {
             let upper = if diverts(s) { f64::INFINITY } else { 0.0 };
             if split[s] > 0.0 {

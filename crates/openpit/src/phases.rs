@@ -7,6 +7,7 @@ use minescheduling_core::error::{check_all_finite, check_all_nonneg, check_len, 
 use minescheduling_core::search::mip_settings;
 use minescheduling_core::toposort::expected_extraction_time;
 use minescheduling_core::{PrecedenceGraph, Result, SchedulingError, impl_json, topo_order};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::dbs::{BlockInput, OpenPitSchedule, feasible_only, inherited_settings};
@@ -125,7 +126,7 @@ fn expand_segments(n: usize, ends: &[usize]) -> Vec<usize> {
 
 /// Exact partition of sorted values into `k` contiguous segments minimizing the weighted
 /// within-segment variance, each segment's mass in `[lower, upper]`. Returns the exclusive end
-/// index of each segment and the cost. `O(k n^2)` time.
+/// index of each segment and the cost. `O(k n log n)` time for non-negative masses.
 pub fn cluster_1d(
     values: &[f64],
     masses: &[f64],
@@ -156,9 +157,10 @@ pub fn cluster_1d(
         p1[i + 1] = p1[i] + masses[i] * v;
         p2[i + 1] = p2[i] + masses[i] * v * v;
     }
-    let mass = |a: usize, b: usize| pm[b] - pm[a];
+    let lower_tol = lower * (1.0 - 1e-12);
+    let upper_tol = upper * (1.0 + 1e-12);
     let cost = |a: usize, b: usize| {
-        let m = mass(a, b);
+        let m = pm[b] - pm[a];
         if m > 0.0 {
             let s = p1[b] - p1[a];
             (p2[b] - p2[a] - s * s / m).max(0.0)
@@ -166,31 +168,120 @@ pub fn cluster_1d(
             0.0
         }
     };
-    let fits = |a: usize, b: usize| {
-        let m = mass(a, b);
-        m >= lower * (1.0 - 1e-12) && m <= upper * (1.0 + 1e-12)
-    };
     let inf = f64::INFINITY;
-    let mut f = vec![inf; (k + 1) * (n + 1)];
-    let mut from = vec![usize::MAX; (k + 1) * (n + 1)];
-    f[0] = 0.0;
-    for j in 1..=k {
-        for b in j..=n {
-            let (mut best, mut arg) = (inf, usize::MAX);
-            for a in (j - 1)..b {
-                let prev = f[(j - 1) * (n + 1) + a];
-                if prev < inf && fits(a, b) {
-                    let c = prev + cost(a, b);
-                    if c < best {
-                        (best, arg) = (c, a);
+    let stride = n + 1;
+    let mut from = vec![usize::MAX; (k + 1) * stride];
+    let final_cost;
+    if lower_tol > upper_tol {
+        final_cost = inf;
+    } else if masses.iter().all(|&m| m >= 0.0) {
+        // Monotone two-pointer mass window: fits(a, b) iff win_lo[b] <= a < win_hi_excl[b].
+        let mut win_lo = vec![0usize; n + 1];
+        let mut win_hi_excl = vec![0usize; n + 1];
+        let (mut l_ptr, mut r_ptr) = (0usize, 0usize);
+        for b in 1..=n {
+            let pmb = pm[b];
+            while l_ptr < b && pmb - pm[l_ptr] > upper_tol {
+                l_ptr += 1;
+            }
+            while r_ptr < b && pmb - pm[r_ptr] >= lower_tol {
+                r_ptr += 1;
+            }
+            win_lo[b] = l_ptr;
+            win_hi_excl[b] = r_ptr;
+        }
+
+        let mut prev = vec![inf; stride];
+        let mut cur = vec![inf; stride];
+        // Layer j = 1: only a = 0 has finite prev[0] = 0.0.
+        let max_b1 = n - (k - 1);
+        for b in 1..=max_b1 {
+            if win_lo[b] == 0 && win_hi_excl[b] > 0 {
+                prev[b] = cost(0, b);
+                from[stride + b] = 0;
+            }
+        }
+        // Layers j = 2..=k: weighted variance with interval mass bounds satisfies the
+        // quadrangle inequality (Monge property), so the leftmost optimal split point is
+        // monotone and divide-and-conquer finds each layer in O(n log n).
+        let mut stack: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(64);
+        for j in 2..=k {
+            let row_off = j * stride;
+            let b_lo = if j == k { n } else { j };
+            let b_hi = n - (k - j);
+            cur[b_lo..=b_hi].fill(inf);
+            stack.clear();
+            stack.push((b_lo, b_hi, j - 1, b_hi - 1));
+            while let Some((lo, hi, alo, ahi)) = stack.pop() {
+                if lo > hi || alo > ahi {
+                    continue;
+                }
+                let mid = lo + (hi - lo) / 2;
+                let wlo = win_lo[mid];
+                let whi = win_hi_excl[mid];
+                let scan_lo = alo.max(wlo);
+                let scan_hi_excl = (ahi + 1).min(whi).min(mid);
+                let (mut best, mut best_a) = (inf, usize::MAX);
+                for a in scan_lo..scan_hi_excl {
+                    let pa = prev[a];
+                    if pa < inf {
+                        let c = pa + cost(a, mid);
+                        if c < best {
+                            best = c;
+                            best_a = a;
+                        }
+                    }
+                }
+                if best < inf {
+                    cur[mid] = best;
+                    from[row_off + mid] = best_a;
+                    if mid > lo {
+                        stack.push((lo, mid - 1, alo, best_a));
+                    }
+                    if mid < hi {
+                        stack.push((mid + 1, hi, best_a, ahi));
+                    }
+                } else {
+                    // Every a in [alo, ahi] ∩ [wlo, whi) has prev[a] == inf, so any feasible
+                    // predecessor for b < mid must satisfy a < wlo, and for b > mid must
+                    // satisfy a >= whi.
+                    if mid > lo && wlo > alo {
+                        stack.push((lo, mid - 1, alo, ahi.min(wlo - 1)));
+                    }
+                    if mid < hi && whi <= ahi {
+                        stack.push((mid + 1, hi, alo.max(whi), ahi));
                     }
                 }
             }
-            f[j * (n + 1) + b] = best;
-            from[j * (n + 1) + b] = arg;
+            std::mem::swap(&mut prev, &mut cur);
         }
+        final_cost = prev[n];
+    } else {
+        let mut prev = vec![inf; stride];
+        let mut cur = vec![inf; stride];
+        prev[0] = 0.0;
+        for j in 1..=k {
+            cur.fill(inf);
+            for b in j..=n {
+                let (mut best, mut arg) = (inf, usize::MAX);
+                for a in (j - 1)..b {
+                    let pa = prev[a];
+                    let m = pm[b] - pm[a];
+                    if pa < inf && m >= lower_tol && m <= upper_tol {
+                        let c = pa + cost(a, b);
+                        if c < best {
+                            (best, arg) = (c, a);
+                        }
+                    }
+                }
+                cur[b] = best;
+                from[j * stride + b] = arg;
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        final_cost = prev[n];
     }
-    if f[k * (n + 1) + n] == inf {
+    if final_cost == inf {
         return Err(invalid(format!(
             "no split of {n} distinct expected extraction times into {k} phases keeps every phase \
              within [{lower}, {upper}] t; widen phase_tonnes_bounds or lower num_phases"
@@ -200,7 +291,7 @@ pub fn cluster_1d(
     let mut b = n;
     for j in (1..=k).rev() {
         ends[j - 1] = b;
-        b = from[j * (n + 1) + b];
+        b = from[j * stride + b];
     }
     // Report the cost of the chosen segments summed directly, not from prefix differences.
     let mut total_cost = 0.0;
@@ -228,6 +319,8 @@ struct Layout {
     count: [usize; 3],
     /// Block of every parent cell, `u32::MAX` where the mask has none.
     block_of_cell: Vec<u32>,
+    /// Bench index `iz` of every block.
+    bench_of_block: Vec<u32>,
 }
 
 fn layout(grid: &GridShape, n: usize) -> Result<Layout> {
@@ -239,31 +332,38 @@ fn layout(grid: &GridShape, n: usize) -> Result<Layout> {
         )));
     }
     let cells = count[0] * count[1] * count[2];
+    let plane = count[0] * count[1];
     let mut block_of_cell = vec![u32::MAX; cells];
-    let cell_of_block: Vec<usize> = match &grid.index {
+    let mut bench_of_block = vec![0u32; n];
+    match &grid.index {
         None => {
             check_len(cells, n, &format!("{:?} grid cells", grid.count))?;
-            (0..n).collect()
+            for b in 0..n {
+                block_of_cell[b] = b as u32;
+                bench_of_block[b] = (b / plane) as u32;
+            }
         }
         Some(index) => {
             check_len(index.len(), n, "masked index")?;
-            if let Some(i) = index.iter().position(|&c| c as usize >= cells) {
-                return Err(invalid(format!(
-                    "masked index[{i}] is outside the {cells}-cell grid"
-                )));
+            for (b, &c_u64) in index.iter().enumerate() {
+                let c = c_u64 as usize;
+                if c >= cells {
+                    return Err(invalid(format!(
+                        "masked index[{b}] is outside the {cells}-cell grid"
+                    )));
+                }
+                if block_of_cell[c] != u32::MAX {
+                    return Err(invalid(format!("masked index names cell {c} twice")));
+                }
+                block_of_cell[c] = b as u32;
+                bench_of_block[b] = (c / plane) as u32;
             }
-            index.iter().map(|&c| c as usize).collect()
         }
-    };
-    for (b, &c) in cell_of_block.iter().enumerate() {
-        if block_of_cell[c] != u32::MAX {
-            return Err(invalid(format!("masked index names cell {c} twice")));
-        }
-        block_of_cell[c] = b as u32;
     }
     Ok(Layout {
         count,
         block_of_cell,
+        bench_of_block,
     })
 }
 
@@ -293,41 +393,515 @@ fn footprint(lay: &Layout, size: [f64; 3], width: f64) -> (usize, usize, Vec<(us
     (wx, wy, offsets)
 }
 
-/// Bench-by-bench opening of `set` by a disc of diameter `width` metres: the union of every
-/// placement of the disc footprint that fits inside the set on its bench.
-fn opening(set: &[bool], lay: &Layout, size: [f64; 3], width: f64) -> Vec<bool> {
-    let fp = footprint(lay, size, width);
-    let mut out = vec![false; set.len()];
-    for iz in 0..lay.count[2] {
-        for cells in placements(lay, &fp, iz, |b| set[b]) {
-            for b in cells {
-                out[b] = true;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn and_words_avx2(dst: &mut [u64], src: &[u64]) {
+    use std::arch::x86_64::{__m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_storeu_si256};
+    let n = dst.len();
+    let mut i = 0;
+    unsafe {
+        while i + 4 <= n {
+            let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+            let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(i) as *mut __m256i,
+                _mm256_and_si256(a, b),
+            );
+            i += 4;
+        }
+        while i < n {
+            *dst.get_unchecked_mut(i) &= *src.get_unchecked(i);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn or_words_avx2(dst: &mut [u64], src: &[u64]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256};
+    let n = dst.len();
+    let mut i = 0;
+    unsafe {
+        while i + 4 <= n {
+            let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+            let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(i) as *mut __m256i,
+                _mm256_or_si256(a, b),
+            );
+            i += 4;
+        }
+        while i < n {
+            *dst.get_unchecked_mut(i) |= *src.get_unchecked(i);
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn and_words(dst: &mut [u64], src: &[u64], use_avx2: bool) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && dst.len() >= 4 {
+        // SAFETY: AVX2 availability verified by caller via `has_avx2()`.
+        unsafe { and_words_avx2(dst, src) };
+        return;
+    }
+    let _ = use_avx2;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d &= s;
+    }
+}
+
+#[inline]
+fn or_words(dst: &mut [u64], src: &[u64], use_avx2: bool) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && dst.len() >= 4 {
+        // SAFETY: AVX2 availability verified by caller via `has_avx2()`.
+        unsafe { or_words_avx2(dst, src) };
+        return;
+    }
+    let _ = use_avx2;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d |= s;
+    }
+}
+
+#[inline]
+fn shift_right_into(dst: &mut [u64], src: &[u64], shift: usize) {
+    let words = dst.len();
+    if shift == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let ws = shift / 64;
+    let bs = shift % 64;
+    if ws >= words {
+        dst.fill(0);
+        return;
+    }
+    let keep = words - ws;
+    if bs == 0 {
+        dst[..keep].copy_from_slice(&src[ws..]);
+        dst[keep..].fill(0);
+    } else {
+        let rshift = bs;
+        let lshift = 64 - bs;
+        for w in 0..keep - 1 {
+            dst[w] = (src[w + ws] >> rshift) | (src[w + ws + 1] << lshift);
+        }
+        dst[keep - 1] = src[words - 1] >> rshift;
+        dst[keep..].fill(0);
+    }
+}
+
+#[inline]
+fn and_shifted_right(dst: &mut [u64], src: &[u64], shift: usize, use_avx2: bool) {
+    let words = dst.len();
+    let ws = shift / 64;
+    let bs = shift % 64;
+    if ws >= words {
+        dst.fill(0);
+        return;
+    }
+    let keep = words - ws;
+    if bs == 0 {
+        and_words(&mut dst[..keep], &src[ws..], use_avx2);
+        dst[keep..].fill(0);
+    } else {
+        let rshift = bs;
+        let lshift = 64 - bs;
+        for w in 0..keep - 1 {
+            dst[w] &= (src[w + ws] >> rshift) | (src[w + ws + 1] << lshift);
+        }
+        dst[keep - 1] &= src[words - 1] >> rshift;
+        dst[keep..].fill(0);
+    }
+}
+
+#[inline]
+fn shift_left_into(dst: &mut [u64], src: &[u64], shift: usize) {
+    let words = dst.len();
+    if shift == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let ws = shift / 64;
+    let bs = shift % 64;
+    if ws >= words {
+        dst.fill(0);
+        return;
+    }
+    dst[..ws].fill(0);
+    if bs == 0 {
+        dst[ws..].copy_from_slice(&src[..words - ws]);
+    } else {
+        let lshift = bs;
+        let rshift = 64 - bs;
+        dst[ws] = src[0] << lshift;
+        for w in ws + 1..words {
+            let s = w - ws;
+            dst[w] = (src[s] << lshift) | (src[s - 1] >> rshift);
+        }
+    }
+}
+
+#[inline]
+fn or_shifted_left(dst: &mut [u64], src: &[u64], shift: usize, use_avx2: bool) {
+    let words = dst.len();
+    let ws = shift / 64;
+    let bs = shift % 64;
+    if ws >= words {
+        return;
+    }
+    if bs == 0 {
+        or_words(&mut dst[ws..], &src[..words - ws], use_avx2);
+    } else {
+        let lshift = bs;
+        let rshift = 64 - bs;
+        dst[ws] |= src[0] << lshift;
+        for w in ws + 1..words {
+            let s = w - ws;
+            dst[w] |= (src[s] << lshift) | (src[s - 1] >> rshift);
+        }
+    }
+}
+
+/// Precomputed horizontal row-run decomposition of a disc footprint for bit-packed
+/// morphological opening.
+struct FootprintPlan {
+    ny: usize,
+    wy: usize,
+    words: usize,
+    /// Mask for `0..=(nx - wx)` placement x positions (`words` entries).
+    valid_x_mask: Vec<u64>,
+    /// Unique horizontal runs `(x_lo, len)` appearing across rows of the footprint.
+    unique_runs: Vec<(usize, usize)>,
+    /// All `(dy, run_id)` entries of the footprint.
+    dy_runs: Vec<(usize, usize)>,
+    /// For each `run_id`, the `dy` rows that use that `(x_lo, len)`.
+    dys_by_run: Vec<Vec<usize>>,
+}
+
+impl FootprintPlan {
+    fn new(lay: &Layout, size: [f64; 3], width: f64) -> Self {
+        let [nx, ny, _] = lay.count;
+        let (wx, wy, offsets) = footprint(lay, size, width);
+        let words = nx.div_ceil(64);
+        let valid_x_count = nx - wx + 1;
+        let mut valid_x_mask = vec![0u64; words];
+        let full_words = valid_x_count / 64;
+        valid_x_mask[..full_words].fill(u64::MAX);
+        let rem = valid_x_count % 64;
+        if rem > 0 {
+            valid_x_mask[full_words] = (1u64 << rem) - 1;
+        }
+        let mut by_dy: Vec<Vec<usize>> = vec![Vec::new(); wy];
+        for (a, b) in offsets {
+            by_dy[b].push(a);
+        }
+        let mut unique_runs: Vec<(usize, usize)> = Vec::new();
+        let mut dy_runs: Vec<(usize, usize)> = Vec::new();
+        let mut dys_by_run: Vec<Vec<usize>> = Vec::new();
+        for (dy, xs) in by_dy.iter_mut().enumerate() {
+            if xs.is_empty() {
+                continue;
+            }
+            xs.sort_unstable();
+            xs.dedup();
+            let mut i = 0;
+            while i < xs.len() {
+                let x_lo = xs[i];
+                let mut end = x_lo + 1;
+                i += 1;
+                while i < xs.len() && xs[i] == end {
+                    end += 1;
+                    i += 1;
+                }
+                let run = (x_lo, end - x_lo);
+                let run_id = match unique_runs.iter().position(|&r| r == run) {
+                    Some(id) => id,
+                    None => {
+                        let id = unique_runs.len();
+                        unique_runs.push(run);
+                        dys_by_run.push(Vec::new());
+                        id
+                    }
+                };
+                dy_runs.push((dy, run_id));
+                dys_by_run[run_id].push(dy);
+            }
+        }
+        Self {
+            ny,
+            wy,
+            words,
+            valid_x_mask,
+            unique_runs,
+            dy_runs,
+            dys_by_run,
+        }
+    }
+}
+
+struct OpeningScratch {
+    h_eroded: Vec<u64>,
+    eroded: Vec<u64>,
+    cur: Vec<u64>,
+    cur_next: Vec<u64>,
+    acc: Vec<u64>,
+    v_row: Vec<u64>,
+}
+
+impl OpeningScratch {
+    fn new() -> Self {
+        Self {
+            h_eroded: Vec::new(),
+            eroded: Vec::new(),
+            cur: Vec::new(),
+            cur_next: Vec::new(),
+            acc: Vec::new(),
+            v_row: Vec::new(),
+        }
+    }
+}
+
+/// Bit-packed morphological opening of a single bench bitset `in_bits` (`ny * words`) into
+/// `out_bits` (`ny * words`), bit-for-bit identical to the union of all fitting placements.
+fn open_bench_bits(
+    in_bits: &[u64],
+    out_bits: &mut [u64],
+    plan: &FootprintPlan,
+    scratch: &mut OpeningScratch,
+    use_avx2: bool,
+) {
+    let words = plan.words;
+    let ny = plan.ny;
+    out_bits.fill(0);
+    if plan.dy_runs.is_empty() || in_bits.iter().all(|&w| w == 0) {
+        return;
+    }
+    let n_runs = plan.unique_runs.len();
+    let ny_valid = ny - plan.wy + 1;
+    scratch.h_eroded.resize(n_runs * ny * words, 0);
+    scratch.eroded.resize(ny_valid * words, 0);
+    scratch.cur.resize(words, 0);
+    scratch.cur_next.resize(words, 0);
+    scratch.acc.resize(words, 0);
+    scratch.v_row.resize(words, 0);
+
+    // 1. Horizontal erosion for every unique (x_lo, len) run on every row y.
+    for (run_id, &(x_lo, len)) in plan.unique_runs.iter().enumerate() {
+        let run_base = run_id * ny * words;
+        for y in 0..ny {
+            let src = &in_bits[y * words..(y + 1) * words];
+            let dst = &mut scratch.h_eroded[run_base + y * words..run_base + (y + 1) * words];
+            if src.iter().all(|&w| w == 0) {
+                dst.fill(0);
+                continue;
+            }
+            if len == 1 {
+                shift_right_into(dst, src, x_lo);
+            } else {
+                shift_right_into(&mut scratch.cur, src, x_lo);
+                let mut rem = len;
+                let mut step = 1usize;
+                let mut acc_len = 0usize;
+                while rem > 0 {
+                    if rem & 1 != 0 {
+                        if acc_len == 0 {
+                            dst.copy_from_slice(&scratch.cur);
+                            acc_len = step;
+                        } else {
+                            and_shifted_right(dst, &scratch.cur, acc_len, use_avx2);
+                            acc_len += step;
+                        }
+                    }
+                    rem >>= 1;
+                    if rem > 0 {
+                        scratch.cur_next.copy_from_slice(&scratch.cur);
+                        and_shifted_right(&mut scratch.cur_next, &scratch.cur, step, use_avx2);
+                        std::mem::swap(&mut scratch.cur, &mut scratch.cur_next);
+                        step <<= 1;
+                    }
+                }
             }
         }
     }
-    out
+
+    // 2. Vertical AND across footprint rows into eroded[0..ny_valid].
+    let mut any_eroded = false;
+    for iy in 0..ny_valid {
+        let er = &mut scratch.eroded[iy * words..(iy + 1) * words];
+        er.copy_from_slice(&plan.valid_x_mask);
+        for &(dy, run_id) in &plan.dy_runs {
+            let h_off = (run_id * ny + iy + dy) * words;
+            and_words(er, &scratch.h_eroded[h_off..h_off + words], use_avx2);
+        }
+        if er.iter().any(|&w| w != 0) {
+            any_eroded = true;
+        }
+    }
+    if !any_eroded {
+        return;
+    }
+
+    // 3. Symmetric dilation: vertical OR per unique run, then horizontal O(log len) left-OR.
+    for (run_id, &(x_lo, len)) in plan.unique_runs.iter().enumerate() {
+        let dys = &plan.dys_by_run[run_id];
+        for y in 0..ny {
+            scratch.v_row.fill(0);
+            let mut non_empty = false;
+            for &dy in dys {
+                if y >= dy {
+                    let iy = y - dy;
+                    if iy < ny_valid {
+                        let er = &scratch.eroded[iy * words..(iy + 1) * words];
+                        or_words(&mut scratch.v_row, er, use_avx2);
+                        non_empty = true;
+                    }
+                }
+            }
+            if !non_empty || scratch.v_row.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let out_row = &mut out_bits[y * words..(y + 1) * words];
+            if len == 1 {
+                or_shifted_left(out_row, &scratch.v_row, x_lo, use_avx2);
+            } else {
+                shift_left_into(&mut scratch.cur, &scratch.v_row, x_lo);
+                let mut rem = len;
+                let mut step = 1usize;
+                let mut acc_len = 0usize;
+                while rem > 0 {
+                    if rem & 1 != 0 {
+                        if acc_len == 0 {
+                            scratch.acc.copy_from_slice(&scratch.cur);
+                            acc_len = step;
+                        } else {
+                            or_shifted_left(&mut scratch.acc, &scratch.cur, acc_len, use_avx2);
+                            acc_len += step;
+                        }
+                    }
+                    rem >>= 1;
+                    if rem > 0 {
+                        scratch.cur_next.copy_from_slice(&scratch.cur);
+                        or_shifted_left(&mut scratch.cur_next, &scratch.cur, step, use_avx2);
+                        std::mem::swap(&mut scratch.cur, &mut scratch.cur_next);
+                        step <<= 1;
+                    }
+                }
+                or_words(out_row, &scratch.acc, use_avx2);
+            }
+        }
+    }
 }
 
-/// Block ids of every placement of footprint `fp` on bench `iz` whose cells all satisfy `keep`.
-fn placements(
-    lay: &Layout,
-    fp: &(usize, usize, Vec<(usize, usize)>),
-    iz: usize,
-    keep: impl Fn(usize) -> bool,
-) -> Vec<Vec<usize>> {
+/// Packs bench `iz` of `set` into a flat `ny * words` bitset. Returns `true` if any bit was set.
+#[cfg(test)]
+fn pack_bench(set: &[bool], lay: &Layout, iz: usize, words: usize, bits: &mut [u64]) -> bool {
     let [nx, ny, _] = lay.count;
-    let (wx, wy, offsets) = fp;
-    let mut out = Vec::new();
-    for iy in 0..=(ny - wy) {
-        for ix in 0..=(nx - wx) {
-            let cells: Option<Vec<usize>> = offsets
-                .iter()
-                .map(|&(a, b)| {
-                    let blk = lay.block_of_cell[ix + a + nx * (iy + b + ny * iz)];
-                    (blk != u32::MAX && keep(blk as usize)).then_some(blk as usize)
-                })
-                .collect();
-            out.extend(cells);
+    let bench_off = nx * ny * iz;
+    bits.fill(0);
+    let mut any = false;
+    for iy in 0..ny {
+        let cell_row = &lay.block_of_cell[bench_off + iy * nx..bench_off + (iy + 1) * nx];
+        let bit_row = &mut bits[iy * words..(iy + 1) * words];
+        for (ix, &blk) in cell_row.iter().enumerate() {
+            if blk != u32::MAX && set[blk as usize] {
+                bit_row[ix >> 6] |= 1u64 << (ix & 63);
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// Packs `prev | cur_ring` on bench `iz` into `pit_bits` and `cur_ring` into `ring_bits`.
+/// Returns `true` if `cur_ring` has at least one block on bench `iz`.
+fn pack_bench_ring_and_pit(
+    cur_ring: &[bool],
+    prev: &[bool],
+    lay: &Layout,
+    iz: usize,
+    words: usize,
+    ring_bits: &mut [u64],
+    pit_bits: &mut [u64],
+) -> bool {
+    let [nx, ny, _] = lay.count;
+    let bench_off = nx * ny * iz;
+    ring_bits.fill(0);
+    pit_bits.fill(0);
+    let mut any_ring = false;
+    for iy in 0..ny {
+        let cell_row = &lay.block_of_cell[bench_off + iy * nx..bench_off + (iy + 1) * nx];
+        let r_row = &mut ring_bits[iy * words..(iy + 1) * words];
+        let p_row = &mut pit_bits[iy * words..(iy + 1) * words];
+        for (ix, &blk) in cell_row.iter().enumerate() {
+            if blk != u32::MAX {
+                let b = blk as usize;
+                let in_ring = cur_ring[b];
+                if in_ring {
+                    let mask = 1u64 << (ix & 63);
+                    r_row[ix >> 6] |= mask;
+                    p_row[ix >> 6] |= mask;
+                    any_ring = true;
+                } else if prev[b] {
+                    p_row[ix >> 6] |= 1u64 << (ix & 63);
+                }
+            }
+        }
+    }
+    any_ring
+}
+
+/// Bench-by-bench opening of `set` by a disc of diameter `width` metres: the union of every
+/// placement of the disc footprint that fits inside the set on its bench.
+#[cfg(test)]
+fn opening(set: &[bool], lay: &Layout, size: [f64; 3], width: f64) -> Vec<bool> {
+    let plan = FootprintPlan::new(lay, size, width);
+    let use_avx2 = has_avx2();
+    let [nx, ny, nz] = lay.count;
+    let words = plan.words;
+    let mut out = vec![false; set.len()];
+    let mut in_bits = vec![0u64; ny * words];
+    let mut out_bits = vec![0u64; ny * words];
+    let mut scratch = OpeningScratch::new();
+    for iz in 0..nz {
+        if !pack_bench(set, lay, iz, words, &mut in_bits) {
+            continue;
+        }
+        open_bench_bits(&in_bits, &mut out_bits, &plan, &mut scratch, use_avx2);
+        let bench_off = nx * ny * iz;
+        for iy in 0..ny {
+            let cell_row = &lay.block_of_cell[bench_off + iy * nx..bench_off + (iy + 1) * nx];
+            let bit_row = &out_bits[iy * words..(iy + 1) * words];
+            for (w_idx, &word) in bit_row.iter().enumerate() {
+                let mut w = word;
+                let x_base = w_idx << 6;
+                while w != 0 {
+                    let ix = x_base + w.trailing_zeros() as usize;
+                    let blk = cell_row[ix];
+                    if blk != u32::MAX {
+                        out[blk as usize] = true;
+                    }
+                    w &= w - 1;
+                }
+            }
         }
     }
     out
@@ -338,57 +912,87 @@ fn placements(
 /// kept ring plus `prev`, at least cost. Keeping block `b` costs `m_b |t_b - mu|`, deferring
 /// it costs `m_b |t_b - mu_next|`, and ties keep it. Returns the kept ring and whether every
 /// bench MIP was proven optimal.
+#[allow(clippy::too_many_arguments)]
 fn width_mip(
     ring: &[bool],
     prev: &[bool],
     lay: &Layout,
-    size: [f64; 3],
-    (wm, wpb): (f64, f64),
+    fp_pb: &(usize, usize, Vec<(usize, usize)>),
+    fp_m: &(usize, usize, Vec<(usize, usize)>),
     tonnes: &[f64],
     tbar: &[f64],
     (mu, mu_next): (f64, f64),
     seed: u64,
-) -> Result<(Vec<bool>, bool)> {
-    let [nx, ny, nz] = lay.count;
-    let fp_pb = footprint(lay, size, wpb);
-    let fp_m = footprint(lay, size, wm);
-    let solver = BranchAndBoundSolver::new(mip_settings(seed, 0, Some(1_000_000)));
-    let mut kept = vec![false; ring.len()];
-    let mut optimal = true;
-    for iz in 0..nz {
-        let blocks: Vec<usize> = (0..nx * ny)
-            .map(|c| lay.block_of_cell[c + nx * ny * iz])
-            .filter(|&b| b != u32::MAX && ring[b as usize])
-            .map(|b| b as usize)
-            .collect();
-        if blocks.is_empty() {
-            continue;
+    active_benches: &[usize],
+    kept: &mut [bool],
+) -> Result<bool> {
+    let [nx, ny, _] = lay.count;
+    let plane = nx * ny;
+    let total_threads = rayon::current_num_threads().max(1);
+    let per_bench_threads = (total_threads / active_benches.len().max(1)).max(1);
+    let solver = BranchAndBoundSolver::new(mip_settings(seed, per_bench_threads, Some(1_000_000)));
+
+    let solve_bench = |&iz: &usize| -> Result<(Vec<(usize, bool)>, bool)> {
+        let bench_off = plane * iz;
+        let mut blocks = Vec::new();
+        let mut local_of_cell = vec![u32::MAX; plane];
+        for c in 0..plane {
+            let blk = lay.block_of_cell[bench_off + c];
+            if blk != u32::MAX && ring[blk as usize] {
+                local_of_cell[c] = blocks.len() as u32;
+                blocks.push(blk as usize);
+            }
         }
-        let mean_t = blocks.iter().map(|&b| tonnes[b]).sum::<f64>() / blocks.len() as f64;
+        if blocks.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        let n_local = blocks.len();
+        let mean_t = blocks.iter().map(|&b| tonnes[b]).sum::<f64>() / n_local as f64;
         // Far below the cost of moving a block by the 0.01-period quantum of t_bar.
         let tie = 1e-6 * mean_t.max(1.0);
         let mut mip = MipModel::new(Sense::Minimize);
-        let mut col = std::collections::BTreeMap::new();
+        let mut col = Vec::with_capacity(n_local);
         for &b in &blocks {
-            let keep = tonnes[b] * (tbar[b] - mu).abs();
-            let defer = tonnes[b] * (tbar[b] - mu_next).abs();
-            col.insert(b, mip.add_binary(keep - defer - tie)?);
+            let keep_cost = tonnes[b] * (tbar[b] - mu).abs();
+            let defer_cost = tonnes[b] * (tbar[b] - mu_next).abs();
+            col.push(mip.add_binary(keep_cost - defer_cost - tie)?);
         }
-        for (fp, with_prev) in [(&fp_pb, false), (&fp_m, true)] {
-            let mut cover: std::collections::BTreeMap<usize, Vec<(usize, f64)>> =
-                blocks.iter().map(|&b| (b, vec![(col[&b], 1.0)])).collect();
-            for cells in placements(lay, fp, iz, |b| ring[b] || (with_prev && prev[b])) {
-                if !cells.iter().any(|&b| ring[b]) {
-                    continue;
-                }
-                let p = mip.add_binary(0.0)?;
-                for &b in cells.iter().filter(|&&b| ring[b]) {
-                    mip.add_row(f64::NEG_INFINITY, 0.0, &[(p, 1.0), (col[&b], -1.0)])?;
-                    cover.get_mut(&b).expect("ring block").push((p, -1.0));
+        let mut cells_buf: Vec<u32> = Vec::new();
+        for (fp, with_prev) in [(fp_pb, false), (fp_m, true)] {
+            let (wx, wy, offsets) = fp;
+            let mut cover: Vec<Vec<(usize, f64)>> =
+                (0..n_local).map(|li| vec![(col[li], 1.0)]).collect();
+            for iy in 0..=(ny - wy) {
+                for ix in 0..=(nx - wx) {
+                    cells_buf.clear();
+                    let mut fits = true;
+                    for &(a, b) in offsets {
+                        let c = ix + a + nx * (iy + b);
+                        let blk = lay.block_of_cell[bench_off + c];
+                        if blk == u32::MAX
+                            || !(ring[blk as usize] || (with_prev && prev[blk as usize]))
+                        {
+                            fits = false;
+                            break;
+                        }
+                        let li = local_of_cell[c];
+                        if li != u32::MAX {
+                            cells_buf.push(li);
+                        }
+                    }
+                    if !fits || cells_buf.is_empty() {
+                        continue;
+                    }
+                    let p = mip.add_binary(0.0)?;
+                    for &li_u32 in &cells_buf {
+                        let li = li_u32 as usize;
+                        mip.add_row(f64::NEG_INFINITY, 0.0, &[(p, 1.0), (col[li], -1.0)])?;
+                        cover[li].push((p, -1.0));
+                    }
                 }
             }
             // A kept block lies in at least one chosen placement.
-            for entries in cover.values() {
+            for entries in &cover {
                 mip.add_row(f64::NEG_INFINITY, 0.0, entries)?;
             }
         }
@@ -400,12 +1004,30 @@ fn width_mip(
                 sol.report.status.as_str()
             ))
         })?;
-        optimal &= sol.report.status == MipStatus::Optimal;
-        for &b in &blocks {
-            kept[b] = x[col[&b]] > 0.5;
+        let opt = sol.report.status == MipStatus::Optimal;
+        let decisions = blocks
+            .iter()
+            .enumerate()
+            .map(|(li, &b)| (b, x[col[li]] > 0.5))
+            .collect();
+        Ok((decisions, opt))
+    };
+
+    let results: Vec<Result<(Vec<(usize, bool)>, bool)>> = if active_benches.len() > 1 {
+        active_benches.par_iter().map(solve_bench).collect()
+    } else {
+        active_benches.iter().map(solve_bench).collect()
+    };
+
+    let mut optimal = true;
+    for res in results {
+        let (decisions, opt) = res?;
+        optimal &= opt;
+        for (b, keep_b) in decisions {
+            kept[b] = keep_b;
         }
     }
-    Ok((kept, optimal))
+    Ok(optimal)
 }
 
 /// Raises phase ids along arcs so every cumulative phase is precedence-closed: a block takes
@@ -497,9 +1119,13 @@ fn increment_components(
     for (_, blocks) in by_root {
         out[phase_id[blocks[0]] as usize].push(blocks);
     }
-    let mean = |c: &Vec<usize>| weighted_mean(c.iter().map(|&i| (tbar[i], tonnes[i])));
     for comps in &mut out {
-        comps.sort_by(|a, b| mean(a).total_cmp(&mean(b)).then(a[0].cmp(&b[0])));
+        let mut keyed: Vec<(f64, Vec<usize>)> = comps
+            .drain(..)
+            .map(|c| (weighted_mean(c.iter().map(|&i| (tbar[i], tonnes[i]))), c))
+            .collect();
+        keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1[0].cmp(&b.1[0])));
+        *comps = keyed.into_iter().map(|(_, c)| c).collect();
     }
     out
 }
@@ -686,38 +1312,77 @@ pub fn generate_schedule_phases(
         phase
     };
 
-    // Phase-bench NPV of a phase assignment: the mean over the source schedules, None when
-    // one of those panel problems is infeasible or the source has no blocks.
-    let bench_npv = |phase: &[i32]| -> Result<Option<f64>> {
-        let PhaseSource::Schedules(runs) = *source else {
-            return Ok(None);
-        };
-        let mut sum = 0.0;
-        for s in runs {
-            match phase_bench_npv(s, &arcs, phase, settings.bench_lag)? {
-                Some(v) => sum += v,
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(sum / runs.len() as f64))
-    };
+    let mut target = assign(&segment_of_level);
 
     // Phase-bench NPV of the clustered phases before the width rule, at K and K +/- 1.
-    let undesigned = |kk: usize| -> Result<Option<f64>> {
-        if kk == 0 || kk > levels.len() {
-            return Ok(None);
-        }
-        let Ok((ends, _)) = split(kk) else {
-            return Ok(None);
+    // Parallelize across (phase count, realization) and reduce in exact original order.
+    let (v_sd_undesigned, v_sd_undesigned_k_pm1) = if let PhaseSource::Schedules(runs) = *source {
+        let phase_for = |kk: usize| -> Option<Vec<i32>> {
+            if kk == 0 || kk > levels.len() {
+                return None;
+            }
+            let Ok((e, _)) = split(kk) else {
+                return None;
+            };
+            Some(assign(&expand_segments(levels.len(), &e)))
         };
-        bench_npv(&assign(&expand_segments(levels.len(), &ends)))
+        let phase_m1 = phase_for(k - 1);
+        let phase_p1 = phase_for(k + 1);
+        let phase_refs: [Option<&[i32]>; 3] =
+            [Some(&target), phase_m1.as_deref(), phase_p1.as_deref()];
+        let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(3 * runs.len());
+        for (slot, ph) in phase_refs.iter().enumerate() {
+            if ph.is_some() {
+                for r in 0..runs.len() {
+                    tasks.push((slot, r));
+                }
+            }
+        }
+        let eval_task = |&(slot, r): &(usize, usize)| -> Result<Option<f64>> {
+            phase_bench_npv(
+                runs[r],
+                &arcs,
+                phase_refs[slot].expect("present"),
+                settings.bench_lag,
+            )
+        };
+        let raw: Vec<Result<Option<f64>>> = if tasks.len() > 1 {
+            tasks.par_iter().map(eval_task).collect()
+        } else {
+            tasks.iter().map(eval_task).collect()
+        };
+        let mut slot_vals: [Option<f64>; 3] = [None, None, None];
+        let mut raw_iter = raw.into_iter();
+        for (slot, ph) in phase_refs.iter().enumerate() {
+            if ph.is_none() {
+                continue;
+            }
+            let mut sum = 0.0;
+            let mut feasible = true;
+            for r in 0..runs.len() {
+                match raw_iter.next().expect("task result") {
+                    Ok(Some(v)) => sum += v,
+                    Ok(None) => {
+                        feasible = false;
+                        for _ in (r + 1)..runs.len() {
+                            let _ = raw_iter.next();
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if feasible {
+                slot_vals[slot] = Some(sum / runs.len() as f64);
+            }
+        }
+        (slot_vals[0], (slot_vals[1], slot_vals[2]))
+    } else {
+        (None, (None, None))
     };
-    let v_sd_undesigned = undesigned(k)?;
-    let v_sd_undesigned_k_pm1 = (undesigned(k - 1)?, undesigned(k + 1)?);
 
     // Width deferral, phase by phase; repeat opening and closure to a fixed point so no
     // bench increment run stays narrower than the pushback width after closure drops blocks.
-    let mut target = assign(&segment_of_level);
     let mut phase_id = vec![-1i32; n];
     let mut prev = vec![false; n];
     let mut deferred_tonnes = 0.0;
@@ -738,45 +1403,205 @@ pub fn generate_schedule_phases(
         .chain([tt as f64 + 1.0])
         .collect();
     let mut width_mip_optimal = settings.exact_width_mip.then_some(true);
+    let [nx, ny, nz] = lay.count;
+    let use_avx2 = has_avx2();
+    let fp_pb_mip = settings
+        .exact_width_mip
+        .then(|| footprint(&lay, grid.size, wpb));
+    let fp_m_mip = settings
+        .exact_width_mip
+        .then(|| footprint(&lay, grid.size, wm));
+    let plan_pb = (!settings.exact_width_mip).then(|| FootprintPlan::new(&lay, grid.size, wpb));
+    let plan_m = (!settings.exact_width_mip).then(|| FootprintPlan::new(&lay, grid.size, wm));
+
+    // Hoisted scratch buffers across phases and fixed-point iterations.
+    let mut ring = vec![false; n];
+    let mut cur_ring = vec![false; n];
+    let mut keep = vec![false; n];
+    let mut closed = vec![false; n];
+    let mut next_ring = vec![false; n];
+    let mut dirty_bench = vec![false; nz];
+    let mut active_benches: Vec<usize> = Vec::with_capacity(nz);
+    let words = nx.div_ceil(64);
+    let mut seq_ring_bits = if !settings.exact_width_mip {
+        vec![0u64; ny * words]
+    } else {
+        Vec::new()
+    };
+    let mut seq_pit_bits = if !settings.exact_width_mip {
+        vec![0u64; ny * words]
+    } else {
+        Vec::new()
+    };
+    let mut seq_open_pb = if !settings.exact_width_mip {
+        vec![0u64; ny * words]
+    } else {
+        Vec::new()
+    };
+    let mut seq_open_m = if !settings.exact_width_mip {
+        vec![0u64; ny * words]
+    } else {
+        Vec::new()
+    };
+    let mut seq_scratch = OpeningScratch::new();
+
     for ph in 0..k as i32 {
-        let ring: Vec<bool> = target.iter().map(|&t| t == ph).collect();
-        let mut cur_ring = ring.clone();
-        let closed = loop {
-            let keep = if settings.exact_width_mip {
-                let (keep, optimal) = width_mip(
-                    &cur_ring,
-                    &prev,
-                    &lay,
-                    grid.size,
-                    (wm, wpb),
-                    &tonnes,
-                    &tbar,
-                    (mu[ph as usize], mu[ph as usize + 1]),
-                    seed,
-                )?;
-                width_mip_optimal = Some(width_mip_optimal == Some(true) && optimal);
-                keep
-            } else {
-                let pit: Vec<bool> = (0..n).map(|i| prev[i] || cur_ring[i]).collect();
-                let open_pb = opening(&cur_ring, &lay, grid.size, wpb);
-                let open_m = opening(&pit, &lay, grid.size, wm);
-                (0..n)
-                    .map(|i| cur_ring[i] && open_pb[i] && open_m[i])
-                    .collect()
-            };
-            let mut closed: Vec<bool> = (0..n).map(|i| prev[i] || keep[i]).collect();
+        dirty_bench.fill(false);
+        for i in 0..n {
+            let in_ring = target[i] == ph;
+            ring[i] = in_ring;
+            cur_ring[i] = in_ring;
+            if in_ring {
+                dirty_bench[lay.bench_of_block[i] as usize] = true;
+            }
+        }
+        loop {
+            active_benches.clear();
+            for (iz, &dirty) in dirty_bench.iter().enumerate() {
+                if dirty {
+                    active_benches.push(iz);
+                }
+            }
+            keep.copy_from_slice(&cur_ring);
+            if !active_benches.is_empty() {
+                if settings.exact_width_mip {
+                    let optimal = width_mip(
+                        &cur_ring,
+                        &prev,
+                        &lay,
+                        fp_pb_mip.as_ref().expect("mip pb"),
+                        fp_m_mip.as_ref().expect("mip m"),
+                        &tonnes,
+                        &tbar,
+                        (mu[ph as usize], mu[ph as usize + 1]),
+                        seed,
+                        &active_benches,
+                        &mut keep,
+                    )?;
+                    width_mip_optimal = Some(width_mip_optimal == Some(true) && optimal);
+                } else {
+                    let p_pb = plan_pb.as_ref().expect("opening pb");
+                    let p_m = plan_m.as_ref().expect("opening m");
+                    if active_benches.len() == 1 {
+                        let iz = active_benches[0];
+                        if pack_bench_ring_and_pit(
+                            &cur_ring,
+                            &prev,
+                            &lay,
+                            iz,
+                            words,
+                            &mut seq_ring_bits,
+                            &mut seq_pit_bits,
+                        ) {
+                            open_bench_bits(
+                                &seq_ring_bits,
+                                &mut seq_open_pb,
+                                p_pb,
+                                &mut seq_scratch,
+                                use_avx2,
+                            );
+                            open_bench_bits(
+                                &seq_pit_bits,
+                                &mut seq_open_m,
+                                p_m,
+                                &mut seq_scratch,
+                                use_avx2,
+                            );
+                            let bench_off = nx * ny * iz;
+                            for iy in 0..ny {
+                                let cell_row = &lay.block_of_cell
+                                    [bench_off + iy * nx..bench_off + (iy + 1) * nx];
+                                let r_row = &seq_ring_bits[iy * words..(iy + 1) * words];
+                                let pb_row = &seq_open_pb[iy * words..(iy + 1) * words];
+                                let m_row = &seq_open_m[iy * words..(iy + 1) * words];
+                                for w_idx in 0..words {
+                                    let mut dropped =
+                                        r_row[w_idx] & !(pb_row[w_idx] & m_row[w_idx]);
+                                    let x_base = w_idx << 6;
+                                    while dropped != 0 {
+                                        let ix = x_base + dropped.trailing_zeros() as usize;
+                                        keep[cell_row[ix] as usize] = false;
+                                        dropped &= dropped - 1;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let dropped_per_bench: Vec<Vec<u32>> = active_benches
+                            .par_iter()
+                            .map_init(
+                                || {
+                                    (
+                                        vec![0u64; ny * words],
+                                        vec![0u64; ny * words],
+                                        vec![0u64; ny * words],
+                                        vec![0u64; ny * words],
+                                        OpeningScratch::new(),
+                                    )
+                                },
+                                |(ring_bits, pit_bits, open_pb, open_m, scratch), &iz| {
+                                    let mut dropped_blocks = Vec::new();
+                                    if !pack_bench_ring_and_pit(
+                                        &cur_ring, &prev, &lay, iz, words, ring_bits, pit_bits,
+                                    ) {
+                                        return dropped_blocks;
+                                    }
+                                    open_bench_bits(ring_bits, open_pb, p_pb, scratch, use_avx2);
+                                    open_bench_bits(pit_bits, open_m, p_m, scratch, use_avx2);
+                                    let bench_off = nx * ny * iz;
+                                    for iy in 0..ny {
+                                        let cell_row = &lay.block_of_cell
+                                            [bench_off + iy * nx..bench_off + (iy + 1) * nx];
+                                        let r_row = &ring_bits[iy * words..(iy + 1) * words];
+                                        let pb_row = &open_pb[iy * words..(iy + 1) * words];
+                                        let m_row = &open_m[iy * words..(iy + 1) * words];
+                                        for w_idx in 0..words {
+                                            let mut dropped =
+                                                r_row[w_idx] & !(pb_row[w_idx] & m_row[w_idx]);
+                                            let x_base = w_idx << 6;
+                                            while dropped != 0 {
+                                                let ix = x_base + dropped.trailing_zeros() as usize;
+                                                dropped_blocks.push(cell_row[ix]);
+                                                dropped &= dropped - 1;
+                                            }
+                                        }
+                                    }
+                                    dropped_blocks
+                                },
+                            )
+                            .collect();
+                        for dropped_blocks in dropped_per_bench {
+                            for b in dropped_blocks {
+                                keep[b as usize] = false;
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..n {
+                closed[i] = prev[i] || keep[i];
+            }
             for &u in &order {
                 let i = u as usize;
                 if closed[i] && graph.predecessors(u).iter().any(|&j| !closed[j as usize]) {
                     closed[i] = false;
                 }
             }
-            let next_ring: Vec<bool> = (0..n).map(|i| closed[i] && !prev[i]).collect();
-            if next_ring == cur_ring {
-                break closed;
+            dirty_bench.fill(false);
+            let mut changed = false;
+            for i in 0..n {
+                let nr = closed[i] && !prev[i];
+                next_ring[i] = nr;
+                if nr != cur_ring[i] {
+                    changed = true;
+                    dirty_bench[lay.bench_of_block[i] as usize] = true;
+                }
             }
-            cur_ring = next_ring;
-        };
+            if !changed {
+                break;
+            }
+            std::mem::swap(&mut cur_ring, &mut next_ring);
+        }
         for i in 0..n {
             if !ring[i] {
                 continue;
@@ -794,7 +1619,7 @@ pub fn generate_schedule_phases(
                 }
             }
         }
-        prev = closed;
+        std::mem::swap(&mut prev, &mut closed);
     }
     // Components of one increment share no arc, so the previous phases plus any union of
     // them stay precedence-closed, whatever order the sub-phases take.
@@ -937,5 +1762,215 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn bit_packed_opening_matches_naive_reference() {
+        use super::{GridShape, footprint, layout, opening};
+
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+
+        let cases: &[([u32; 3], [f64; 3], f64, bool)] = &[
+            ([1, 1, 1], [10.0, 10.0, 10.0], 10.0, false),
+            ([7, 5, 2], [10.0, 12.5, 10.0], 25.0, false),
+            ([65, 17, 2], [10.0, 10.0, 10.0], 35.0, true),
+            ([130, 19, 2], [10.0, 15.0, 10.0], 55.0, false),
+            ([260, 21, 1], [10.0, 10.0, 10.0], 70.0, true),
+        ];
+        for &(count, size, width, masked) in cases {
+            let [nx, ny, nz] = count.map(|c| c as usize);
+            let cells = nx * ny * nz;
+            let (index, n) = if masked {
+                let idx: Vec<u64> = (0..cells as u64).filter(|_| (next() >> 60) > 2).collect();
+                let len = idx.len();
+                (Some(idx), len)
+            } else {
+                (None, cells)
+            };
+            let grid = GridShape { count, size, index };
+            let lay = layout(&grid, n).unwrap();
+            let set: Vec<bool> = (0..n).map(|_| (next() >> 60) > 4).collect();
+            let got = opening(&set, &lay, size, width);
+
+            // Naive reference opening.
+            let (wx, wy, offsets) = footprint(&lay, size, width);
+            let mut want = vec![false; n];
+            for iz in 0..nz {
+                for iy in 0..=(ny - wy) {
+                    for ix in 0..=(nx - wx) {
+                        let fits = offsets.iter().all(|&(a, b)| {
+                            let blk = lay.block_of_cell[ix + a + nx * (iy + b + ny * iz)];
+                            blk != u32::MAX && set[blk as usize]
+                        });
+                        if fits {
+                            for &(a, b) in &offsets {
+                                let blk = lay.block_of_cell[ix + a + nx * (iy + b + ny * iz)];
+                                want[blk as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                got, want,
+                "mismatch for count={count:?}, width={width}, masked={masked}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_1d_dc_matches_quadratic_dp_with_tight_bounds_and_zeros() {
+        let mut state = 0xdead_beef_cafe_babeu64;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for trial in 0..120 {
+            let n = 5 + trial % 40;
+            let mut values = Vec::with_capacity(n);
+            let mut cur = 0.0;
+            for _ in 0..n {
+                cur += 0.01 + unit();
+                values.push(cur);
+            }
+            let masses: Vec<f64> = (0..n)
+                .map(|_| {
+                    if unit() < 0.15 {
+                        0.0
+                    } else {
+                        1.0 + 20.0 * unit()
+                    }
+                })
+                .collect();
+            let k = 1 + trial % 7.min(n);
+            let total: f64 = masses.iter().sum();
+            let mean = total / k as f64;
+            let lo = mean * (0.3 + 0.5 * unit());
+            let hi = mean * (1.1 + 1.0 * unit());
+
+            // Reference O(k n^2) DP.
+            let shift = if total > 0.0 {
+                values.iter().zip(&masses).map(|(v, m)| v * m).sum::<f64>() / total
+            } else {
+                0.0
+            };
+            let (mut pm, mut p1, mut p2) = (vec![0.0; n + 1], vec![0.0; n + 1], vec![0.0; n + 1]);
+            for i in 0..n {
+                let v = values[i] - shift;
+                pm[i + 1] = pm[i] + masses[i];
+                p1[i + 1] = p1[i] + masses[i] * v;
+                p2[i + 1] = p2[i] + masses[i] * v * v;
+            }
+            let lower_tol = lo * (1.0 - 1e-12);
+            let upper_tol = hi * (1.0 + 1e-12);
+            let mut f = vec![f64::INFINITY; (k + 1) * (n + 1)];
+            f[0] = 0.0;
+            for j in 1..=k {
+                for b in j..=n {
+                    let mut best = f64::INFINITY;
+                    for a in (j - 1)..b {
+                        let pa = f[(j - 1) * (n + 1) + a];
+                        let m = pm[b] - pm[a];
+                        if pa.is_finite() && m >= lower_tol && m <= upper_tol {
+                            let c = if m > 0.0 {
+                                let s = p1[b] - p1[a];
+                                (p2[b] - p2[a] - s * s / m).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            best = best.min(pa + c);
+                        }
+                    }
+                    f[j * (n + 1) + b] = best;
+                }
+            }
+            let want = f[k * (n + 1) + n];
+            match cluster_1d(&values, &masses, k, lo, hi) {
+                Ok((_, got)) => {
+                    assert!(
+                        want.is_finite(),
+                        "trial {trial}: DC feasible, ref infeasible"
+                    );
+                    assert!(
+                        (got - want).abs() <= 1e-9 * want.max(1.0),
+                        "trial {trial}: got={got} vs want={want}"
+                    );
+                }
+                Err(_) => {
+                    assert!(
+                        !want.is_finite(),
+                        "trial {trial}: DC infeasible, ref={want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_width_mip_runs_cleanly_across_multiple_benches() {
+        use super::{GridShape, PhaseSettings, PhaseSource, generate_schedule_phases};
+
+        let (nx, ny, nz) = (4usize, 4usize, 3usize);
+        let n = nx * ny * nz;
+        let tt = 3usize;
+        let mut arcs = Vec::new();
+        for iz in 1..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let u = (ix + nx * (iy + ny * iz)) as u32;
+                    let v = (ix + nx * (iy + ny * (iz - 1))) as u32;
+                    arcs.push((u, v));
+                }
+            }
+        }
+        let mut y_lp = vec![0.0; n * tt];
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let i = ix + nx * (iy + ny * iz);
+                    let p = if ix < 2 { 0 } else { 1 };
+                    for t in p..tt {
+                        y_lp[i * tt + t] = 1.0;
+                    }
+                }
+            }
+        }
+        let tonnes = vec![1000.0; n];
+        let value = vec![500.0; n];
+        let grid = GridShape {
+            count: [nx as u32, ny as u32, nz as u32],
+            size: [10.0, 10.0, 10.0],
+            index: None,
+        };
+        let settings = PhaseSettings {
+            min_mining_width_m: 20.0,
+            min_pushback_width_m: 20.0,
+            num_phases: Some(2),
+            phase_tonnes_bounds: (0.2, 2.0),
+            split_components: false,
+            bench_lag: 0,
+            exact_width_mip: true,
+        };
+        let source = PhaseSource::Stochastic {
+            y_lp: &y_lp,
+            num_periods: tt,
+            lp_upper_bound: 10_000.0,
+            objective: 9_000.0,
+            value: &value,
+            seed: 42,
+        };
+        let design =
+            generate_schedule_phases(&source, arcs, Some(tonnes), &grid, &settings).unwrap();
+        assert_eq!(design.width_mip_optimal, Some(true));
+        assert_eq!(design.num_phases, 2);
+        assert!(design.phase_id.iter().all(|&p| p == 0 || p == 1));
     }
 }
