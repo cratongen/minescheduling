@@ -7,27 +7,22 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
-from minescheduling._stochastic import _floats
-from minescheduling._transition import _ints
+from minescheduling._containers import Table, _RustWrapper
+from minescheduling._validate import as_arcs, as_floats, as_ints, as_mask, check_opt_int
 from minescheduling.errors import InvalidInput
 
 _OBJECTIVES = ("work", "balance", "weighted", "productivity")
 
 
-class DumpScheduleResult:
+class DumpScheduleResult(_RustWrapper):
     """Placement of a fixed pit schedule in dump blocks, period by period.
 
     :func:`schedule_waste_dumps` returns it. S sources, J dump blocks, T periods. Haulage work
     is distance (or truck hours per unit volume) times volume.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._DumpSchedule) -> None:
-        if not isinstance(inner, _ext._DumpSchedule):
-            raise InvalidInput("DumpScheduleResult wraps a schedule from schedule_waste_dumps")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._DumpSchedule
 
     @property
     def num_sources(self) -> int:
@@ -160,11 +155,6 @@ class DumpScheduleResult:
     def from_json(data: str) -> DumpScheduleResult:
         return DumpScheduleResult(_ext._DumpSchedule.from_json(data))
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, DumpScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         return (
             f"DumpScheduleResult({self.num_sources} sources, {self.num_dumps} blocks, "
@@ -261,43 +251,31 @@ def schedule_waste_dumps(
     """
     if objective not in _OBJECTIVES:
         raise InvalidInput(f"objective must be one of {_OBJECTIVES}; got {objective!r}")
-    vol = _floats(volume, "volume")
-    if vol.ndim != 2:
-        raise InvalidInput(f"volume must have shape (S, T); got {vol.shape}")
+    vol = as_floats(volume, "volume", ndim=2)
+    cap = as_floats(capacity, "capacity", ndim=1)
     s, t = vol.shape
-    cap = _floats(capacity, "capacity")
-    if cap.ndim != 1:
-        raise InvalidInput(f"capacity must have shape (J,); got {cap.shape}")
     j = cap.shape[0]
-    dist = _floats(distance, "distance")
-    if dist.shape != (s, j, t):
-        raise InvalidInput(f"distance has shape {dist.shape}; expected {(s, j, t)}")
-    arcs = _ints(np.zeros((0, 2), dtype=np.int64) if lifts is None else lifts, "lifts", 2)
-    deadline = _ints(np.full(j, -1) if full_by is None else full_by, "full_by", 1)
-    if deadline.shape != (j,):
-        raise InvalidInput(f"full_by has shape {deadline.shape}; expected ({j},)")
-    pile = np.zeros(j, dtype=bool) if stockpile is None else np.asarray(stockpile)
-    if pile.dtype.kind != "b" or pile.shape != (j,):
-        raise InvalidInput(
-            f"stockpile must be a boolean array of shape ({j},); got {pile.shape} {pile.dtype}"
-        )
-    rehandle = None
-    if rehandle_distance is not None:
-        rehandle = _floats(rehandle_distance, "rehandle_distance")
-        if rehandle.shape != (j, j, t):
-            raise InvalidInput(f"rehandle_distance has shape {rehandle.shape}; expected {(j, j, t)}")
-    inner = _ext._schedule_waste_dumps(
-        vol,
-        cap,
-        dist,
-        arcs,
-        deadline,
-        np.ascontiguousarray(pile),
-        rehandle,
-        objective,
-        float(balance_weight),
-        int(node_limit),
-        None if max_memory_bytes is None else int(max_memory_bytes),
-        int(seed),
+    dist = as_floats(distance, "distance", shape=(s, j, t))
+    deadline = np.full(j, -1, dtype=np.int64) if full_by is None else as_ints(full_by, "full_by", shape=(j,))
+    pile = np.zeros(j, dtype=bool) if stockpile is None else as_mask(stockpile, "stockpile", (j,))
+    rehandle = (
+        None
+        if rehandle_distance is None
+        else as_floats(rehandle_distance, "rehandle_distance", shape=(j, j, t))
     )
-    return DumpScheduleResult(inner)
+    return DumpScheduleResult(
+        _ext._schedule_waste_dumps(
+            vol,
+            cap,
+            dist,
+            as_arcs(lifts, "lifts"),
+            deadline,
+            pile,
+            rehandle,
+            objective,
+            float(balance_weight),
+            int(node_limit),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+        )
+    )

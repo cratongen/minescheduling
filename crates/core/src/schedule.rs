@@ -3,14 +3,14 @@
 
 use std::time::Instant;
 
-use crate::bz::{BzSettings, TimeExpandedGraph, solve_bz, time_expanded_size};
+use crate::bz::{BzResult, BzSettings, TimeExpandedGraph, solve_bz, time_expanded_size};
 use crate::cuts::tighten;
 use crate::error::{Result, SchedulingError, invalid};
 use crate::memory::ensure_budget;
 use crate::probe;
 use crate::problem::Problem;
 use crate::search::{
-    SearchSettings, WindowRepair, better, cone_moves, exact_schedule, local_search,
+    SearchSettings, WindowRepair, better, cone_moves, exact_schedule_spanned, local_search,
 };
 use crate::toposort::{
     TopoSortVariant, candidate_bytes, clean_fractions, expected_extraction_time,
@@ -80,13 +80,103 @@ pub fn estimate_bytes(p: &Problem, thresholds: usize) -> u64 {
     relaxation.max(candidate_bytes(p, thresholds)) + (p.n() * p.t()) as u64 * 24
 }
 
-pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
-    if s.alpha_points.is_empty() {
+pub(crate) fn validate_alphas(alphas: &[f64]) -> Result<()> {
+    if alphas.is_empty() {
         return Err(invalid("alpha_points needs at least one threshold"));
     }
-    if let Some(a) = s.alpha_points.iter().find(|a| !(**a > 0.0 && **a <= 1.0)) {
+    if let Some(a) = alphas.iter().find(|a| !(**a > 0.0 && **a <= 1.0)) {
         return Err(invalid(format!("alpha_points must lie in (0, 1]; got {a}")));
     }
+    Ok(())
+}
+
+pub(crate) fn search_settings(s: &UnitSettings) -> SearchSettings {
+    SearchSettings {
+        window_periods: s.window_periods,
+        max_window_free_vars: s.max_window_free_vars,
+        seed: s.seed,
+        threads: rayon::current_num_threads(),
+    }
+}
+
+pub(crate) fn try_exact_mip(
+    p: &Problem,
+    spans: &[(u32, u32)],
+    period: &mut Vec<i32>,
+    usage: &mut Vec<f64>,
+    s: &UnitSettings,
+    search: &SearchSettings,
+    error_on_infeasible: bool,
+    is_feasible: impl Fn(&[i32]) -> bool,
+) -> Result<(String, Option<String>)> {
+    if p.n() * p.t() > s.exact_threshold {
+        return Ok(("heuristic".into(), None));
+    }
+    let Some((best, status)) = exact_schedule_spanned(p, spans, period, search)? else {
+        return Ok(("heuristic".into(), None));
+    };
+    if error_on_infeasible && status == MipStatus::Infeasible {
+        return Err(infeasible(p, usage).unwrap_or_else(|| {
+            SchedulingError::SolverError(
+                "branch-and-bound reports no schedule although rounding found one".into(),
+            )
+        }));
+    }
+    if let Some(cand) = best
+        && is_feasible(&cand)
+    {
+        let cand_usage = p.usage(&cand);
+        if better(
+            (p.violation(usage), p.npv(period)),
+            (p.violation(&cand_usage), p.npv(&cand)),
+        ) {
+            *period = cand;
+            *usage = cand_usage;
+        }
+    }
+    let method = if status == MipStatus::Optimal {
+        "exact"
+    } else {
+        "exact_node_limit"
+    };
+    Ok((method.into(), Some(status.as_str().to_string())))
+}
+
+pub(crate) fn finish_schedule(
+    p: &Problem,
+    period: Vec<i32>,
+    y_lp: Vec<f64>,
+    tbar: Vec<f64>,
+    bz: &BzResult,
+    method: String,
+    mip_status: Option<String>,
+    toposort_threshold: f64,
+    is_feasible: impl Fn(&[i32]) -> bool,
+    feasibility_msg: &str,
+) -> Result<UnitSchedule> {
+    if !is_feasible(&period) {
+        return Err(SchedulingError::SolverError(feasibility_msg.into()));
+    }
+    if let Some(err) = infeasible(p, &p.usage(&period)) {
+        return Err(err);
+    }
+    Ok(UnitSchedule {
+        npv: p.npv(&period),
+        period,
+        y_lp,
+        tbar,
+        lp_upper_bound: bz.lp_upper_bound,
+        master_lower_bound: bz.master_lower_bound,
+        bz_iterations: bz.iterations,
+        bz_cells: bz.cells,
+        method,
+        mip_status,
+        toposort_threshold,
+    })
+}
+
+pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
+    validate_alphas(&s.alpha_points)?;
     if s.window_periods == 0 {
         return Err(invalid("window_periods must be at least 1"));
     }
@@ -115,7 +205,7 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
         s.max_memory_bytes,
         "the time-expanded schedule",
     )?;
-    let (n, tt) = (p.n(), p.t());
+    let tt = p.t();
     let te = TimeExpandedGraph::build(p)?;
     let clock = Instant::now();
     let bz = solve_bz(p, &te, &s.bz)?;
@@ -137,47 +227,15 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
             ("violation", p.violation(&usage)),
         ],
     );
-    let search = SearchSettings {
-        window_periods: s.window_periods,
-        max_window_free_vars: s.max_window_free_vars,
-        seed: s.seed,
-        threads: rayon::current_num_threads(),
-    };
+    let search = search_settings(s);
     probe::phase("local_search");
     local_search(p, &mut period, &mut usage, &y, &tbar, s.seed);
 
-    let mut method = "heuristic".to_string();
-    let mut mip_status = None;
     probe::phase("exact_mip");
-    if n * tt <= s.exact_threshold
-        && let Some((best, status)) = exact_schedule(p, &period, &search)?
-    {
-        mip_status = Some(status.as_str().to_string());
-        if status == MipStatus::Infeasible {
-            return Err(infeasible(p, &usage).unwrap_or_else(|| {
-                SchedulingError::SolverError(
-                    "branch-and-bound reports no schedule although rounding found one".into(),
-                )
-            }));
-        }
-        if let Some(cand) = best
-            && p.precedence_feasible(&cand)
-        {
-            let cand_usage = p.usage(&cand);
-            if better(
-                (p.violation(&usage), p.npv(&period)),
-                (p.violation(&cand_usage), p.npv(&cand)),
-            ) {
-                period = cand;
-                usage = cand_usage;
-            }
-        }
-        method = if status == MipStatus::Optimal {
-            "exact".into()
-        } else {
-            "exact_node_limit".into()
-        };
-    }
+    let (method, mip_status) =
+        try_exact_mip(p, &[], &mut period, &mut usage, s, &search, true, |c| {
+            p.precedence_feasible(c)
+        })?;
     if method != "exact" {
         probe::phase("window_repair");
         let clock = Instant::now();
@@ -194,28 +252,18 @@ pub fn schedule_units(p: &Problem, s: &UnitSettings) -> Result<UnitSchedule> {
             ],
         );
     }
-    if !p.precedence_feasible(&period) {
-        return Err(SchedulingError::SolverError(
-            "the integer schedule breaks precedence".into(),
-        ));
-    }
-    let usage = p.usage(&period);
-    if let Some(err) = infeasible(p, &usage) {
-        return Err(err);
-    }
-    Ok(UnitSchedule {
-        npv: p.npv(&period),
+    finish_schedule(
+        p,
         period,
-        y_lp: y,
+        y,
         tbar,
-        lp_upper_bound: bz.lp_upper_bound,
-        master_lower_bound: bz.master_lower_bound,
-        bz_iterations: bz.iterations,
-        bz_cells: bz.cells,
+        &bz,
         method,
         mip_status,
-        toposort_threshold: beta,
-    })
+        beta,
+        |c| p.precedence_feasible(c),
+        "the integer schedule breaks precedence",
+    )
 }
 
 /// `InfeasibleSchedule` for the most violated row, if any row is violated.

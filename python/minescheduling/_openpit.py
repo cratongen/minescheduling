@@ -8,40 +8,32 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import OpenPitScheduleResult
-from minescheduling._protocol import (
-    arcs_array,
-    centroids,
-    floats,
-    lattice,
-    needed_attributes,
-    read_blocks,
-    read_model,
-)
+from minescheduling._containers import OpenPitScheduleResult, _RustWrapper
+from minescheduling._protocol import centroids, lattice, needed_attributes, read_blocks, read_model
 from minescheduling._stochastic import StochasticScheduleResult
+from minescheduling._validate import (
+    as_arcs,
+    as_floats,
+    as_ints,
+    check_bool,
+    check_instance,
+    check_int,
+    check_list,
+    check_opt_int,
+)
 from minescheduling.errors import InvalidInput
 
-
-def _check_inputs(horizon: Any, destinations: Sequence[Any], capacities: Sequence[Any]) -> None:
-    if not isinstance(horizon, _ext.Horizon):
-        raise InvalidInput(f"horizon must be a Horizon; got {type(horizon).__name__}")
-    for d in destinations:
-        if not isinstance(d, _ext.DestinationRule):
-            raise InvalidInput(f"destinations must hold DestinationRule objects; got {type(d).__name__}")
-    for c in capacities:
-        if not isinstance(c, _ext.CapacityLimit):
-            raise InvalidInput(f"capacities must hold CapacityLimit objects; got {type(c).__name__}")
-
-
-def _optional_count(value: int | None, what: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
-        raise InvalidInput(f"{what} must be a non-negative integer or None; got {value!r}")
-    return int(value)
-
-
 _VARIANT_KEYS = ("weighting", "capacity", "guide", "ore_first", "allow_waste", "rearrange")
+
+
+def _check_inputs(
+    horizon: Any, destinations: Sequence[Any], capacities: Sequence[Any]
+) -> tuple[list[Any], list[Any]]:
+    check_instance(horizon, _ext.Horizon, "horizon")
+    return (
+        check_list(destinations, _ext.DestinationRule, "destinations"),
+        check_list(capacities, _ext.CapacityLimit, "capacities"),
+    )
 
 
 def _toposort_variants(variants: Any) -> list[Any]:
@@ -56,7 +48,7 @@ def _toposort_variants(variants: Any) -> list[Any]:
                 raise InvalidInput(
                     f"toposort_variants: unknown keys {unknown}; a variant takes {_VARIANT_KEYS}"
                 )
-            flags = (_flag(v.get(k, False), f"toposort_variants {k}") for k in _VARIANT_KEYS[2:])
+            flags = (check_bool(v.get(k, False), f"toposort_variants {k}") for k in _VARIANT_KEYS[2:])
             out.append((str(v.get("weighting", "regular")), str(v.get("capacity", "regular")), *flags))
         elif isinstance(v, (int, np.integer)) and not isinstance(v, bool) and v >= 1:
             out.append(int(v))
@@ -236,44 +228,38 @@ def schedule_openpit_dbs(
     >>> res.npv <= res.lp_upper_bound + 1e-6
     True
     """
-    _check_inputs(horizon, destinations, capacities)
+    dests, caps = _check_inputs(horizon, destinations, capacities)
     blocks = read_blocks(
         block_model=block_model,
         density_column=density_column,
         coords=coords,
         tonnes=tonnes,
         attributes=attributes,
-        needed=needed_attributes(destinations, capacities),
+        needed=needed_attributes(dests, caps),
     )
-    arcs = arcs_array(precedence_arcs, len(blocks.tonnes))
-    inner = _ext._schedule_openpit_dbs(
-        blocks.coords,
-        blocks.tonnes,
-        blocks.attributes,
-        arcs,
-        horizon,
-        list(destinations),
-        list(capacities),
-        _optional_count(sinking_rate_benches_per_period, "sinking_rate_benches_per_period"),
-        float(bz_rel_tol),
-        int(bz_max_iters),
-        [float(a) for a in alpha_points],
-        int(window_periods),
-        int(max_window_free_vars),
-        int(exact_threshold_block_periods),
-        _optional_count(max_memory_bytes, "max_memory_bytes"),
-        int(seed),
-        _toposort_variants(toposort_variants),
-        _flag(capacity_probing, "capacity_probing"),
-        _flag(diamond_cuts, "diamond_cuts"),
+    return OpenPitScheduleResult(
+        _ext._schedule_openpit_dbs(
+            blocks.coords,
+            blocks.tonnes,
+            blocks.attributes,
+            as_arcs(precedence_arcs, n=len(blocks.tonnes)),
+            horizon,
+            dests,
+            caps,
+            check_opt_int(sinking_rate_benches_per_period, "sinking_rate_benches_per_period"),
+            float(bz_rel_tol),
+            int(bz_max_iters),
+            [float(a) for a in alpha_points],
+            int(window_periods),
+            int(max_window_free_vars),
+            int(exact_threshold_block_periods),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+            _toposort_variants(toposort_variants),
+            check_bool(capacity_probing, "capacity_probing"),
+            check_bool(diamond_cuts, "diamond_cuts"),
+        )
     )
-    return OpenPitScheduleResult(inner)
-
-
-def _flag(value: Any, what: str) -> bool:
-    if not isinstance(value, (bool, np.bool_)):
-        raise InvalidInput(f"{what} must be a bool; got {value!r}")
-    return bool(value)
 
 
 def generate_schedule_phases(
@@ -399,7 +385,6 @@ def generate_schedule_phases(
         )
     n = stochastic.num_units if stochastic is not None else runs[0].num_blocks
     coords = None if stochastic is not None else runs[0].coords
-    arcs = arcs_array(precedence_arcs, n)
     if block_model is not None:
         m = read_model(block_model)
         if m.n != n:
@@ -417,27 +402,23 @@ def generate_schedule_phases(
         )
     else:
         count, size, index = lattice(coords)
-    w = None if tonnes is None else floats(tonnes, "tonnes")
     lo, hi = (float(b) for b in phase_tonnes_bounds)
-    split = _flag(split_components, "split_components")
-    exact = _flag(exact_width_mip, "exact_width_mip")
-    lag = _optional_count(bench_lag, "bench_lag")
     return _ext._generate_schedule_phases(
         [r._inner for r in runs],
         None if stochastic is None else stochastic._inner,
-        arcs,
-        w,
+        as_arcs(precedence_arcs, n=n),
+        None if tonnes is None else as_floats(tonnes, "tonnes"),
         count,
         size,
         index,
         float(min_mining_width_m),
         float(min_pushback_width_m),
-        _optional_count(num_phases, "num_phases"),
+        check_opt_int(num_phases, "num_phases"),
         lo,
         hi,
-        split,
-        0 if lag is None else lag,
-        exact,
+        check_bool(split_components, "split_components"),
+        check_int(bench_lag, "bench_lag"),
+        check_bool(exact_width_mip, "exact_width_mip"),
     )
 
 
@@ -526,54 +507,41 @@ def schedule_phase_benches(
     InfeasibleSchedule
         No panel schedule meets the hard capacity limits.
     """
-    _check_inputs(horizon, destinations, capacities)
+    dests, caps = _check_inputs(horizon, destinations, capacities)
     blocks = read_blocks(
         block_model=block_model,
         density_column=density_column,
         coords=coords,
         tonnes=tonnes,
         attributes=attributes,
-        needed=needed_attributes(destinations, capacities),
+        needed=needed_attributes(dests, caps),
     )
     n = len(blocks.tonnes)
-    phase = np.asarray(phase_id)
-    if phase.shape != (n,) or phase.dtype.kind not in "iu":
-        raise InvalidInput(
-            f"phase_id must be an integer array of shape ({n},); got {phase.shape} {phase.dtype}"
+    return OpenPitScheduleResult(
+        _ext._schedule_phase_benches(
+            as_ints(phase_id, "phase_id", shape=(n,), dtype=np.int32),
+            blocks.coords,
+            blocks.tonnes,
+            blocks.attributes,
+            as_arcs(precedence_arcs, n=n),
+            horizon,
+            dests,
+            caps,
+            check_int(bench_lag, "bench_lag"),
+            check_opt_int(sinking_rate_benches_per_period, "sinking_rate_benches_per_period"),
+            int(exact_threshold_block_periods),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+            None
+            if bin_sequence is None
+            else as_ints(bin_sequence, "bin_sequence", shape=(n,), dtype=np.int32),
+            check_bool(capacity_probing, "capacity_probing"),
+            check_bool(diamond_cuts, "diamond_cuts"),
         )
-    lag = _optional_count(bench_lag, "bench_lag")
-    bins = None
-    if bin_sequence is not None:
-        bins = np.asarray(bin_sequence)
-        if bins.shape != (n,) or bins.dtype.kind not in "iu":
-            raise InvalidInput(
-                f"bin_sequence must be an integer array of shape ({n},); got {bins.shape} {bins.dtype}"
-            )
-        if bins.size and (bins.min() < -(2**31) or bins.max() >= 2**31):
-            raise InvalidInput("bin_sequence must fit in 32-bit integers")
-        bins = np.ascontiguousarray(bins, dtype=np.int32)
-    inner = _ext._schedule_phase_benches(
-        np.ascontiguousarray(phase, dtype=np.int32),
-        blocks.coords,
-        blocks.tonnes,
-        blocks.attributes,
-        arcs_array(precedence_arcs, n),
-        horizon,
-        list(destinations),
-        list(capacities),
-        0 if lag is None else lag,
-        _optional_count(sinking_rate_benches_per_period, "sinking_rate_benches_per_period"),
-        int(exact_threshold_block_periods),
-        _optional_count(max_memory_bytes, "max_memory_bytes"),
-        int(seed),
-        bins,
-        _flag(capacity_probing, "capacity_probing"),
-        _flag(diamond_cuts, "diamond_cuts"),
     )
-    return OpenPitScheduleResult(inner)
 
 
-class PhaseBenchmarkResult:
+class PhaseBenchmarkResult(_RustWrapper):
     """Designed schedule-driven phases against designed nested-shell phases.
 
     :func:`benchmark_designed_phases` returns it. Each path has a designed block set
@@ -583,12 +551,8 @@ class PhaseBenchmarkResult:
     feasible solution exists for.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._PhaseBenchmark) -> None:
-        if not isinstance(inner, _ext._PhaseBenchmark):
-            raise InvalidInput("PhaseBenchmarkResult wraps a benchmark from benchmark_designed_phases")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._PhaseBenchmark
 
     @property
     def v_lp(self) -> float:
@@ -665,14 +629,6 @@ class PhaseBenchmarkResult:
     def from_json(data: str) -> PhaseBenchmarkResult:
         return PhaseBenchmarkResult(_ext._PhaseBenchmark.from_json(data))
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (PhaseBenchmarkResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, PhaseBenchmarkResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         return (
             f"PhaseBenchmarkResult(v_sd={self.v_sd:.6g}, v_ns={self.v_ns:.6g}, "
@@ -681,15 +637,10 @@ class PhaseBenchmarkResult:
 
 
 def _design(phase_id: Any, fraction: Any, n: int, what: str) -> tuple[np.ndarray, np.ndarray]:
-    phase = np.asarray(phase_id)
-    if phase.shape != (n,) or phase.dtype.kind not in "iu":
-        raise InvalidInput(
-            f"{what}_phase_id must be an integer array of shape ({n},); got {phase.shape} {phase.dtype}"
-        )
-    f = np.ones(n) if fraction is None else floats(fraction, f"{what}_fraction")
-    if f.shape != (n,):
-        raise InvalidInput(f"{what}_fraction must have shape ({n},); got {f.shape}")
-    return np.ascontiguousarray(phase, dtype=np.int32), np.ascontiguousarray(f, dtype=np.float64)
+    return (
+        as_ints(phase_id, f"{what}_phase_id", shape=(n,), dtype=np.int32),
+        np.ones(n) if fraction is None else as_floats(fraction, f"{what}_fraction", shape=(n,)),
+    )
 
 
 def benchmark_designed_phases(
@@ -744,19 +695,18 @@ def benchmark_designed_phases(
     InvalidInput
         Bad shapes, phase ids below -1, fractions outside [0, 1], or a path with no block.
     """
-    if not isinstance(dbs_result, OpenPitScheduleResult):
-        raise InvalidInput("dbs_result must be an OpenPitScheduleResult")
+    check_instance(dbs_result, OpenPitScheduleResult, "dbs_result")
     n = dbs_result.num_blocks
     dp, df = _design(design_phase_id, design_fraction, n, "design")
     sp, sf = _design(nested_shell_phase_id, nested_shell_fraction, n, "nested_shell")
-    lag = _optional_count(bench_lag, "bench_lag")
-    inner = _ext._benchmark_designed_phases(
-        dbs_result._inner,
-        arcs_array(precedence_arcs, n),
-        dp,
-        df,
-        sp,
-        sf,
-        0 if lag is None else lag,
+    return PhaseBenchmarkResult(
+        _ext._benchmark_designed_phases(
+            dbs_result._inner,
+            as_arcs(precedence_arcs, n=n),
+            dp,
+            df,
+            sp,
+            sf,
+            check_int(bench_lag, "bench_lag"),
+        )
     )
-    return PhaseBenchmarkResult(inner)

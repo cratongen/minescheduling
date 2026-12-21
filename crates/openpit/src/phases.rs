@@ -3,12 +3,13 @@
 //! deferral by morphological opening or by an exact minimum-width MIP.
 
 use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipStatus, Sense};
+use minescheduling_core::error::{check_all_finite, check_all_nonneg, check_len, invalid};
 use minescheduling_core::search::mip_settings;
 use minescheduling_core::toposort::expected_extraction_time;
-use minescheduling_core::{PrecedenceGraph, Result, SchedulingError, UnitSettings, topo_order};
+use minescheduling_core::{PrecedenceGraph, Result, SchedulingError, impl_json, topo_order};
 use serde::{Deserialize, Serialize};
 
-use crate::dbs::{BlockInput, DbsSettings, OpenPitSchedule};
+use crate::dbs::{BlockInput, OpenPitSchedule, feasible_only, inherited_settings};
 use crate::panels::schedule_phase_benches;
 
 /// Regular parent grid of the scheduled blocks: `count` cells of `size` metres, and the
@@ -93,16 +94,33 @@ pub struct PhaseDesign {
     pub num_phases: usize,
 }
 
-impl PhaseDesign {
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| SchedulingError::InvalidInput(format!("phase design to_json: {e}")))
-    }
+impl_json!(PhaseDesign, "phase design");
 
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text)
-            .map_err(|e| SchedulingError::InvalidInput(format!("phase design from_json: {e}")))
+fn weighted_mean(items: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (mut num, mut den, mut sum, mut count) = (0.0, 0.0, 0.0, 0usize);
+    for (v, w) in items {
+        num += v * w;
+        den += w;
+        sum += v;
+        count += 1;
     }
+    if den > 0.0 {
+        num / den
+    } else if count > 0 {
+        sum / count as f64
+    } else {
+        0.0
+    }
+}
+
+fn expand_segments(n: usize, ends: &[usize]) -> Vec<usize> {
+    let mut seg = vec![0usize; n];
+    let mut start = 0;
+    for (s, &e) in ends.iter().enumerate() {
+        seg[start..e].fill(s);
+        start = e;
+    }
+    seg
 }
 
 /// Exact partition of sorted values into `k` contiguous segments minimizing the weighted
@@ -116,31 +134,22 @@ pub fn cluster_1d(
     upper: f64,
 ) -> Result<(Vec<usize>, f64)> {
     let n = values.len();
-    if masses.len() != n {
-        return Err(SchedulingError::InvalidInput(format!(
-            "cluster_1d got {n} values and {} masses",
-            masses.len()
-        )));
-    }
+    check_len(masses.len(), n, "masses")?;
     if k == 0 || k > n {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "cannot split {n} distinct values into {k} phases"
         )));
     }
     if values.windows(2).any(|w| !(w[0] < w[1])) {
-        return Err(SchedulingError::InvalidInput(
-            "cluster_1d values must be strictly increasing".into(),
-        ));
+        return Err(invalid("cluster_1d values must be strictly increasing"));
     }
     let total: f64 = masses.iter().sum();
     let shift = if total > 0.0 {
-        values.iter().zip(masses).map(|(v, m)| v * m).sum::<f64>() / total
+        weighted_mean(values.iter().copied().zip(masses.iter().copied()))
     } else {
         0.0
     };
-    let mut pm = vec![0.0; n + 1];
-    let mut p1 = vec![0.0; n + 1];
-    let mut p2 = vec![0.0; n + 1];
+    let (mut pm, mut p1, mut p2) = (vec![0.0; n + 1], vec![0.0; n + 1], vec![0.0; n + 1]);
     for i in 0..n {
         let v = values[i] - shift;
         pm[i + 1] = pm[i] + masses[i];
@@ -167,15 +176,13 @@ pub fn cluster_1d(
     f[0] = 0.0;
     for j in 1..=k {
         for b in j..=n {
-            let mut best = inf;
-            let mut arg = usize::MAX;
+            let (mut best, mut arg) = (inf, usize::MAX);
             for a in (j - 1)..b {
                 let prev = f[(j - 1) * (n + 1) + a];
                 if prev < inf && fits(a, b) {
                     let c = prev + cost(a, b);
                     if c < best {
-                        best = c;
-                        arg = a;
+                        (best, arg) = (c, a);
                     }
                 }
             }
@@ -184,7 +191,7 @@ pub fn cluster_1d(
         }
     }
     if f[k * (n + 1) + n] == inf {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "no split of {n} distinct expected extraction times into {k} phases keeps every phase \
              within [{lower}, {upper}] t; widen phase_tonnes_bounds or lower num_phases"
         )));
@@ -199,14 +206,13 @@ pub fn cluster_1d(
     let mut total_cost = 0.0;
     let mut a = 0;
     for &e in &ends {
-        let m: f64 = masses[a..e].iter().sum();
-        if m > 0.0 {
-            let mu = values[a..e]
-                .iter()
-                .zip(&masses[a..e])
-                .map(|(v, w)| v * w)
-                .sum::<f64>()
-                / m;
+        if masses[a..e].iter().sum::<f64>() > 0.0 {
+            let mu = weighted_mean(
+                values[a..e]
+                    .iter()
+                    .copied()
+                    .zip(masses[a..e].iter().copied()),
+            );
             total_cost += values[a..e]
                 .iter()
                 .zip(&masses[a..e])
@@ -227,7 +233,7 @@ struct Layout {
 fn layout(grid: &GridShape, n: usize) -> Result<Layout> {
     let count = grid.count.map(|c| c as usize);
     if count.contains(&0) || grid.size.iter().any(|s| !(s.is_finite() && *s > 0.0)) {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "grid count {:?} and size {:?} must be positive",
             grid.count, grid.size
         )));
@@ -236,23 +242,13 @@ fn layout(grid: &GridShape, n: usize) -> Result<Layout> {
     let mut block_of_cell = vec![u32::MAX; cells];
     let cell_of_block: Vec<usize> = match &grid.index {
         None => {
-            if cells != n {
-                return Err(SchedulingError::InvalidInput(format!(
-                    "a {:?} grid has {cells} cells; the schedule has {n} blocks",
-                    grid.count
-                )));
-            }
+            check_len(cells, n, &format!("{:?} grid cells", grid.count))?;
             (0..n).collect()
         }
         Some(index) => {
-            if index.len() != n {
-                return Err(SchedulingError::InvalidInput(format!(
-                    "masked index has {} rows; the schedule has {n} blocks",
-                    index.len()
-                )));
-            }
+            check_len(index.len(), n, "masked index")?;
             if let Some(i) = index.iter().position(|&c| c as usize >= cells) {
-                return Err(SchedulingError::InvalidInput(format!(
+                return Err(invalid(format!(
                     "masked index[{i}] is outside the {cells}-cell grid"
                 )));
             }
@@ -261,9 +257,7 @@ fn layout(grid: &GridShape, n: usize) -> Result<Layout> {
     };
     for (b, &c) in cell_of_block.iter().enumerate() {
         if block_of_cell[c] != u32::MAX {
-            return Err(SchedulingError::InvalidInput(format!(
-                "masked index names cell {c} twice"
-            )));
+            return Err(invalid(format!("masked index names cell {c} twice")));
         }
         block_of_cell[c] = b as u32;
     }
@@ -302,22 +296,12 @@ fn footprint(lay: &Layout, size: [f64; 3], width: f64) -> (usize, usize, Vec<(us
 /// Bench-by-bench opening of `set` by a disc of diameter `width` metres: the union of every
 /// placement of the disc footprint that fits inside the set on its bench.
 fn opening(set: &[bool], lay: &Layout, size: [f64; 3], width: f64) -> Vec<bool> {
-    let [nx, ny, nz] = lay.count;
-    let (wx, wy, offsets) = footprint(lay, size, width);
-    let inside = |ix: usize, iy: usize, iz: usize| {
-        let b = lay.block_of_cell[ix + nx * (iy + ny * iz)];
-        b != u32::MAX && set[b as usize]
-    };
+    let fp = footprint(lay, size, width);
     let mut out = vec![false; set.len()];
-    for iz in 0..nz {
-        for iy in 0..=(ny - wy) {
-            for ix in 0..=(nx - wx) {
-                if offsets.iter().all(|&(a, b)| inside(ix + a, iy + b, iz)) {
-                    for &(a, b) in &offsets {
-                        let blk = lay.block_of_cell[ix + a + nx * (iy + b + ny * iz)];
-                        out[blk as usize] = true;
-                    }
-                }
+    for iz in 0..lay.count[2] {
+        for cells in placements(lay, &fp, iz, |b| set[b]) {
+            for b in cells {
+                out[b] = true;
             }
         }
     }
@@ -454,15 +438,7 @@ fn phase_bench_npv(
         tonnes: sched.tonnes.clone(),
         attributes: sched.attributes.clone(),
     };
-    let settings = DbsSettings {
-        engine: UnitSettings {
-            max_memory_bytes: sched.max_memory_bytes,
-            seed: sched.seed,
-            ..UnitSettings::default()
-        },
-        sinking_rate_benches_per_period: sched.sinking_rate_benches_per_period,
-    };
-    match schedule_phase_benches(
+    Ok(feasible_only(schedule_phase_benches(
         blocks,
         phase,
         arcs.to_vec(),
@@ -470,12 +446,9 @@ fn phase_bench_npv(
         &sched.destinations,
         &sched.capacities,
         bench_lag,
-        &settings,
-    ) {
-        Ok(s) => Ok(Some(s.npv)),
-        Err(SchedulingError::InfeasibleSchedule { .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
+        &inherited_settings(sched),
+    ))?
+    .map(|s| s.npv))
 }
 
 /// Connected components of each phase increment in the undirected precedence graph, each
@@ -524,14 +497,7 @@ fn increment_components(
     for (_, blocks) in by_root {
         out[phase_id[blocks[0]] as usize].push(blocks);
     }
-    let mean = |c: &Vec<usize>| {
-        let w: f64 = c.iter().map(|&i| tonnes[i]).sum();
-        if w > 0.0 {
-            c.iter().map(|&i| tonnes[i] * tbar[i]).sum::<f64>() / w
-        } else {
-            c.iter().map(|&i| tbar[i]).sum::<f64>() / c.len() as f64
-        }
-    };
+    let mean = |c: &Vec<usize>| weighted_mean(c.iter().map(|&i| (tbar[i], tonnes[i])));
     for comps in &mut out {
         comps.sort_by(|a, b| mean(a).total_cmp(&mean(b)).then(a[0].cmp(&b[0])));
     }
@@ -564,14 +530,12 @@ fn read_source(source: &PhaseSource) -> Result<SourceView> {
     match *source {
         PhaseSource::Schedules(runs) => {
             let Some(first) = runs.first() else {
-                return Err(SchedulingError::InvalidInput(
-                    "phase generation needs at least one schedule".into(),
-                ));
+                return Err(invalid("phase generation needs at least one schedule"));
             };
             let (n, tt) = (first.num_blocks(), first.num_periods());
             for (r, s) in runs.iter().enumerate() {
                 if s.num_blocks() != n || s.num_periods() != tt || s.coords != first.coords {
-                    return Err(SchedulingError::InvalidInput(format!(
+                    return Err(invalid(format!(
                         "schedule {r} has {} blocks over {} periods or other block centroids; \
                          schedule 0 has {n} blocks over {tt} periods",
                         s.num_blocks(),
@@ -598,18 +562,14 @@ fn read_source(source: &PhaseSource) -> Result<SourceView> {
             seed,
         } => {
             if tt == 0 || y_lp.len() % tt != 0 || value.len() * tt != y_lp.len() {
-                return Err(SchedulingError::InvalidInput(format!(
+                return Err(invalid(format!(
                     "a stochastic source needs N * T LP fractions and N values; got {} fractions, \
                      {} values, and T = {tt}",
                     y_lp.len(),
                     value.len()
                 )));
             }
-            if let Some(i) = y_lp.iter().position(|y| !y.is_finite()) {
-                return Err(SchedulingError::InvalidInput(format!(
-                    "stochastic LP fraction {i} is not finite"
-                )));
-            }
+            check_all_finite(y_lp, "stochastic LP fraction")?;
             Ok((
                 expected_extraction_time(y_lp, tt),
                 tt,
@@ -634,39 +594,25 @@ pub fn generate_schedule_phases(
 ) -> Result<PhaseDesign> {
     let (tbar, tt, default_tonnes, value, v_lp, v_dbs, seed) = read_source(source)?;
     let n = tbar.len();
-    let tonnes = match (tonnes, default_tonnes) {
-        (Some(t), _) | (None, Some(t)) => t,
-        (None, None) => {
-            return Err(SchedulingError::InvalidInput(
-                "a stochastic schedule carries no tonnes; pass them".into(),
-            ));
-        }
-    };
-    if tonnes.len() != n {
-        return Err(SchedulingError::InvalidInput(format!(
-            "tonnes has {} entries; the schedule has {n} blocks",
-            tonnes.len()
-        )));
-    }
-    if let Some(i) = tonnes.iter().position(|t| !(t.is_finite() && *t >= 0.0)) {
-        return Err(SchedulingError::InvalidInput(format!(
-            "tonnes[{i}] must be finite and >= 0"
-        )));
-    }
+    let tonnes = tonnes
+        .or(default_tonnes)
+        .ok_or_else(|| invalid("a stochastic schedule carries no tonnes; pass them"))?;
+    check_len(tonnes.len(), n, "tonnes")?;
+    check_all_nonneg(&tonnes, "tonnes")?;
     let (wm, wpb) = (settings.min_mining_width_m, settings.min_pushback_width_m);
     if !(wm.is_finite() && wm > 0.0 && wpb.is_finite() && wpb > 0.0) {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "minimum widths must be finite and > 0; got {wm} and {wpb}"
         )));
     }
     if wpb < wm {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "min_pushback_width_m ({wpb}) must be at least min_mining_width_m ({wm})"
         )));
     }
     let (lo, hi) = settings.phase_tonnes_bounds;
     if !(lo.is_finite() && hi.is_finite() && lo >= 0.0 && hi > 0.0 && lo <= hi) {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "phase_tonnes_bounds must satisfy 0 <= lower <= upper; got ({lo}, {hi})"
         )));
     }
@@ -684,24 +630,19 @@ pub fn generate_schedule_phases(
     levels.sort_unstable();
     levels.dedup();
     if levels.is_empty() {
-        return Err(SchedulingError::InvalidInput(
-            "no block has an expected extraction time inside the horizon".into(),
+        return Err(invalid(
+            "no block has an expected extraction time inside the horizon",
         ));
     }
     let k = match settings.num_phases {
-        Some(0) => {
-            return Err(SchedulingError::InvalidInput(
-                "num_phases must be at least 1".into(),
-            ));
-        }
+        Some(0) => return Err(invalid("num_phases must be at least 1")),
         Some(k) if k > levels.len() => {
-            return Err(SchedulingError::InvalidInput(format!(
+            return Err(invalid(format!(
                 "num_phases {k} exceeds the {} distinct expected extraction times",
                 levels.len()
             )));
         }
-        Some(k) => Some(k),
-        None => None,
+        other => other,
     };
     let mut masses = vec![0.0; levels.len()];
     let level_of = |kk: i64| levels.binary_search(&kk).expect("level exists");
@@ -720,8 +661,8 @@ pub fn generate_schedule_phases(
     let (k, (ends, clustering_cost)) = match k {
         Some(k) => (k, split(k)?),
         None => {
-            let mut found = None;
             let mut last = None;
+            let mut found = None;
             for k in (1..=tt.min(levels.len())).rev() {
                 match split(k) {
                     Ok(s) => {
@@ -731,20 +672,10 @@ pub fn generate_schedule_phases(
                     Err(e) => last = Some(e),
                 }
             }
-            match found {
-                Some(f) => f,
-                None => return Err(last.expect("at least one phase count was tried")),
-            }
+            found.ok_or_else(|| last.expect("at least one phase count was tried"))?
         }
     };
-    let mut segment_of_level = vec![0usize; levels.len()];
-    let mut start = 0;
-    for (s, &e) in ends.iter().enumerate() {
-        for l in start..e {
-            segment_of_level[l] = s;
-        }
-        start = e;
-    }
+    let segment_of_level = expand_segments(levels.len(), &ends);
     let thresholds = ends.iter().map(|&e| values[e - 1]).collect();
     let assign = |segment_of_level: &[usize]| {
         let mut phase: Vec<i32> = key
@@ -776,17 +707,10 @@ pub fn generate_schedule_phases(
         if kk == 0 || kk > levels.len() {
             return Ok(None);
         }
-        let ends = match split(kk) {
-            Ok((ends, _)) => ends,
-            Err(_) => return Ok(None),
+        let Ok((ends, _)) = split(kk) else {
+            return Ok(None);
         };
-        let mut seg = vec![0usize; levels.len()];
-        let mut start = 0;
-        for (s, &e) in ends.iter().enumerate() {
-            seg[start..e].fill(s);
-            start = e;
-        }
-        bench_npv(&assign(&seg))
+        bench_npv(&assign(&expand_segments(levels.len(), &ends)))
     };
     let v_sd_undesigned = undesigned(k)?;
     let v_sd_undesigned_k_pm1 = (undesigned(k - 1)?, undesigned(k + 1)?);
@@ -804,13 +728,12 @@ pub fn generate_schedule_phases(
     let mu: Vec<f64> = (0..k)
         .map(|s| {
             let a = if s == 0 { 0 } else { ends[s - 1] };
-            let (v, m) = (&values[a..ends[s]], &masses[a..ends[s]]);
-            let w: f64 = m.iter().sum();
-            if w > 0.0 {
-                v.iter().zip(m).map(|(v, m)| v * m).sum::<f64>() / w
-            } else {
-                v.iter().sum::<f64>() / v.len() as f64
-            }
+            weighted_mean(
+                values[a..ends[s]]
+                    .iter()
+                    .copied()
+                    .zip(masses[a..ends[s]].iter().copied()),
+            )
         })
         .chain([tt as f64 + 1.0])
         .collect();
@@ -878,7 +801,7 @@ pub fn generate_schedule_phases(
     let comps = increment_components(&phase_id, k, &graph, &tonnes, &tbar);
     let empty_phases: Vec<usize> = (0..k).filter(|&ph| comps[ph].is_empty()).collect();
     if empty_phases.len() == k {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "the width rule (mining {wm} m, pushback {wpb} m) leaves no block in any of the {k} \
              phases; lower the widths"
         )));

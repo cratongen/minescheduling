@@ -3,19 +3,13 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::NeumaierSum;
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::balance::rel_err;
+use minescheduling_core::error::{check_len, check_nonneg, invalid};
+use minescheduling_core::{Result, SchedulingError, impl_json};
 use serde::{Deserialize, Serialize};
 
 /// Relative tolerance of the mass, metal, and inventory balances.
 pub const BALANCE_TOL: f64 = 1e-9;
-
-fn bad(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
-
-fn rel(a: f64, b: f64) -> f64 {
-    (a - b).abs() / a.abs().max(b.abs()).max(1.0)
-}
 
 /// A destination as the report sees it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,25 +67,20 @@ impl PeriodReport {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_slice())
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("PeriodReport to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text).map_err(|e| bad(format!("PeriodReport from_json: {e}")))
-    }
 }
 
+impl_json!(PeriodReport, "PeriodReport");
+
 fn check(inp: &ReportInput) -> Result<(usize, usize, usize, usize)> {
-    let tt = inp.labels.len();
-    let (nd, nk, na) = (
+    let (tt, nd, nk, na, nf) = (
+        inp.labels.len(),
         inp.destinations.len(),
         inp.stockpiles.len(),
         inp.attributes.len(),
+        inp.flow_period.len(),
     );
     if tt == 0 {
-        return Err(bad("a report needs at least one period"));
+        return Err(invalid("a report needs at least one period"));
     }
     for (what, len, want) in [
         ("duration_years", inp.duration_years.len(), tt),
@@ -100,46 +89,38 @@ fn check(inp: &ReportInput) -> Result<(usize, usize, usize, usize)> {
         ("mined_metal", inp.mined_metal.len(), tt * na),
         ("cash_flow", inp.cash_flow.len(), tt),
         ("stockpile_bin_closing", inp.stockpile_bin_closing.len(), nk),
-        ("flow_source", inp.flow_source.len(), inp.flow_period.len()),
-        ("flow_sink", inp.flow_sink.len(), inp.flow_period.len()),
-        ("flow_tonnes", inp.flow_tonnes.len(), inp.flow_period.len()),
-        (
-            "flow_metal",
-            inp.flow_metal.len(),
-            inp.flow_period.len() * na,
-        ),
+        ("flow_source", inp.flow_source.len(), nf),
+        ("flow_sink", inp.flow_sink.len(), nf),
+        ("flow_tonnes", inp.flow_tonnes.len(), nf),
+        ("flow_metal", inp.flow_metal.len(), nf * na),
     ] {
-        if len != want {
-            return Err(bad(format!("{what} has {len} entries; expected {want}")));
-        }
+        check_len(len, want, what)?;
     }
     for (k, bins) in inp.stockpile_bin_closing.iter().enumerate() {
-        if bins.is_empty() || bins.len() % tt != 0 {
-            return Err(bad(format!(
+        if bins.is_empty() || !bins.len().is_multiple_of(tt) {
+            return Err(invalid(format!(
                 "closing inventory of stockpile {k} has {} entries, not a positive multiple of {tt}",
                 bins.len()
             )));
         }
     }
-    for f in 0..inp.flow_period.len() {
+    for f in 0..nf {
         let (t, src, sink) = (
             inp.flow_period[f] as usize,
             inp.flow_source[f],
             inp.flow_sink[f] as usize,
         );
         if t >= tt || sink >= nd + nk || src < -1 || src >= nk as i32 {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "flow {f} (period {t}, source {src}, sink {sink}) is out of range"
             )));
         }
         if src >= 0 && sink >= nd {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "flow {f} moves stockpile material into a stockpile"
             )));
         }
-        if !(inp.flow_tonnes[f].is_finite() && inp.flow_tonnes[f] >= 0.0) {
-            return Err(bad(format!("flow {f} has tonnes {}", inp.flow_tonnes[f])));
-        }
+        check_nonneg(inp.flow_tonnes[f], &format!("flow_tonnes[{f}]"))?;
     }
     for d in &inp.destinations {
         if let Some(a) = &d.metal_attribute
@@ -173,15 +154,19 @@ fn check(inp: &ReportInput) -> Result<(usize, usize, usize, usize)> {
 /// than 1e-9 relative.
 pub fn summarize(inp: &ReportInput) -> Result<PeriodReport> {
     let (tt, nd, nk, na) = check(inp)?;
-    let sums = |k: usize| -> Vec<NeumaierSum> { (0..k).map(|_| NeumaierSum::new()).collect() };
-    let mut pit_t = sums(tt);
-    let mut pit_m = sums(tt * na);
-    let mut ore = sums(tt);
-    let mut waste = sums(tt);
-    let mut feed = sums(tt * nd);
-    let mut feed_m = sums(tt * nd * na);
-    let mut inflow = sums(tt * nk);
-    let mut reclaim = sums(tt * nk);
+    let (mut pit_t, mut pit_m) = (
+        vec![NeumaierSum::new(); tt],
+        vec![NeumaierSum::new(); tt * na],
+    );
+    let (mut ore, mut waste) = (vec![NeumaierSum::new(); tt], vec![NeumaierSum::new(); tt]);
+    let (mut feed, mut feed_m) = (
+        vec![NeumaierSum::new(); tt * nd],
+        vec![NeumaierSum::new(); tt * nd * na],
+    );
+    let (mut inflow, mut reclaim) = (
+        vec![NeumaierSum::new(); tt * nk],
+        vec![NeumaierSum::new(); tt * nk],
+    );
     for f in 0..inp.flow_period.len() {
         let (t, src, sink) = (
             inp.flow_period[f] as usize,
@@ -204,44 +189,49 @@ pub fn summarize(inp: &ReportInput) -> Result<PeriodReport> {
                 feed_m[(t * nd + sink) * na + a].add(metal[a]);
             }
             if src < 0 {
-                if inp.destinations[sink].processing {
-                    ore[t].add(tonnes);
+                let target = if inp.destinations[sink].processing {
+                    &mut ore[t]
                 } else {
-                    waste[t].add(tonnes);
-                }
+                    &mut waste[t]
+                };
+                target.add(tonnes);
             }
         } else {
             inflow[t * nk + sink - nd].add(tonnes);
         }
     }
-    let total =
-        |v: Vec<NeumaierSum>| -> Vec<f64> { v.into_iter().map(NeumaierSum::total).collect() };
+    let total = |v: Vec<NeumaierSum>| v.into_iter().map(NeumaierSum::total).collect::<Vec<_>>();
     let (pit_t, pit_m, ore, waste) = (total(pit_t), total(pit_m), total(ore), total(waste));
     let (feed, feed_m, inflow, reclaim) =
         (total(feed), total(feed_m), total(inflow), total(reclaim));
 
     let mut worst = 0.0f64;
-    let fail = |msg: String| Err(SchedulingError::SolverError(msg));
-    for t in 0..tt {
-        let e = rel(inp.mined_tonnes[t], pit_t[t]);
+    let mut check_bal = |e: f64, msg: &dyn Fn() -> String| -> Result<()> {
         worst = worst.max(e);
         if e > BALANCE_TOL {
-            return fail(format!(
+            return Err(SchedulingError::SolverError(msg()));
+        }
+        Ok(())
+    };
+    for t in 0..tt {
+        check_bal(rel_err(inp.mined_tonnes[t], pit_t[t]), &|| {
+            format!(
                 "period {t} mines {} t but its flows leave the pit with {} t",
                 inp.mined_tonnes[t], pit_t[t]
-            ));
-        }
+            )
+        })?;
         for a in 0..na {
-            let e = rel(inp.mined_metal[t * na + a], pit_m[t * na + a]);
-            worst = worst.max(e);
-            if e > BALANCE_TOL {
-                return fail(format!(
-                    "period {t} mines {} of {} metal but its flows carry {}",
-                    inp.mined_metal[t * na + a],
-                    inp.attributes[a],
-                    pit_m[t * na + a]
-                ));
-            }
+            check_bal(
+                rel_err(inp.mined_metal[t * na + a], pit_m[t * na + a]),
+                &|| {
+                    format!(
+                        "period {t} mines {} of {} metal but its flows carry {}",
+                        inp.mined_metal[t * na + a],
+                        inp.attributes[a],
+                        pit_m[t * na + a]
+                    )
+                },
+            )?;
         }
     }
     let mut closing = vec![vec![0.0; tt]; nk];
@@ -253,15 +243,12 @@ pub fn summarize(inp: &ReportInput) -> Result<PeriodReport> {
             let open = if t == 0 { 0.0 } else { closing[k][t - 1] };
             let expect = open + inflow[t * nk + k] - reclaim[t * nk + k];
             let scale = open.max(inflow[t * nk + k]).max(closing[k][t]).max(1.0);
-            let e = (closing[k][t] - expect).abs() / scale;
-            worst = worst.max(e);
-            if e > BALANCE_TOL {
-                return fail(format!(
-                    "stockpile {:?} closes period {t} with {} t; opening plus inflow minus \
-                     reclaim is {expect} t",
+            check_bal((closing[k][t] - expect).abs() / scale, &|| {
+                format!(
+                    "stockpile {:?} closes period {t} with {} t; opening plus inflow minus reclaim is {expect} t",
                     inp.stockpiles[k], closing[k][t]
-                ));
-            }
+                )
+            })?;
         }
     }
 
@@ -363,8 +350,8 @@ pub fn summarize(inp: &ReportInput) -> Result<PeriodReport> {
     let mut npv = NeumaierSum::new();
     let cum = dcf
         .iter()
-        .map(|v| {
-            npv.add(*v);
+        .map(|&v| {
+            npv.add(v);
             npv.total()
         })
         .collect();
@@ -373,17 +360,12 @@ pub fn summarize(inp: &ReportInput) -> Result<PeriodReport> {
     push("cumulative_npv".into(), cum, None);
     push("lp_upper_bound".into(), vec![inp.lp_upper_bound; tt], None);
     for (name, values) in &inp.extra {
-        if values.len() != tt {
-            return Err(bad(format!(
-                "extra column {name:?} has {} entries; the report has {tt} periods",
-                values.len()
-            )));
-        }
+        check_len(values.len(), tt, &format!("extra column {name:?}"))?;
         push(name.clone(), values.clone(), None);
     }
     for (i, (name, _)) in cols.iter().enumerate() {
         if cols[..i].iter().any(|(n, _)| n == name) {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "two report columns are named {name:?}; rename a destination, stockpile, or attribute"
             )));
         }

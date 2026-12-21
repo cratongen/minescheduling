@@ -2,10 +2,14 @@
 //! and the phase-bench schedule of each designed phase set, under the horizon, destinations,
 //! capacities, sinking rate, memory budget, and seed of a block schedule.
 
-use minescheduling_core::{Result, SchedulingError, UnitSettings};
+use minescheduling_core::error::invalid;
+use minescheduling_core::{Result, UnitSettings, impl_json};
 use serde::{Deserialize, Serialize};
 
-use crate::dbs::{BlockInput, DbsSettings, OpenPitSchedule, schedule_openpit_dbs};
+use crate::dbs::{
+    BlockInput, DbsSettings, OpenPitSchedule, feasible_only, inherited_settings,
+    schedule_openpit_dbs,
+};
 use crate::panels::schedule_phase_benches;
 
 /// One phase path on its designed block set `B_D`.
@@ -43,37 +47,26 @@ impl PhaseBenchmark {
         self.schedule_driven.v_lp_design.map(|v| v - self.v_lp)
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| SchedulingError::InvalidInput(format!("phase benchmark to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let out: Self = serde_json::from_str(text).map_err(|e| {
-            SchedulingError::InvalidInput(format!("phase benchmark from_json: {e}"))
-        })?;
-        for path in [&out.schedule_driven, &out.nested_shell] {
+    fn check_json(&self) -> Result<()> {
+        for path in [&self.schedule_driven, &self.nested_shell] {
             if let Some(s) = &path.schedule {
                 if s.num_blocks() != path.blocks.len() {
-                    return Err(SchedulingError::InvalidInput(
-                        "phase benchmark from_json: schedule and block list disagree".into(),
+                    return Err(invalid(
+                        "phase benchmark from_json: schedule and block list disagree",
                     ));
                 }
                 s.verify_balance()?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
-/// `None` for an infeasible schedule, the error for anything else.
-fn feasible<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(SchedulingError::InfeasibleSchedule { .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
+impl_json!(
+    PhaseBenchmark,
+    "phase benchmark",
+    PhaseBenchmark::check_json
+);
 
 fn designed_path(
     sched: &OpenPitSchedule,
@@ -85,14 +78,14 @@ fn designed_path(
 ) -> Result<DesignedPath> {
     let n = sched.num_blocks();
     if phase.len() != n || fraction.len() != n {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "{what} has {} phase ids and {} fractions; the schedule has {n} blocks",
             phase.len(),
             fraction.len()
         )));
     }
     if let Some(i) = phase.iter().position(|&p| p < -1) {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "{what} phase id [{i}] = {} is below -1",
             phase[i]
         )));
@@ -101,7 +94,7 @@ fn designed_path(
         .iter()
         .position(|f| !(f.is_finite() && (0.0..=1.0).contains(f)))
     {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "{what} fraction [{i}] = {} is outside [0, 1]",
             fraction[i]
         )));
@@ -111,7 +104,7 @@ fn designed_path(
         .map(|i| i as u32)
         .collect();
     if blocks.is_empty() {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "{what} puts no block with a positive fraction in a phase"
         )));
     }
@@ -140,20 +133,16 @@ fn designed_path(
         .map(|&(i, j)| (sub[i as usize], sub[j as usize]))
         .collect();
     let sub_phase: Vec<i32> = blocks.iter().map(|&b| phase[b as usize]).collect();
-    let engine = UnitSettings {
-        max_memory_bytes: sched.max_memory_bytes,
-        seed: sched.seed,
-        ..UnitSettings::default()
-    };
+    let panel_settings = inherited_settings(sched);
     // Only the LP bound of the block schedule is reported, so skip its exact MIP.
     let lp_settings = DbsSettings {
         engine: UnitSettings {
             exact_threshold: 0,
-            ..engine.clone()
+            ..panel_settings.engine.clone()
         },
-        sinking_rate_benches_per_period: sched.sinking_rate_benches_per_period,
+        ..panel_settings
     };
-    let v_lp_design = feasible(schedule_openpit_dbs(
+    let v_lp_design = feasible_only(schedule_openpit_dbs(
         input.clone(),
         sub_arcs.clone(),
         &sched.horizon,
@@ -162,11 +151,7 @@ fn designed_path(
         &lp_settings,
     ))?
     .map(|s| s.lp_upper_bound);
-    let panel_settings = DbsSettings {
-        engine,
-        sinking_rate_benches_per_period: sched.sinking_rate_benches_per_period,
-    };
-    let schedule = feasible(schedule_phase_benches(
+    let schedule = feasible_only(schedule_phase_benches(
         input,
         &sub_phase,
         sub_arcs,
@@ -196,7 +181,7 @@ pub fn benchmark_designed_phases(
 ) -> Result<PhaseBenchmark> {
     let n = sched.num_blocks() as u32;
     if let Some(&(i, j)) = arcs.iter().find(|&&(i, j)| i >= n || j >= n) {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "precedence arc ({i}, {j}) is outside [0, {n})"
         )));
     }

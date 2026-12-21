@@ -1,12 +1,9 @@
 //! Grade-binned stockpiles: exact 1D bin-edge optimization, equal-tonnage quantile edges, and
 //! the stockpile specification.
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::error::{check_finite, check_len, check_nonneg, invalid};
+use minescheduling_core::{DestinationRule, Result, impl_json};
 use serde::{Deserialize, Serialize};
-
-fn bad(message: String) -> SchedulingError {
-    SchedulingError::InvalidInput(message)
-}
 
 /// How default bin edges are chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,7 +20,7 @@ impl EdgeMethod {
         match method {
             "dp" => Ok(Self::Dp),
             "quantile" => Ok(Self::Quantile),
-            other => Err(bad(format!(
+            other => Err(invalid(format!(
                 "edge_method {other:?} is not \"dp\" or \"quantile\""
             ))),
         }
@@ -39,22 +36,12 @@ impl EdgeMethod {
 
 /// Distinct ascending grades and their summed tonnes, ignoring zero-tonne entries.
 fn distinct(grades: &[f64], tonnes: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
-    if grades.len() != tonnes.len() {
-        return Err(bad(format!(
-            "grades has {} values and tonnes {}",
-            grades.len(),
-            tonnes.len()
-        )));
-    }
+    check_len(grades.len(), tonnes.len(), "grades")?;
     let mut pairs = Vec::with_capacity(grades.len());
     for (i, (&g, &t)) in grades.iter().zip(tonnes).enumerate() {
-        if !(t.is_finite() && t >= 0.0) {
-            return Err(bad(format!("tonnes[{i}] must be finite and >= 0; got {t}")));
-        }
+        check_nonneg(t, &format!("tonnes[{i}]"))?;
         if t > 0.0 {
-            if !g.is_finite() {
-                return Err(bad(format!("grades[{i}] must be finite; got {g}")));
-            }
+            check_finite(g, &format!("grades[{i}]"))?;
             pairs.push((g, t));
         }
     }
@@ -157,11 +144,11 @@ pub fn bin_edges(
     method: EdgeMethod,
 ) -> Result<(Vec<f64>, f64)> {
     if num_bins == 0 {
-        return Err(bad("num_bins must be at least 1".into()));
+        return Err(invalid("num_bins must be at least 1"));
     }
     let (v, m) = distinct(grades, tonnes)?;
     if v.is_empty() {
-        return Err(bad("no grade has positive tonnes to bin".into()));
+        return Err(invalid("no grade has positive tonnes to bin"));
     }
     let n = v.len();
     let bins = num_bins.min(n);
@@ -220,65 +207,97 @@ impl StockpileSpec {
     pub fn validate(&self) -> Result<()> {
         let name = &self.name;
         if name.is_empty() || self.binning_attribute.is_empty() {
-            return Err(bad(
-                "a stockpile needs a name and a binning_attribute".into()
-            ));
+            return Err(invalid("a stockpile needs a name and a binning_attribute"));
         }
         if self.num_bins == 0 {
-            return Err(bad(format!("stockpile {name:?} needs num_bins >= 1")));
+            return Err(invalid(format!("stockpile {name:?} needs num_bins >= 1")));
         }
         if let Some(e) = &self.bin_edges
             && (e.len() < 2
                 || e.iter().any(|v| !v.is_finite())
                 || e.windows(2).any(|w| !(w[0] < w[1])))
         {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "bin_edges of {name:?} must be at least 2 finite, strictly increasing values"
             )));
         }
         for (what, v) in [("min_grade", self.min_grade), ("max_grade", self.max_grade)] {
-            if let Some(v) = v
-                && !v.is_finite()
-            {
-                return Err(bad(format!("{what} of {name:?} must be finite; got {v}")));
+            if let Some(v) = v {
+                check_finite(v, &format!("{what} of {name:?}"))?;
             }
         }
-        if let Some(c) = self.max_capacity_tonnes
-            && !(c.is_finite() && c >= 0.0)
-        {
-            return Err(bad(format!(
-                "max_capacity_tonnes of {name:?} must be finite and >= 0; got {c}"
-            )));
+        if let Some(c) = self.max_capacity_tonnes {
+            check_nonneg(c, &format!("max_capacity_tonnes of {name:?}"))?;
         }
-        for (what, v) in [
-            ("holding_cost_per_t", self.holding_cost_per_t),
-            ("reclaim_cost_per_t", self.reclaim_cost_per_t),
-        ] {
-            if !(v.is_finite() && v >= 0.0) {
-                return Err(bad(format!(
-                    "{what} of {name:?} must be finite and >= 0; got {v}"
-                )));
-            }
-        }
+        check_nonneg(
+            self.holding_cost_per_t,
+            &format!("holding_cost_per_t of {name:?}"),
+        )?;
+        check_nonneg(
+            self.reclaim_cost_per_t,
+            &format!("reclaim_cost_per_t of {name:?}"),
+        )?;
         if self.reclaim_destinations.is_empty() {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "stockpile {name:?} needs a reclaim destination"
             )));
         }
         Ok(())
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("stockpile to_json: {e}")))
+    /// Resolves `self.reclaim_destinations` to indices in `dests`, checking each exists,
+    /// is a processing destination, and appears once.
+    pub fn resolve_reclaim(&self, dests: &[DestinationRule]) -> Result<Vec<usize>> {
+        let name = &self.name;
+        let mut reclaim = Vec::with_capacity(self.reclaim_destinations.len());
+        for rd in &self.reclaim_destinations {
+            let d = dests.iter().position(|d| &d.name == rd).ok_or_else(|| {
+                invalid(format!(
+                    "stockpile {name:?} reclaims to {rd:?}, which is not a destination"
+                ))
+            })?;
+            if !dests[d].kind.is_processing() {
+                return Err(invalid(format!(
+                    "stockpile {name:?} reclaims to waste destination {rd:?}"
+                )));
+            }
+            if reclaim.contains(&d) {
+                return Err(invalid(format!("stockpile {name:?} names {rd:?} twice")));
+            }
+            reclaim.push(d);
+        }
+        Ok(reclaim)
     }
 
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self =
-            serde_json::from_str(text).map_err(|e| bad(format!("stockpile from_json: {e}")))?;
-        s.validate()?;
-        Ok(s)
+    /// Default lower grade floor: `min_grade` if given, else the breakeven reclaim grade of
+    /// the best reclaim destination paying for binning attribute `q` (or `-inf` if none pays).
+    pub fn default_floor(
+        &self,
+        dests: &[DestinationRule],
+        reclaim: &[usize],
+        dest_attr: &[Option<usize>],
+        q: usize,
+    ) -> f64 {
+        self.min_grade.unwrap_or_else(|| {
+            reclaim
+                .iter()
+                .filter(|&&d| dest_attr[d] == Some(q))
+                .map(|&d| {
+                    let pay = dests[d].recovery * dests[d].net_price;
+                    if pay > 0.0 {
+                        (dests[d].processing_cost_per_t + self.reclaim_cost_per_t) / pay
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+                .fold(f64::NEG_INFINITY, |a, b| {
+                    if a == f64::NEG_INFINITY { b } else { a.min(b) }
+                })
+        })
     }
 }
+
+impl_json!(StockpileSpec, "stockpile", StockpileSpec::validate);
 
 #[cfg(test)]
 mod tests {

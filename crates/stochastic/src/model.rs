@@ -3,16 +3,13 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::NeumaierSum;
-use minescheduling_core::economics::check_destinations;
-use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError};
+use minescheduling_core::economics::{check_destinations, tie_order};
+use minescheduling_core::error::{check_finite, check_nonneg, check_pos, invalid};
+use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError, impl_json};
 use serde::{Deserialize, Serialize};
 
 use crate::stockpile::Pile;
 use crate::store::{RealizationChunkView, RoutedView};
-
-pub(crate) fn invalid(m: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(m.into())
-}
 
 /// What a target row measures in each period and scenario.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,52 +105,55 @@ impl TargetRow {
         auto_penalty_weight: Option<f64>,
         smooth: bool,
     ) -> Result<Self> {
+        let out = Self {
+            name,
+            kind,
+            lower,
+            upper,
+            shortfall_penalty,
+            surplus_penalty,
+            auto_penalty_weight,
+            smooth,
+        };
+        out.validate()?;
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let name = &self.name;
         if name.is_empty() {
             return Err(invalid("a target row needs a non-empty name"));
         }
-        let parsed = TargetKind::parse(&kind)?;
-        if smooth {
+        let parsed = TargetKind::parse(&self.kind)?;
+        if self.smooth {
             if matches!(parsed, TargetKind::Grade { .. }) {
                 return Err(invalid(format!(
                     "target row {name:?} is a grade row, which cannot be smooth"
                 )));
             }
-            if lower.is_some() || upper.is_some() {
+            if self.lower.is_some() || self.upper.is_some() {
                 return Err(invalid(format!(
                     "smooth target row {name:?} takes no lower or upper bounds"
                 )));
             }
-            if shortfall_penalty.is_none() && surplus_penalty.is_none() {
+            if self.shortfall_penalty.is_none() && self.surplus_penalty.is_none() {
                 return Err(invalid(format!(
                     "smooth target row {name:?} needs shortfall_penalty or surplus_penalty"
                 )));
             }
-        } else if lower.is_none() && upper.is_none() {
+        } else if self.lower.is_none() && self.upper.is_none() {
             return Err(invalid(format!(
                 "target row {name:?} needs lower or upper bounds"
             )));
         }
-        if let (Some(l), Some(u)) = (&lower, &upper)
-            && l.len() != u.len()
-        {
-            return Err(invalid(format!(
-                "target row {name:?} has {} lower and {} upper bounds",
-                l.len(),
-                u.len()
-            )));
-        }
-        for (what, side) in [("lower", &lower), ("upper", &upper)] {
-            for (t, v) in side.iter().flatten().enumerate() {
-                if let Some(v) = v
-                    && !(v.is_finite() && *v >= 0.0)
-                {
-                    return Err(invalid(format!(
-                        "target row {name:?} {what}[{t}] must be finite and >= 0; got {v}"
-                    )));
-                }
+        if let (Some(l), Some(u)) = (&self.lower, &self.upper) {
+            if l.len() != u.len() {
+                return Err(invalid(format!(
+                    "target row {name:?} has {} lower and {} upper bounds",
+                    l.len(),
+                    u.len()
+                )));
             }
-        }
-        if let (Some(l), Some(u)) = (&lower, &upper) {
             for (t, (l, u)) in l.iter().zip(u).enumerate() {
                 if let (Some(l), Some(u)) = (l, u)
                     && l > u
@@ -164,35 +164,25 @@ impl TargetRow {
                 }
             }
         }
-        for (what, v) in [
-            ("shortfall_penalty", shortfall_penalty),
-            ("surplus_penalty", surplus_penalty),
-        ] {
-            if let Some(v) = v
-                && !(v.is_finite() && v >= 0.0)
-            {
-                return Err(invalid(format!(
-                    "target row {name:?} {what} must be finite and >= 0; got {v}"
-                )));
+        for (what, side) in [("lower", &self.lower), ("upper", &self.upper)] {
+            for (t, v) in side.iter().flatten().enumerate() {
+                if let Some(v) = v {
+                    check_nonneg(*v, &format!("target row {name:?} {what}[{t}]"))?;
+                }
             }
         }
-        if let Some(w) = auto_penalty_weight
-            && !(w.is_finite() && w > 0.0)
-        {
-            return Err(invalid(format!(
-                "target row {name:?} auto_penalty_weight must be finite and > 0; got {w}"
-            )));
+        for (what, v) in [
+            ("shortfall_penalty", self.shortfall_penalty),
+            ("surplus_penalty", self.surplus_penalty),
+        ] {
+            if let Some(v) = v {
+                check_nonneg(v, &format!("target row {name:?} {what}"))?;
+            }
         }
-        Ok(Self {
-            name,
-            kind,
-            lower,
-            upper,
-            shortfall_penalty,
-            surplus_penalty,
-            auto_penalty_weight,
-            smooth,
-        })
+        if let Some(w) = self.auto_penalty_weight {
+            check_pos(w, &format!("target row {name:?} auto_penalty_weight"))?;
+        }
+        Ok(())
     }
 
     pub fn parsed_kind(&self) -> TargetKind {
@@ -210,26 +200,9 @@ impl TargetRow {
         let side = if upper { &self.upper } else { &self.lower };
         side.as_ref().and_then(|v| v[t])
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("TargetRow to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let r: Self =
-            serde_json::from_str(text).map_err(|e| invalid(format!("TargetRow from_json: {e}")))?;
-        Self::new(
-            r.name,
-            r.kind,
-            r.lower,
-            r.upper,
-            r.shortfall_penalty,
-            r.surplus_penalty,
-            r.auto_penalty_weight,
-            r.smooth,
-        )
-    }
 }
+
+impl_json!(TargetRow, "TargetRow", TargetRow::validate);
 
 /// Lower-tail CVaR of period cash flow: an objective weight and optional per-period floors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,40 +218,38 @@ impl PeriodCvar {
         weight: f64,
         floor_per_period: Option<Vec<Option<f64>>>,
     ) -> Result<Self> {
-        if !(alpha.is_finite() && alpha > 0.0 && alpha <= 1.0) {
-            return Err(invalid(format!(
-                "CVaR alpha must lie in (0, 1]; got {alpha}"
-            )));
-        }
-        if !(weight.is_finite() && (0.0..1.0).contains(&weight)) {
-            return Err(invalid(format!(
-                "CVaR weight must lie in [0, 1); got {weight}"
-            )));
-        }
-        for (t, v) in floor_per_period.iter().flatten().enumerate() {
-            if let Some(v) = v
-                && !v.is_finite()
-            {
-                return Err(invalid(format!("CVaR floor[{t}] must be finite; got {v}")));
-            }
-        }
-        Ok(Self {
+        let out = Self {
             alpha,
             weight,
             floor_per_period,
-        })
+        };
+        out.validate()?;
+        Ok(out)
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("PeriodCvarConfig to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let c: Self = serde_json::from_str(text)
-            .map_err(|e| invalid(format!("PeriodCvarConfig from_json: {e}")))?;
-        Self::new(c.alpha, c.weight, c.floor_per_period)
+    fn validate(&self) -> Result<()> {
+        if !(self.alpha.is_finite() && self.alpha > 0.0 && self.alpha <= 1.0) {
+            return Err(invalid(format!(
+                "CVaR alpha must lie in (0, 1]; got {}",
+                self.alpha
+            )));
+        }
+        if !(self.weight.is_finite() && (0.0..1.0).contains(&self.weight)) {
+            return Err(invalid(format!(
+                "CVaR weight must lie in [0, 1); got {}",
+                self.weight
+            )));
+        }
+        for (t, v) in self.floor_per_period.iter().flatten().enumerate() {
+            if let Some(v) = v {
+                check_finite(*v, &format!("CVaR floor[{t}]"))?;
+            }
+        }
+        Ok(())
     }
 }
+
+impl_json!(PeriodCvar, "PeriodCvarConfig", PeriodCvar::validate);
 
 /// When the destination of a mined unit is decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,10 +412,7 @@ impl Model {
                 None => None,
             });
         }
-        let mut order: Vec<usize> = (0..dests.len())
-            .filter(|&d| !dests[d].kind.is_processing())
-            .collect();
-        order.extend((0..dests.len()).filter(|&d| dests[d].kind.is_processing()));
+        let order = tie_order(dests);
         let mut allowed = BTreeMap::new();
         for (code, names) in domain_destinations {
             if names.is_empty() {
@@ -650,19 +618,15 @@ impl Model {
             let unit = view.first_unit + u;
             for sc in 0..s {
                 let idx = u * s + sc;
-                let t = view.tonnes(u, sc);
-                if !(t.is_finite() && t >= 0.0) {
-                    return Err(invalid(format!(
-                        "tonnes of unit {unit} in scenario {sc} must be finite and >= 0; got {t}"
-                    )));
-                }
+                check_nonneg(
+                    view.tonnes(u, sc),
+                    &format!("tonnes of unit {unit} in scenario {sc}"),
+                )?;
                 for (a, name) in names.iter().enumerate() {
-                    let g = view.attributes[a][idx];
-                    if !(g.is_finite() && g >= 0.0) {
-                        return Err(invalid(format!(
-                            "attribute {name:?} of unit {unit} in scenario {sc} must be finite and >= 0; got {g}"
-                        )));
-                    }
+                    check_nonneg(
+                        view.attributes[a][idx],
+                        &format!("attribute {name:?} of unit {unit} in scenario {sc}"),
+                    )?;
                 }
                 if let Some(d) = view.domains
                     && d[idx] < -1
@@ -704,6 +668,32 @@ impl Model {
         best
     }
 
+    /// Writes the `(a, b)` measure slots for scenario `sc` into `out`.
+    fn write_measures(
+        &self,
+        lay: &Layout,
+        sc: usize,
+        out: &mut [f64],
+        total_t: f64,
+        dest_t: impl Fn(usize) -> f64,
+        proc_mass: impl Fn(usize) -> f64,
+        dest_mass: impl Fn(usize, usize) -> f64,
+        all_mass: impl Fn(usize) -> f64,
+    ) {
+        for (r, m) in self.measure.iter().enumerate() {
+            let (a, b) = match *m {
+                Measure::Tonnes => (total_t, 0.0),
+                Measure::Dest(d0) => (dest_t(d0), 0.0),
+                Measure::Metal(at) => (proc_mass(at), 0.0),
+                Measure::Grade(d0, at) => (dest_mass(d0, at), dest_t(d0)),
+                Measure::Attr(at, Some(d0)) => (dest_mass(d0, at), 0.0),
+                Measure::Attr(at, None) => (all_mass(at), 0.0),
+            };
+            out[lay.a(r) + sc] = a;
+            out[lay.b(r) + sc] = b;
+        }
+    }
+
     /// Fills the coefficient record and per-scenario destinations of local unit `u`.
     pub fn unit(
         &self,
@@ -724,14 +714,12 @@ impl Model {
             .get(view.first_unit + u)
             .copied()
             .unwrap_or(0.0);
-        let mut ev = NeumaierSum::new();
-        let mut ev_rec = NeumaierSum::new();
+        let (mut ev, mut ev_rec) = (NeumaierSum::new(), NeumaierSum::new());
         for sc in 0..s {
             let idx = u * s + sc;
             let t = view.tonnes(u, sc);
             let mask = self.mask(view, idx);
-            let mut best = f64::NEG_INFINITY;
-            let mut rec = usize::MAX;
+            let (mut best, mut rec) = (f64::NEG_INFINITY, usize::MAX);
             for &d in &self.order {
                 if mask.is_some_and(|m| !m[d]) {
                     continue;
@@ -761,37 +749,28 @@ impl Model {
                 Some(a) if processing => t * view.attributes[a][idx],
                 _ => 0.0,
             };
-            for (r, m) in self.measure.iter().enumerate() {
-                let (a, b) = match *m {
-                    Measure::Tonnes => (t, 0.0),
-                    Measure::Dest(d0) => (if d == d0 { t } else { 0.0 }, 0.0),
-                    Measure::Metal(at) => (
-                        if processing {
-                            t * view.attributes[at][idx]
-                        } else {
-                            0.0
-                        },
-                        0.0,
-                    ),
-                    Measure::Grade(d0, at) => {
-                        if d == d0 {
-                            (t * view.attributes[at][idx], t)
-                        } else {
-                            (0.0, 0.0)
-                        }
+            self.write_measures(
+                &lay,
+                sc,
+                out,
+                t,
+                |d0| if d == d0 { t } else { 0.0 },
+                |at| {
+                    if processing {
+                        t * view.attributes[at][idx]
+                    } else {
+                        0.0
                     }
-                    Measure::Attr(at, d0) => (
-                        if d0.is_none_or(|d0| d == d0) {
-                            t * view.attributes[at][idx]
-                        } else {
-                            0.0
-                        },
-                        0.0,
-                    ),
-                };
-                out[lay.a(r) + sc] = a;
-                out[lay.b(r) + sc] = b;
-            }
+                },
+                |d0, at| {
+                    if d == d0 {
+                        t * view.attributes[at][idx]
+                    } else {
+                        0.0
+                    }
+                },
+                |at| t * view.attributes[at][idx],
+            );
         }
         out[lay.ev()] = ev.total();
         out[lay.ev() + 1] = ev_rec.total();
@@ -833,37 +812,29 @@ impl Model {
             let k = (u * s + sc) * nd;
             let ton = &r.tonnes[k..k + nd];
             let mass = |d: usize, a: usize| r.metal[(k + d) * na + a];
-            // Attribute mass over the processing destinations.
-            let processed = |a: usize| -> f64 {
-                (0..nd)
-                    .filter(|&d| self.dests[d].kind.is_processing())
-                    .map(|d| mass(d, a))
-                    .sum()
-            };
             let v = r.value[u * s + sc] - cost;
             ev.add(self.probs[sc] * v);
-            let mut major = 0;
-            for d in 1..nd {
-                if ton[d] > ton[major] {
-                    major = d;
-                }
-            }
+            let major = (1..nd).fold(0, |m, d| if ton[d] > ton[m] { d } else { m });
+            let total_t: f64 = ton.iter().sum();
             dest[sc] = major as u32;
             out[lay.v() + sc] = v;
-            out[lay.ton() + sc] = ton.iter().sum();
+            out[lay.ton() + sc] = total_t;
             out[lay.met() + sc] = (0..nd).map(|d| self.routed_to(r, u, sc, d).1).sum();
-            for (row, m) in self.measure.iter().enumerate() {
-                let (a, b) = match *m {
-                    Measure::Tonnes => (ton.iter().sum(), 0.0),
-                    Measure::Dest(d0) => (ton[d0], 0.0),
-                    Measure::Metal(at) => (processed(at), 0.0),
-                    Measure::Grade(d0, at) => (mass(d0, at), ton[d0]),
-                    Measure::Attr(at, Some(d0)) => (mass(d0, at), 0.0),
-                    Measure::Attr(at, None) => ((0..nd).map(|d| mass(d, at)).sum(), 0.0),
-                };
-                out[lay.a(row) + sc] = a;
-                out[lay.b(row) + sc] = b;
-            }
+            self.write_measures(
+                &lay,
+                sc,
+                out,
+                total_t,
+                |d0| ton[d0],
+                |at| {
+                    (0..nd)
+                        .filter(|&d| self.dests[d].kind.is_processing())
+                        .map(|d| mass(d, at))
+                        .sum()
+                },
+                mass,
+                |at| (0..nd).map(|d| mass(d, at)).sum(),
+            );
         }
         out[lay.ev()] = ev.total();
         out[lay.ev() + 1] = ev.total();

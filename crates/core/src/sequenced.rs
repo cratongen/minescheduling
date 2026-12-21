@@ -18,14 +18,16 @@
 //! `S_{c,t} -> F_{c',t}` for a cluster `c` that needs `c'`. A closure of that graph lifts to a
 //! closure of the time-expanded graph of the same weight, and no closure there weighs more.
 
-use mineplanning_solver::{MipStatus, PrecedenceGraph};
+use mineplanning_solver::PrecedenceGraph;
 
 use crate::bz::{TimeExpandedGraph, solve_bz_contracted};
-use crate::error::{Result, SchedulingError, invalid};
+use crate::error::{Result, invalid};
 use crate::memory::ensure_budget;
 use crate::problem::{Problem, SideRow, UNMINED};
-use crate::schedule::{UnitSchedule, UnitSettings, estimate_bytes, infeasible};
-use crate::search::{SearchSettings, better, exact_schedule_spanned};
+use crate::schedule::{
+    UnitSchedule, UnitSettings, estimate_bytes, finish_schedule, search_settings, try_exact_mip,
+    validate_alphas,
+};
 use crate::toposort::{clean_fractions, expected_extraction_time, lp_mined};
 
 const NONE: u32 = u32::MAX;
@@ -172,13 +174,22 @@ impl SequencedBins {
         let p = &self.problem;
         let (tt, nr) = (p.t(), p.rows.len());
         let mut used = vec![0.0; nr * tt];
-        let fits = |used: &[f64], t: usize, add: &[f64], i: usize| {
-            (0..nr).all(|r| used[r * tt + t] + add[r] + p.rows[r].q[i] <= p.rows[r].upper[t])
+        let pack = |used: &[f64], from: usize, end: usize, t: usize, buf: &mut [f64]| -> usize {
+            buf.fill(0.0);
+            let mut j = from;
+            while j < end
+                && (0..nr).all(|r| used[r * tt + t] + buf[r] + p.rows[r].q[j] <= p.rows[r].upper[t])
+            {
+                for r in 0..nr {
+                    buf[r] += p.rows[r].q[j];
+                }
+                j += 1;
+            }
+            j
         };
         let mut finish = vec![UNMINED; self.num_clusters()];
         let mut period = vec![UNMINED; p.n()];
-        let mut add = vec![0.0; nr];
-        let mut rest = vec![0.0; nr];
+        let (mut add, mut rest) = (vec![0.0; nr], vec![0.0; nr]);
         for &c in order {
             let c = c as usize;
             let (a, b) = (self.start[c], self.start[c + 1]);
@@ -191,27 +202,12 @@ impl SequencedBins {
                 .map(|&d| finish[d as usize] as usize)
                 .fold(p.earliest[a], usize::max);
             for t in ready..tt {
-                add.fill(0.0);
-                let mut j = a;
-                while j < b && fits(&used, t, &add, j) {
-                    for r in 0..nr {
-                        add[r] += p.rows[r].q[j];
-                    }
-                    j += 1;
-                }
+                let j = pack(&used, a, b, t, &mut add);
                 if j == a {
                     continue;
                 }
                 if j < b && t + 1 < tt {
-                    rest.fill(0.0);
-                    let mut k = j;
-                    while k < b && fits(&used, t + 1, &rest, k) {
-                        for r in 0..nr {
-                            rest[r] += p.rows[r].q[k];
-                        }
-                        k += 1;
-                    }
-                    if k < b {
+                    if pack(&used, j, b, t + 1, &mut rest) < b {
                         continue;
                     }
                     for r in 0..nr {
@@ -403,19 +399,14 @@ impl SplitContraction {
 /// MIP from the best of them when bins x periods is at most `exact_threshold`. Above it the
 /// list schedule is the answer (`method == "heuristic"`).
 pub fn schedule_sequenced_bins(sb: &SequencedBins, s: &UnitSettings) -> Result<UnitSchedule> {
-    if s.alpha_points.is_empty() {
-        return Err(invalid("alpha_points needs at least one threshold"));
-    }
-    if let Some(a) = s.alpha_points.iter().find(|a| !(**a > 0.0 && **a <= 1.0)) {
-        return Err(invalid(format!("alpha_points must lie in (0, 1]; got {a}")));
-    }
+    validate_alphas(&s.alpha_points)?;
     if s.capacity_probing || s.diamond_cuts {
         return Err(invalid(
             "capacity probing and Diamond cuts are not built for sequenced bins",
         ));
     }
     let p = &sb.problem;
-    let (n, tt) = (p.n(), p.t());
+    let tt = p.t();
     let slots = (sb.num_clusters() * tt) as u64;
     let contracted = 2 * slots * 160 + (4 * slots + (sb.clusters.n_arcs() * tt) as u64) * 48;
     ensure_budget(
@@ -432,53 +423,22 @@ pub fn schedule_sequenced_bins(sb: &SequencedBins, s: &UnitSettings) -> Result<U
     clean_fractions(p, &mut y);
     let tbar = expected_extraction_time(&y, tt);
     let mut period = sb.round(&y, &tbar, &s.alpha_points);
-
-    let mut method = "heuristic".to_string();
-    let mut mip_status = None;
-    let search = SearchSettings {
-        window_periods: s.window_periods,
-        max_window_free_vars: s.max_window_free_vars,
-        seed: s.seed,
-        threads: rayon::current_num_threads(),
-    };
-    if n * tt <= s.exact_threshold
-        && let Some((best, status)) = exact_schedule_spanned(p, &spans, &period, &search)?
-    {
-        mip_status = Some(status.as_str().to_string());
-        if let Some(cand) = best
-            && sb.feasible(&cand)
-            && better(
-                (p.violation(&p.usage(&period)), p.npv(&period)),
-                (p.violation(&p.usage(&cand)), p.npv(&cand)),
-            )
-        {
-            period = cand;
-        }
-        method = if status == MipStatus::Optimal {
-            "exact".into()
-        } else {
-            "exact_node_limit".into()
-        };
-    }
-    if !sb.feasible(&period) {
-        return Err(SchedulingError::SolverError(
-            "the integer schedule breaks the bin sequence".into(),
-        ));
-    }
-    if let Some(err) = infeasible(p, &p.usage(&period)) {
-        return Err(err);
-    }
-    Ok(UnitSchedule {
-        npv: p.npv(&period),
+    let mut usage = p.usage(&period);
+    let search = search_settings(s);
+    let (method, mip_status) =
+        try_exact_mip(p, &spans, &mut period, &mut usage, s, &search, false, |c| {
+            sb.feasible(c)
+        })?;
+    finish_schedule(
+        p,
         period,
-        y_lp: y,
+        y,
         tbar,
-        lp_upper_bound: bz.lp_upper_bound,
-        master_lower_bound: bz.master_lower_bound,
-        bz_iterations: bz.iterations,
-        bz_cells: bz.cells,
+        &bz,
         method,
         mip_status,
-        toposort_threshold: 0.0,
-    })
+        0.0,
+        |c| sb.feasible(c),
+        "the integer schedule breaks the bin sequence",
+    )
 }

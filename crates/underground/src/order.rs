@@ -1,12 +1,17 @@
-//! Seeded local search over the order in which a list schedule places its targets.
+//! Seeded local search over the order in which a list schedule places its targets,
+//! plus shared graph, LP, and MIP helpers used by the underground schedulers.
 //!
 //! A list schedule takes the targets (stopes) one by one, brings the predecessors each one
 //! still misses, and puts them in the first periods with room, so every permutation of the
 //! targets is a feasible schedule and the search never has to repair one.
 
 use mineplanning_solver::pseudoflow::run_workspace;
-use mineplanning_solver::{PrecedenceGraph, PseudoflowWorkspace, SelectionRule};
-use minescheduling_core::{Xoshiro256PlusPlus, probe};
+use mineplanning_solver::{
+    BranchAndBoundSolver, LpModel, MipModel, MipSolution, PrecedenceGraph, PseudoflowWorkspace,
+    SelectionRule,
+};
+use minescheduling_core::search::mip_settings;
+use minescheduling_core::{Result, Xoshiro256PlusPlus, probe};
 use rayon::prelude::*;
 
 /// Rounds of the search. Each starts again from the best orders of the one before.
@@ -135,4 +140,91 @@ pub(crate) fn closure(weight: Vec<f64>, arcs: Vec<(u32, u32)>) -> Vec<bool> {
     let mut ws = PseudoflowWorkspace::new(&graph, &weight).expect("finite weights");
     run_workspace(&graph, &mut ws, SelectionRule::LowestLabel, false).expect("a fresh workspace");
     ws.closure_mask(&graph)
+}
+
+/// Inverse permutation of `order`: `pos[order[i]] = i`.
+pub(crate) fn positions(order: &[usize]) -> Vec<usize> {
+    let mut pos = vec![0usize; order.len()];
+    for (i, &u) in order.iter().enumerate() {
+        pos[u] = i;
+    }
+    pos
+}
+
+/// Sorts a copy of `items` by `key(item)` ascending, breaking ties by item id.
+pub(crate) fn sort_by_score(items: &[u32], key: impl Fn(usize) -> f64) -> Vec<u32> {
+    let mut out = items.to_vec();
+    out.sort_by(|&a, &b| key(a as usize).total_cmp(&key(b as usize)).then(a.cmp(&b)));
+    out
+}
+
+/// Adds `col[a] <= col[b]` to `lp`.
+pub(crate) fn add_le(lp: &mut LpModel, a: usize, b: usize) -> Result<()> {
+    lp.add_row(f64::NEG_INFINITY, 0.0, &[(a, 1.0), (b, -1.0)])?;
+    Ok(())
+}
+
+/// Kahn topological order over `0..n` with outgoing edges `next(u)`, or `Err(stuck)` with the
+/// nodes remaining in cycles. `fifo` uses queue order; `!fifo` pops from a stack seeded `n-1..0`.
+pub(crate) fn kahn_order<I: IntoIterator<Item = usize>>(
+    n: usize,
+    next: impl Fn(usize) -> I,
+    fifo: bool,
+) -> std::result::Result<Vec<usize>, Vec<usize>> {
+    let mut indeg = vec![0usize; n];
+    for u in 0..n {
+        for v in next(u) {
+            indeg[v] += 1;
+        }
+    }
+    let mut ready: std::collections::VecDeque<usize> = if fifo {
+        (0..n).filter(|&u| indeg[u] == 0).collect()
+    } else {
+        (0..n).rev().filter(|&u| indeg[u] == 0).collect()
+    };
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = if fifo {
+        ready.pop_front()
+    } else {
+        ready.pop_back()
+    } {
+        order.push(u);
+        for v in next(u) {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.push_back(v);
+            }
+        }
+    }
+    if order.len() == n {
+        Ok(order)
+    } else {
+        Err((0..n).filter(|&u| indeg[u] > 0).collect())
+    }
+}
+
+/// Builds a MIP from `lp`, fixes non-`free` integer columns to `x0` when `free` is given,
+/// applies `extra`, and runs branch-and-bound warm-started from `x0`.
+pub(crate) fn solve_mip(
+    lp: &LpModel,
+    integer: &[bool],
+    x0: Option<&[f64]>,
+    free: Option<&[bool]>,
+    extra: impl FnOnce(&mut MipModel) -> Result<()>,
+    seed: u64,
+    threads: usize,
+    node_limit: u64,
+) -> Result<MipSolution> {
+    let mut mip = MipModel::from_lp(lp.clone(), integer.to_vec())?;
+    if let (Some(free), Some(x0)) = (free, x0) {
+        for (j, &is_int) in integer.iter().enumerate() {
+            if is_int && !free[j] {
+                let v = x0[j].round();
+                mip.set_col_bounds(j, v, v)?;
+            }
+        }
+    }
+    extra(&mut mip)?;
+    let solver = BranchAndBoundSolver::new(mip_settings(seed, threads, Some(node_limit)));
+    Ok(solver.solve_with_start(&mip, x0)?)
 }

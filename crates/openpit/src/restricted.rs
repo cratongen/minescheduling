@@ -17,6 +17,7 @@
 //! same limits and its value is at most the LP bound.
 
 use mineplanning_solver::{BranchAndBoundSolver, LpModel, MipModel, MipStatus};
+use minescheduling_core::error::invalid;
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::{affordable_nodes, mip_settings};
 use minescheduling_core::{BlockEconomics, Result, SchedulingError};
@@ -39,7 +40,7 @@ impl RestrictedMilp {
             "stockpile_dest" => Self::StockpileDest,
             "waste_dest" => Self::WasteDest,
             other => {
-                return Err(SchedulingError::InvalidInput(format!(
+                return Err(invalid(format!(
                     "restricted_milp must be \"time_window\", \"one_dest\", \"stockpile_dest\", or \"waste_dest\"; got {other:?}"
                 )));
             }

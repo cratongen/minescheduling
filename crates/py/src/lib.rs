@@ -1,8 +1,10 @@
 use minescheduling_core::SchedulingError;
-use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+#[macro_use]
+mod macros;
+mod convert;
 mod dumps;
 mod inputs;
 mod openpit;
@@ -18,19 +20,41 @@ mod underground;
 /// `minescheduling.errors.<kind>` raised with `message`.
 pub(crate) fn raise(kind: &str, message: String) -> PyErr {
     Python::attach(|py| {
-        match py
-            .import("minescheduling.errors")
+        py.import("minescheduling.errors")
             .and_then(|m| m.getattr(kind))
             .and_then(|c| Ok(c.cast_into::<PyType>()?))
-        {
-            Ok(class) => PyErr::from_type(class, message),
-            Err(e) => e,
-        }
+            .map_or_else(|e| e, |class| PyErr::from_type(class, message))
     })
 }
 
 pub(crate) fn invalid(message: impl ToString) -> PyErr {
     raise("InvalidInput", message.to_string())
+}
+
+fn infeasible(
+    message: String,
+    period: usize,
+    row: String,
+    violation: f64,
+    extra: Option<(f64, f64)>,
+) -> PyErr {
+    Python::attach(|py| {
+        (|| -> PyResult<PyErr> {
+            let exc = py
+                .import("minescheduling.errors")?
+                .getattr("InfeasibleSchedule")?
+                .call1((message,))?;
+            exc.setattr("period", period)?;
+            exc.setattr("row", row)?;
+            exc.setattr("violation", violation)?;
+            if let Some((required, available)) = extra {
+                exc.setattr("required", required)?;
+                exc.setattr("available", available)?;
+            }
+            Ok(PyErr::from_value(exc))
+        })()
+        .unwrap_or_else(|e| e)
+    })
 }
 
 pub(crate) fn to_py(err: SchedulingError) -> PyErr {
@@ -44,64 +68,38 @@ pub(crate) fn to_py(err: SchedulingError) -> PyErr {
             resource,
             required,
             available,
-        } => Python::attach(|py| {
-            let build = || -> PyResult<PyErr> {
-                let class = py
-                    .import("minescheduling.errors")?
-                    .getattr("InfeasibleSchedule")?;
-                let exc = class.call1((message,))?;
-                exc.setattr("period", period)?;
-                exc.setattr("row", resource)?;
-                exc.setattr("violation", required - available)?;
-                exc.setattr("required", required)?;
-                exc.setattr("available", available)?;
-                Ok(PyErr::from_value(exc))
-            };
-            build().unwrap_or_else(|e| e)
-        }),
+        } => infeasible(
+            message,
+            period,
+            resource,
+            required - available,
+            Some((required, available)),
+        ),
         SchedulingError::InfeasibleSchedule {
             period,
             row,
             violation,
-        } => Python::attach(|py| {
-            let build = || -> PyResult<PyErr> {
-                let class = py
-                    .import("minescheduling.errors")?
-                    .getattr("InfeasibleSchedule")?;
-                let exc = class.call1((message,))?;
-                exc.setattr("period", period)?;
-                exc.setattr("row", row)?;
-                exc.setattr("violation", violation)?;
-                Ok(PyErr::from_value(exc))
-            };
-            build().unwrap_or_else(|e| e)
-        }),
+        } => infeasible(message, period, row, violation, None),
     }
-}
-
-/// A new read-only 1D array.
-pub(crate) fn frozen<'py, T: numpy::Element>(
-    py: Python<'py>,
-    values: Vec<T>,
-) -> PyResult<Bound<'py, PyArray1<T>>> {
-    let array = PyArray1::from_vec(py, values);
-    array.getattr("flags")?.setattr("writeable", false)?;
-    Ok(array)
 }
 
 #[pymodule]
 fn _minescheduling(m: &Bound<PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    inputs::register(m)?;
-    openpit::register(m)?;
-    dumps::register(m)?;
-    reblock::register(m)?;
-    stockpile::register(m)?;
-    underground::register(m)?;
-    strategic::register(m)?;
-    stochastic::register(m)?;
-    transition::register(m)?;
-    shortterm::register(m)?;
-    report::register(m)?;
+    for reg in [
+        inputs::register,
+        openpit::register,
+        dumps::register,
+        reblock::register,
+        stockpile::register,
+        underground::register,
+        strategic::register,
+        stochastic::register,
+        transition::register,
+        shortterm::register,
+        report::register,
+    ] {
+        reg(m)?;
+    }
     Ok(())
 }

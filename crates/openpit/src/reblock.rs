@@ -10,20 +10,19 @@
 use std::collections::{BTreeMap, HashMap};
 
 use mineplanning_core::NeumaierSum;
-use minescheduling_core::economics::{check_blocks, check_destinations};
+pub use minescheduling_core::economics::tie_order;
+use minescheduling_core::economics::{check_blocks, check_destinations, evaluate_with};
+use minescheduling_core::error::{check_len, invalid};
 use minescheduling_core::{
-    BlockEconomics, CapacityLimit, DestinationRule, Horizon, PrecedenceGraph, Problem, Result,
-    SchedulingError, SideRow, capacity_rows, evaluate_blocks, schedule_units,
+    BlockEconomics, CapacityLimit, DestinationRule, Horizon, PrecedenceGraph, Result,
+    SchedulingError, capacity_rows, evaluate_blocks, impl_json,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::dbs::{
-    BlockInput, DbsSettings, OpenPitSchedule, assemble, bench_ranks, earliest_from_bench,
+    BlockInput, DbsSettings, OpenPitSchedule, aggregate_rows, assemble, bench_ranks,
+    expand_schedule, solve_unit_problem,
 };
-
-fn invalid<T>(message: String) -> Result<T> {
-    Err(SchedulingError::InvalidInput(message))
-}
 
 /// The SMUs of the selected pit on a regular lattice. The origin is the minimum corner of
 /// cell (0, 0, 0) and x runs fastest.
@@ -81,15 +80,6 @@ fn centre(cell: u64, count: [usize; 3], origin: [f64; 3], size: [f64; 3]) -> [f6
     [0, 1, 2].map(|a| origin[a] + (k[a] as f64 + 0.5) * size[a])
 }
 
-/// Destinations in tie-break order: waste first, then the list order.
-pub fn tie_order(dests: &[DestinationRule]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..dests.len())
-        .filter(|&d| !dests[d].kind.is_processing())
-        .collect();
-    order.extend((0..dests.len()).filter(|&d| dests[d].kind.is_processing()));
-    order
-}
-
 /// Routes every SMU to the destination of highest caller-computed value.
 fn route_values(
     dests: &[DestinationRule],
@@ -97,34 +87,15 @@ fn route_values(
     values: &[f64],
 ) -> Result<BlockEconomics> {
     let (n, nd) = (tonnes.len(), dests.len());
-    if values.len() != n * nd {
-        return invalid(format!(
-            "values has {} entries; expected {n} SMUs x {nd} destinations",
-            values.len()
-        ));
-    }
+    check_len(values.len(), n * nd, "values")?;
     if let Some(k) = values.iter().position(|v| !v.is_finite()) {
-        return invalid(format!(
+        return Err(invalid(format!(
             "the value of SMU {} at destination {:?} is not finite",
             k / nd,
             dests[k % nd].name
-        ));
+        )));
     }
-    let order = tie_order(dests);
-    let mut value = vec![0.0; n];
-    let mut destination = vec![order[0] as u32; n];
-    for i in 0..n {
-        let mut best = f64::NEG_INFINITY;
-        for &d in &order {
-            let v = values[i * nd + d];
-            if v > best {
-                best = v;
-                destination[i] = d as u32;
-            }
-        }
-        value[i] = if tonnes[i] == 0.0 { 0.0 } else { best };
-    }
-    Ok(BlockEconomics { value, destination })
+    Ok(evaluate_with(dests, tonnes, |i, d| values[i * nd + d]))
 }
 
 /// Routes each SMU to its best destination and sums the SMUs into units of `factor` SMUs
@@ -136,40 +107,35 @@ pub fn reblock_smus(
 ) -> Result<ReblockedUnits> {
     let n = smus.tonnes.len();
     if n == 0 {
-        return invalid("pass at least one SMU".into());
+        return Err(invalid("pass at least one SMU"));
     }
-    if smus.cell.len() != n {
-        return invalid(format!(
-            "cell has {} entries; tonnes has {n}",
-            smus.cell.len()
-        ));
-    }
+    check_len(smus.cell.len(), n, "cell")?;
     if smus.count.contains(&0) || factor.contains(&0) {
-        return invalid(format!(
+        return Err(invalid(format!(
             "count {:?} and factor {factor:?} must be at least 1 along every axis",
             smus.count
-        ));
+        )));
     }
     if smus.origin.iter().chain(&smus.size).any(|v| !v.is_finite())
         || smus.size.iter().any(|&s| s <= 0.0)
     {
-        return invalid("origin must be finite and size positive".into());
+        return Err(invalid("origin must be finite and size positive"));
     }
     let cells = smus
         .count
         .iter()
         .try_fold(1u64, |acc, &c| acc.checked_mul(c as u64))
-        .ok_or_else(|| SchedulingError::InvalidInput("count overflows the cell index".into()))?;
+        .ok_or_else(|| invalid("count overflows the cell index"))?;
     if let Some(i) = smus.cell.iter().position(|&c| c >= cells) {
-        return invalid(format!(
+        return Err(invalid(format!(
             "cell[{i}] = {} is outside the lattice of {cells} cells",
             smus.cell[i]
-        ));
+        )));
     }
     let mut sorted = smus.cell.clone();
     sorted.sort_unstable();
     if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
-        return invalid(format!("two SMUs share lattice cell {}", w[0]));
+        return Err(invalid(format!("two SMUs share lattice cell {}", w[0])));
     }
     drop(sorted);
     check_destinations(dests)?;
@@ -199,9 +165,9 @@ pub fn reblock_smus(
     unit_cell.dedup();
     let nu = unit_cell.len();
     if nu > u32::MAX as usize {
-        return invalid(format!(
+        return Err(invalid(format!(
             "{nu} units exceed the u32 node ids of a precedence graph"
-        ));
+        )));
     }
     let smu_unit: Vec<u32> = lattice
         .iter()
@@ -283,9 +249,12 @@ impl ReblockedUnits {
         let (n, nu, nd) = (self.num_smus(), self.num_units(), self.destinations.len());
         let columns: Vec<&Vec<f64>> = self.smus.attributes.values().collect();
         let na = columns.len();
-        let sums = |k: usize| -> Vec<NeumaierSum> { (0..k).map(|_| NeumaierSum::new()).collect() };
-        let (mut t, mut v, mut dt, mut dm) =
-            (sums(nu), sums(nu), sums(nu * nd), sums(nu * nd * na));
+        let (mut t, mut v, mut dt, mut dm) = (
+            vec![NeumaierSum::new(); nu],
+            vec![NeumaierSum::new(); nu],
+            vec![NeumaierSum::new(); nu * nd],
+            vec![NeumaierSum::new(); nu * nd * na],
+        );
         let mut scale = vec![0.0; nu];
         for i in 0..n {
             let u = self.smu_unit[i] as usize;
@@ -349,9 +318,9 @@ impl ReblockedUnits {
     pub fn unit_arcs(&self, lattice_arcs: &[(u64, u64)]) -> Result<Vec<(u32, u32)>> {
         let cells = self.unit_count.iter().map(|&c| c as u64).product::<u64>();
         if let Some(&(i, j)) = lattice_arcs.iter().find(|a| a.0 >= cells || a.1 >= cells) {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "precedence arc ({i}, {j}) names a cell outside the unit lattice of {cells} cells"
-            ));
+            )));
         }
         let unit = |c: u64| self.unit_cell.binary_search(&c).ok().map(|u| u as u32);
         // Arcs that leave an empty cell, sorted by that cell.
@@ -388,9 +357,9 @@ impl ReblockedUnits {
                         match reach.get(&k) {
                             Some(Some(_)) => {}
                             Some(None) => {
-                                return invalid(format!(
+                                return Err(invalid(format!(
                                     "precedence arcs form a cycle through unit-lattice cell {k}"
-                                ));
+                                )));
                             }
                             None => {
                                 stack.push(k);
@@ -426,40 +395,41 @@ impl ReblockedUnits {
         Ok(out)
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| SchedulingError::InvalidInput(format!("units to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let u: Self = serde_json::from_str(text)
-            .map_err(|e| SchedulingError::InvalidInput(format!("units from_json: {e}")))?;
-        let (n, nu, nd) = (u.smus.tonnes.len(), u.unit_cell.len(), u.destinations.len());
-        let na = u.smus.attributes.len();
+    fn check_json(&self) -> Result<()> {
+        let (n, nu, nd) = (
+            self.smus.tonnes.len(),
+            self.unit_cell.len(),
+            self.destinations.len(),
+        );
+        let na = self.smus.attributes.len();
         let per_smu = [
-            u.smus.cell.len(),
-            u.smu_unit.len(),
-            u.smu_destination.len(),
-            u.smu_value.len(),
+            self.smus.cell.len(),
+            self.smu_unit.len(),
+            self.smu_destination.len(),
+            self.smu_value.len(),
         ];
         if per_smu.iter().any(|&l| l != n)
-            || u.smus.attributes.values().any(|c| c.len() != n)
-            || u.tonnes.len() != nu
-            || u.value.len() != nu
-            || u.destination_tonnes.len() != nu * nd
-            || u.destination_metal.len() != nu * nd * na
-            || u.smu_unit.iter().any(|&k| k as usize >= nu)
-            || u.smu_destination.iter().any(|&d| d as usize >= nd)
-            || u.factor.contains(&0)
-            || u.smus.count.contains(&0)
-            || u.unit_count.contains(&0)
+            || self.smus.attributes.values().any(|c| c.len() != n)
+            || self.tonnes.len() != nu
+            || self.value.len() != nu
+            || self.destination_tonnes.len() != nu * nd
+            || self.destination_metal.len() != nu * nd * na
+            || self.smu_unit.iter().any(|&k| k as usize >= nu)
+            || self.smu_destination.iter().any(|&d| d as usize >= nd)
+            || self.factor.contains(&0)
+            || self.smus.count.contains(&0)
+            || self.unit_count.contains(&0)
         {
-            return invalid("units from_json: array lengths or indices disagree".into());
+            return Err(invalid(
+                "units from_json: array lengths or indices disagree",
+            ));
         }
-        u.verify_balance()?;
-        Ok(u)
+        self.verify_balance()?;
+        Ok(())
     }
 }
+
+impl_json!(ReblockedUnits, "units", ReblockedUnits::check_json);
 
 /// Schedules the units and returns the schedule on the SMUs: every SMU takes the period of its
 /// unit and keeps its own destination, so the period sums carry the SMU detail.
@@ -475,7 +445,7 @@ pub fn schedule_reblocked_units(
     caps: &[CapacityLimit],
     settings: &DbsSettings,
 ) -> Result<OpenPitSchedule> {
-    let (n, nu, tt) = (units.num_smus(), units.num_units(), horizon.num_periods());
+    let (nu, tt) = (units.num_units(), horizon.num_periods());
     let dests = &units.destinations;
     let graph = PrecedenceGraph::from_arcs(nu as u32, units.unit_arcs(lattice_arcs)?)?;
     let econ = BlockEconomics {
@@ -483,38 +453,19 @@ pub fn schedule_reblocked_units(
         destination: units.smu_destination.clone(),
     };
     let smus = &units.smus;
-    let rows: Vec<SideRow> = capacity_rows(caps, dests, &econ, &smus.tonnes, &smus.attributes, tt)?
-        .into_iter()
-        .map(|row| {
-            let mut q = vec![0.0; nu];
-            for i in 0..n {
-                q[units.smu_unit[i] as usize] += row.q[i];
-            }
-            SideRow { q, ..row }
-        })
-        .collect();
+    let smu_rows = capacity_rows(caps, dests, &econ, &smus.tonnes, &smus.attributes, tt)?;
+    let rows = aggregate_rows(&smu_rows, &units.smu_unit, nu);
     let bench = bench_ranks(&units.unit_centres());
-    let earliest = earliest_from_bench(&bench, settings.sinking_rate_benches_per_period)?;
-    let problem = Problem::new(
+    let unit = solve_unit_problem(
         graph,
         units.value.clone(),
-        horizon.economic_df.clone(),
+        horizon,
         rows,
-        earliest,
         bench,
-    )?
-    .restrict_to_ultimate_pit()?;
-    let unit = schedule_units(&problem, &settings.engine)?;
-
-    let mut period = Vec::with_capacity(n);
-    let mut lp = Vec::with_capacity(n * tt);
-    let mut tbar = Vec::with_capacity(n);
-    for &u in &units.smu_unit {
-        let u = u as usize;
-        period.push(unit.period[u]);
-        lp.extend_from_slice(&unit.y_lp[u * tt..(u + 1) * tt]);
-        tbar.push(unit.tbar[u]);
-    }
+        None,
+        settings,
+    )?;
+    let (period, lp, tbar) = expand_schedule(&unit, &units.smu_unit, tt);
     let blocks = BlockInput {
         coords: smus
             .cell

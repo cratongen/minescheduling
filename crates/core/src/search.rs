@@ -11,8 +11,8 @@ use rayon::prelude::*;
 use crate::error::Result;
 use crate::probe;
 use crate::problem::{Problem, UNMINED};
-use crate::sequence::{Slab, rank_of};
-use crate::toposort::{FILLS, lp_mined, reverse_topological, whole_slab};
+use crate::sequence::Slab;
+use crate::toposort::{FILLS, lp_mined, tbar_rank, whole_slab};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchSettings {
@@ -148,6 +148,24 @@ fn cone_of(
     head as u64
 }
 
+/// Adds the row-usage change of moving every unit in `cone` from its current period to `target`
+/// (`UNMINED` to remove it) into `delta` (indexed `r * T + t`).
+fn apply_cone_delta(p: &Problem, cone: &[usize], period: &[i32], target: i32, delta: &mut [f64]) {
+    let tt = p.t();
+    for &u in cone {
+        let from = period[u];
+        for (r, row) in p.rows.iter().enumerate() {
+            let q = row.q[u];
+            if from != UNMINED {
+                delta[r * tt + from as usize] -= q;
+            }
+            if target != UNMINED {
+                delta[r * tt + target as usize] += q;
+            }
+        }
+    }
+}
+
 /// Moves a unit, with the predecessors it needs when it goes earlier and the successors that
 /// need it when it goes later, to the period of the horizon (or out of the schedule) that
 /// lowers the violation most or, at no more violation, raises the NPV most. Passes in
@@ -207,16 +225,7 @@ pub fn cone_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
                     continue;
                 }
                 delta.fill(0.0);
-                for &u in &cone {
-                    for (r, row) in p.rows.iter().enumerate() {
-                        if to < tt {
-                            delta[r * tt + to] += row.q[u];
-                        }
-                        if period[u] != UNMINED {
-                            delta[r * tt + period[u] as usize] -= row.q[u];
-                        }
-                    }
-                }
+                apply_cone_delta(p, &cone, period, target, &mut delta);
                 let violation: f64 = (0..nr * tt)
                     .filter(|&a| delta[a] != 0.0)
                     .map(|a| {
@@ -233,15 +242,8 @@ pub fn cone_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
             let Some(target) = best_to else {
                 continue;
             };
+            apply_cone_delta(p, &best_cone, period, target, usage);
             for &u in &best_cone {
-                for (r, row) in p.rows.iter().enumerate() {
-                    if period[u] != UNMINED {
-                        usage[r * tt + period[u] as usize] -= row.q[u];
-                    }
-                    if target != UNMINED {
-                        usage[r * tt + target as usize] += row.q[u];
-                    }
-                }
                 period[u] = target;
             }
             accepted += 1;
@@ -287,9 +289,7 @@ pub fn resequence(
 ) -> bool {
     let (n, tt) = (p.n(), p.t());
     let budget = RESEQUENCE_WORK * (n * tt) as u64;
-    let mut order = reverse_topological(p, tbar);
-    order.reverse();
-    let rank = rank_of(&order);
+    let rank = tbar_rank(p, tbar);
     let mut widths: Vec<usize> = WIDTHS.iter().map(|&k| k.min(tt)).collect();
     widths.dedup();
     let steps: Vec<(usize, usize)> = widths
@@ -442,16 +442,8 @@ fn pair_moves(p: &Problem, period: &mut [i32], usage: &mut [f64]) -> u64 {
                 delta.fill(f64::INFINITY);
                 continue;
             }
-            for &u in &cone {
-                for (r, row) in p.rows.iter().enumerate() {
-                    if to < tt {
-                        delta[r * tt + to] += row.q[u];
-                    }
-                    if period[u] != UNMINED {
-                        delta[r * tt + period[u] as usize] -= row.q[u];
-                    }
-                }
-            }
+            let target = if to < tt { to as i32 } else { UNMINED };
+            apply_cone_delta(p, &cone, period, target, delta);
         }
         work += (moves.len() * moves.len() / 2 * size / 16) as u64;
         let part = |a: usize| &delta[a * size..(a + 1) * size];
@@ -512,9 +504,7 @@ fn meet_limits(
 ) {
     let budget = RESTART_FLOOR + RESTART_WORK * (p.n() * p.t()) as u64;
     let clock = std::time::Instant::now();
-    let mut order = reverse_topological(p, tbar);
-    order.reverse();
-    let rank = rank_of(&order);
+    let rank = tbar_rank(p, tbar);
     let slab = whole_slab(p, y);
     let mut best = (p.violation(usage), p.npv(period));
     let (mut work, mut round) = (0, 0);
@@ -526,10 +516,7 @@ fn meet_limits(
                 let stream = u64::MAX - (round * RESTARTS + a) as u64;
                 let (order, walked) = slab.noisy_cone_order(&rank, seed, stream);
                 let part = slab.schedule(&order, FILLS[a % FILLS.len()])?;
-                let mut tried = vec![UNMINED; p.n()];
-                for (&u, t) in slab.units.iter().zip(part) {
-                    tried[u as usize] = t;
-                }
+                let mut tried = slab.scatter(&part);
                 let mut used = p.usage(&tried);
                 let mut moved = cone_moves(p, &mut tried, &mut used);
                 moved += pair_moves(p, &mut tried, &mut used);
@@ -577,6 +564,76 @@ pub fn local_search(
     cone_moves(p, period, usage);
 }
 
+fn add_le(mip: &mut MipModel, a: usize, b: usize) -> Result<()> {
+    mip.add_row(f64::NEG_INFINITY, 0.0, &[(a, 1.0), (b, -1.0)])?;
+    Ok(())
+}
+
+/// Adds the periodic capacity rows of `p` over `t0..t0 + k` for cumulative columns `col(f, s)`
+/// (`usize::MAX` if absent), subtracting `fixed` if given and calling `on_row` per added row.
+fn add_capacity_rows(
+    mip: &mut MipModel,
+    p: &Problem,
+    free: &[usize],
+    (t0, k): (usize, usize),
+    col: impl Fn(usize, usize) -> usize,
+    fixed: Option<&[f64]>,
+    mut on_row: impl FnMut(&mut MipModel, usize, usize, usize, f64, f64) -> Result<()>,
+) -> Result<()> {
+    for (r, row) in p.rows.iter().enumerate() {
+        for s in t0..t0 + k {
+            let (u, l) = (row.upper[s], row.lower[s]);
+            if !u.is_finite() && l <= 0.0 {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for (f, &i) in free.iter().enumerate() {
+                let q = row.q[i];
+                if q == 0.0 {
+                    continue;
+                }
+                if col(f, s) != usize::MAX {
+                    entries.push((col(f, s), q));
+                }
+                if s > t0 && col(f, s - 1) != usize::MAX {
+                    entries.push((col(f, s - 1), -q));
+                }
+            }
+            if fixed.is_some() && entries.is_empty() {
+                continue;
+            }
+            let off = fixed.map_or(0.0, |fx| fx[r * k + (s - t0)]);
+            let upper = if u.is_finite() {
+                u - off
+            } else {
+                f64::INFINITY
+            };
+            let lower = if l > 0.0 { l - off } else { f64::NEG_INFINITY };
+            let row_id = mip.add_row(lower.min(upper), upper, &entries)?;
+            on_row(mip, r, s, row_id, lower, upper)?;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes binary cumulative columns into per-unit mining periods.
+fn decode_cumulative(
+    base: &[i32],
+    free: &[usize],
+    (t0, k, last): (usize, usize, bool),
+    col: impl Fn(usize, usize) -> usize,
+    x: &[f64],
+) -> Vec<i32> {
+    let fallback = if last { UNMINED } else { (t0 + k - 1) as i32 };
+    let mut period = base.to_vec();
+    for (f, &i) in free.iter().enumerate() {
+        period[i] = (t0..t0 + k)
+            .find(|&s| col(f, s) != usize::MAX && x[col(f, s)] > 0.5)
+            .map_or(fallback, |s| s as i32);
+    }
+    period
+}
+
 struct Window<'a> {
     p: &'a Problem,
     period: &'a [i32],
@@ -605,9 +662,8 @@ impl Window<'_> {
         let p = self.p;
         let (t0, k) = (self.t0, self.k);
         let t1 = t0 + k - 1;
-        let nf = self.free.len();
         let mut mip = MipModel::new(Sense::Maximize);
-        let mut start = Vec::with_capacity(nf * k);
+        let mut start = Vec::with_capacity(self.free.len() * k);
         for (f, &i) in self.free.iter().enumerate() {
             for s in t0..=t1 {
                 let c = if !npv {
@@ -620,7 +676,7 @@ impl Window<'_> {
                 let j = self.var(f, s);
                 mip.add_col(c, self.lo[j], self.up[j], true)?;
                 let q = self.period[i];
-                start.push(if q >= 0 && q as usize <= s { 1.0 } else { 0.0 });
+                start.push(f64::from(u8::from(q >= 0 && q as usize <= s)));
             }
         }
         let mut is_free = vec![usize::MAX; p.n()];
@@ -629,88 +685,61 @@ impl Window<'_> {
         }
         for (f, &i) in self.free.iter().enumerate() {
             for s in t0 + 1..=t1 {
-                mip.add_row(
-                    f64::NEG_INFINITY,
-                    0.0,
-                    &[(self.var(f, s - 1), 1.0), (self.var(f, s), -1.0)],
-                )?;
+                add_le(&mut mip, self.var(f, s - 1), self.var(f, s))?;
             }
             for &j in p.graph.predecessors(i as u32) {
                 let g = is_free[j as usize];
                 if g != usize::MAX {
                     for s in t0..=t1 {
-                        mip.add_row(
-                            f64::NEG_INFINITY,
-                            0.0,
-                            &[(self.var(f, s), 1.0), (self.var(g, s), -1.0)],
-                        )?;
+                        add_le(&mut mip, self.var(f, s), self.var(g, s))?;
                     }
                 }
             }
         }
         let mut slack_terms = Vec::new();
-        for (r, row) in p.rows.iter().enumerate() {
-            for s in t0..=t1 {
-                let mut entries = Vec::new();
-                for (f, &i) in self.free.iter().enumerate() {
-                    let q = row.q[i];
-                    if q != 0.0 {
-                        entries.push((self.var(f, s), q));
-                        if s > t0 {
-                            entries.push((self.var(f, s - 1), -q));
-                        }
-                    }
+        add_capacity_rows(
+            &mut mip,
+            p,
+            &self.free,
+            (t0, k),
+            |f, s| self.var(f, s),
+            Some(&self.fixed),
+            |mip, r, s, row_id, lower, upper| {
+                if !slack {
+                    return Ok(());
                 }
-                let fixed = self.fixed[r * k + (s - t0)];
-                let (u, l) = (row.upper[s], row.lower[s]);
-                if entries.is_empty() || (!u.is_finite() && l <= 0.0) {
-                    continue;
-                }
-                let upper = if u.is_finite() {
-                    u - fixed
-                } else {
-                    f64::INFINITY
-                };
-                let lower = if l > 0.0 {
-                    l - fixed
-                } else {
-                    f64::NEG_INFINITY
-                };
+                let row = &p.rows[r];
                 let free_use: f64 = self
                     .free
                     .iter()
                     .filter(|&&i| self.period[i] == s as i32)
                     .map(|&i| row.q[i])
                     .sum();
-                let row_id = mip.add_row(lower.min(upper), upper, &entries)?;
-                if slack {
-                    if u.is_finite() {
-                        let scale = u.max(1.0);
+                for (active, bound, sign, viol) in [
+                    (
+                        row.upper[s].is_finite(),
+                        row.upper[s],
+                        -1.0,
+                        free_use - upper,
+                    ),
+                    (row.lower[s] > 0.0, row.lower[s], 1.0, lower - free_use),
+                ] {
+                    if active {
+                        let scale = bound.max(1.0);
                         let j = mip.add_col_with(
                             if npv { 0.0 } else { -1.0 / scale },
                             0.0,
                             f64::INFINITY,
                             false,
-                            &[(row_id, -1.0)],
+                            &[(row_id, sign)],
                         )?;
-                        start.push((free_use - upper).max(0.0));
-                        slack_terms.push((j, 1.0 / scale));
-                    }
-                    if l > 0.0 {
-                        let scale = l.max(1.0);
-                        let j = mip.add_col_with(
-                            if npv { 0.0 } else { -1.0 / scale },
-                            0.0,
-                            f64::INFINITY,
-                            false,
-                            &[(row_id, 1.0)],
-                        )?;
-                        start.push((lower - free_use).max(0.0));
+                        start.push(viol.max(0.0));
                         slack_terms.push((j, 1.0 / scale));
                     }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         if let Some(cap) = slack_cap {
             mip.add_row(f64::NEG_INFINITY, cap, &slack_terms)?;
         }
@@ -718,14 +747,13 @@ impl Window<'_> {
     }
 
     fn decode(&self, x: &[f64]) -> Vec<i32> {
-        let t1 = self.t0 + self.k - 1;
-        let mut period = self.period.to_vec();
-        for (f, &i) in self.free.iter().enumerate() {
-            period[i] = (self.t0..=t1)
-                .find(|&s| x[self.var(f, s)] > 0.5)
-                .map_or(if self.last { UNMINED } else { t1 as i32 }, |s| s as i32);
-        }
-        period
+        decode_cumulative(
+            self.period,
+            &self.free,
+            (self.t0, self.k, self.last),
+            |f, s| self.var(f, s),
+            x,
+        )
     }
 }
 
@@ -1044,79 +1072,45 @@ pub fn exact_schedule_spanned(
     for i in 0..n {
         for t in p.earliest[i]..tt {
             idx[i * tt + t] = mip.add_binary(p.cumulative_coefficient(i, t))?;
-            x0.push(if start[i] >= 0 && start[i] as usize <= t {
-                1.0
-            } else {
-                0.0
-            });
+            x0.push(f64::from(u8::from(start[i] >= 0 && start[i] as usize <= t)));
         }
     }
     for i in 0..n {
         for t in p.earliest[i]..tt {
             let a = idx[i * tt + t];
             if t + 1 < tt {
-                mip.add_row(
-                    f64::NEG_INFINITY,
-                    0.0,
-                    &[(a, 1.0), (idx[i * tt + t + 1], -1.0)],
-                )?;
+                add_le(&mut mip, a, idx[i * tt + t + 1])?;
             }
             for &j in p.graph.predecessors(i as u32) {
-                mip.add_row(
-                    f64::NEG_INFINITY,
-                    0.0,
-                    &[(a, 1.0), (idx[j as usize * tt + t], -1.0)],
-                )?;
+                add_le(&mut mip, a, idx[j as usize * tt + t])?;
             }
         }
     }
     for &(first, last) in spans {
         let (first, last) = (first as usize, last as usize);
         for t in p.earliest[first]..tt.saturating_sub(1) {
-            mip.add_row(
-                f64::NEG_INFINITY,
-                0.0,
-                &[(idx[first * tt + t], 1.0), (idx[last * tt + t + 1], -1.0)],
-            )?;
+            add_le(&mut mip, idx[first * tt + t], idx[last * tt + t + 1])?;
         }
     }
-    for row in &p.rows {
-        for t in 0..tt {
-            let (u, l) = (row.upper[t], row.lower[t]);
-            if !u.is_finite() && l <= 0.0 {
-                continue;
-            }
-            let mut entries = Vec::new();
-            for i in 0..n {
-                if row.q[i] == 0.0 {
-                    continue;
-                }
-                if idx[i * tt + t] != usize::MAX {
-                    entries.push((idx[i * tt + t], row.q[i]));
-                }
-                if t > 0 && idx[i * tt + t - 1] != usize::MAX {
-                    entries.push((idx[i * tt + t - 1], -row.q[i]));
-                }
-            }
-            let lower = if l > 0.0 { l } else { f64::NEG_INFINITY };
-            let upper = if u.is_finite() { u } else { f64::INFINITY };
-            mip.add_row(lower, upper, &entries)?;
-        }
-    }
+    let all: Vec<usize> = (0..n).collect();
+    add_capacity_rows(
+        &mut mip,
+        p,
+        &all,
+        (0, tt),
+        |i, t| idx[i * tt + t],
+        None,
+        |_, _, _, _, _, _| Ok(()),
+    )?;
     let Some(nodes) = exact_nodes(&mip, n * tt) else {
         return Ok(None);
     };
     let solver = BranchAndBoundSolver::new(mip_settings(s.seed, s.threads, Some(nodes)));
     let sol = solver.solve_with_start(&mip, Some(&x0))?;
-    let period = sol.x.map(|x| {
-        (0..n)
-            .map(|i| {
-                (p.earliest[i]..tt)
-                    .find(|&t| x[idx[i * tt + t]] > 0.5)
-                    .map_or(UNMINED, |t| t as i32)
-            })
-            .collect()
-    });
+    let base = vec![UNMINED; n];
+    let period = sol
+        .x
+        .map(|x| decode_cumulative(&base, &all, (0, tt, true), |i, t| idx[i * tt + t], &x));
     Ok(Some((period, sol.report.status)))
 }
 

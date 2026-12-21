@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, SchedulingError, invalid};
+use crate::error::{Result, SchedulingError, check_all_nonneg, check_len, check_nonneg, invalid};
 use crate::problem::SideRow;
 
 /// What a destination does with the material it receives.
@@ -93,11 +93,7 @@ impl DestinationRule {
             ("processing_cost_per_t", processing_cost_per_t),
             ("mining_cost_per_t", mining_cost_per_t),
         ] {
-            if !(v.is_finite() && v >= 0.0) {
-                return Err(invalid(format!(
-                    "{what} of {name:?} must be finite and >= 0; got {v}"
-                )));
-            }
+            check_nonneg(v, &format!("{what} of {name:?}"))?;
         }
         Ok(Self {
             name,
@@ -153,13 +149,7 @@ pub fn check_blocks(
     attributes: &mut BTreeMap<String, Vec<f64>>,
     needed: &[String],
 ) -> Result<()> {
-    for (i, &t) in tonnes.iter().enumerate() {
-        if !(t.is_finite() && t >= 0.0) {
-            return Err(invalid(format!(
-                "tonnes[{i}] must be finite and >= 0; got {t}"
-            )));
-        }
-    }
+    check_all_nonneg(tonnes, "tonnes")?;
     for name in needed {
         if !attributes.contains_key(name) {
             let have: Vec<&String> = attributes.keys().collect();
@@ -169,24 +159,50 @@ pub fn check_blocks(
         }
     }
     for (name, values) in attributes.iter_mut() {
-        if values.len() != tonnes.len() {
-            return Err(invalid(format!(
-                "attribute {name:?} has {} values; there are {} blocks",
-                values.len(),
-                tonnes.len()
-            )));
-        }
+        check_len(values.len(), tonnes.len(), &format!("attribute {name:?}"))?;
         for (i, g) in values.iter_mut().enumerate() {
             if tonnes[i] == 0.0 {
                 *g = 0.0;
-            } else if !(g.is_finite() && *g >= 0.0) {
-                return Err(invalid(format!(
-                    "attribute {name:?} at block {i} must be finite and >= 0; got {g}"
-                )));
+            } else {
+                check_nonneg(*g, &format!("attribute {name:?} at block {i}"))?;
             }
         }
     }
     Ok(())
+}
+
+/// Destinations in tie-break order: waste first, then the list order.
+pub fn tie_order(dests: &[DestinationRule]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..dests.len())
+        .filter(|&d| !dests[d].kind.is_processing())
+        .collect();
+    order.extend((0..dests.len()).filter(|&d| dests[d].kind.is_processing()));
+    order
+}
+
+/// Routes every block to the destination maximizing `value_at(block, dest)`.
+/// Ties go to waste first, then to the earlier destination in the list.
+pub fn evaluate_with(
+    dests: &[DestinationRule],
+    tonnes: &[f64],
+    value_at: impl Fn(usize, usize) -> f64,
+) -> BlockEconomics {
+    let order = tie_order(dests);
+    let n = tonnes.len();
+    let mut value = vec![0.0; n];
+    let mut destination = vec![order[0] as u32; n];
+    for i in 0..n {
+        let mut best = f64::NEG_INFINITY;
+        for &d in &order {
+            let v = value_at(i, d);
+            if v > best {
+                best = v;
+                destination[i] = d as u32;
+            }
+        }
+        value[i] = if tonnes[i] == 0.0 { 0.0 } else { best };
+    }
+    BlockEconomics { value, destination }
 }
 
 /// Routes every block to its best destination. Ties go to waste first, then to the
@@ -197,10 +213,6 @@ pub fn evaluate_blocks(
     attributes: &BTreeMap<String, Vec<f64>>,
 ) -> Result<BlockEconomics> {
     check_destinations(dests)?;
-    let mut order: Vec<usize> = (0..dests.len())
-        .filter(|&d| !dests[d].kind.is_processing())
-        .collect();
-    order.extend((0..dests.len()).filter(|&d| dests[d].kind.is_processing()));
     let mut grades: Vec<Option<&[f64]>> = Vec::with_capacity(dests.len());
     for d in dests {
         grades.push(match &d.metal_attribute {
@@ -213,22 +225,9 @@ pub fn evaluate_blocks(
             })?),
         });
     }
-    let n = tonnes.len();
-    let mut value = vec![0.0; n];
-    let mut destination = vec![order[0] as u32; n];
-    for i in 0..n {
-        let mut best = f64::NEG_INFINITY;
-        for &d in &order {
-            let g = grades[d].map_or(0.0, |col| col[i]);
-            let v = dests[d].value(tonnes[i], g);
-            if v > best {
-                best = v;
-                destination[i] = d as u32;
-            }
-        }
-        value[i] = if tonnes[i] == 0.0 { 0.0 } else { best };
-    }
-    Ok(BlockEconomics { value, destination })
+    Ok(evaluate_with(dests, tonnes, |i, d| {
+        dests[d].value(tonnes[i], grades[d].map_or(0.0, |col| col[i]))
+    }))
 }
 
 /// What a capacity row measures.
@@ -295,12 +294,8 @@ impl CapacityLimit {
         for (t, u) in upper.iter().enumerate() {
             let l = lower.as_ref().and_then(|lo| lo[t]);
             for (what, v) in [("upper", *u), ("lower", l)] {
-                if let Some(v) = v
-                    && !(v.is_finite() && v >= 0.0)
-                {
-                    return Err(invalid(format!(
-                        "capacity {name:?} {what}[{t}] must be finite and >= 0; got {v}"
-                    )));
+                if let Some(v) = v {
+                    check_nonneg(v, &format!("capacity {name:?} {what}[{t}]"))?;
                 }
             }
             if let (Some(u), Some(l)) = (*u, l)

@@ -22,7 +22,6 @@
 
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,7 +32,7 @@ use mineplanning_solver::{
 };
 use minescheduling_bench::{
     PitModel, Workload, openpit_bz_lp, openpit_dbs, pit_model, pit_problem, shortterm, stochastic,
-    stockpile_blending, underground_activities, underground_strategic,
+    stockpile_blending, sys, underground_activities, underground_strategic,
 };
 use minescheduling_core::bz::TimeExpandedGraph;
 use minescheduling_core::probe::solver::Counter;
@@ -44,121 +43,75 @@ use minescheduling_core::{
     PrecedenceGraph, Result, SchedulingError, UNMINED, Xoshiro256PlusPlus, evaluate_blocks, probe,
 };
 use minescheduling_openpit::BlockInput;
+use serde_json::{Map, Value, json};
 
-/// Workload, default periods, what the dimensions are, and the size presets.
-const PRESETS: [(&str, usize, &str, &[(&str, &[usize])]); 11] = [
+/// Workload, default periods, what the dimensions are, and the size presets (`size=d0xd1...`).
+const PRESETS: [(&str, usize, &str, &str); 11] = [
     (
         "bz",
         15,
         "nx x ny x nz blocks",
-        &[
-            ("13500", &[30, 30, 15]),
-            ("30000", &[45, 45, 15]),
-            ("54000", &[60, 60, 15]),
-            ("100000", &[82, 82, 15]),
-            ("200000", &[100, 100, 20]),
-            ("1000000", &[200, 250, 20]),
-        ],
+        "13500=30x30x15, 30000=45x45x15, 54000=60x60x15, 100000=82x82x15, 200000=100x100x20, 1000000=200x250x20",
     ),
     (
         "dbs",
         10,
         "nx x ny x nz blocks",
-        &[
-            ("180", &[6, 6, 5]),
-            ("600", &[10, 10, 6]),
-            ("1800", &[15, 15, 8]),
-            ("5000", &[25, 25, 8]),
-        ],
+        "180=6x6x5, 600=10x10x6, 1800=15x15x8, 5000=25x25x8",
     ),
     (
         "stochastic",
         10,
         "nx x ny x nz blocks",
-        &[
-            ("16000", &[40, 40, 10]),
-            ("50000", &[71, 71, 10]),
-            ("100000", &[100, 100, 10]),
-        ],
+        "16000=40x40x10, 50000=71x71x10, 100000=100x100x10",
     ),
     (
         "stockpile",
         10,
         "nx x ny x nz blocks",
-        &[
-            ("4000", &[20, 20, 10]),
-            ("9000", &[30, 30, 10]),
-            ("25000", &[50, 50, 10]),
-            ("100000", &[100, 100, 10]),
-        ],
+        "4000=20x20x10, 9000=30x30x10, 25000=50x50x10, 100000=100x100x10",
     ),
     (
         "ug_activities",
         24,
         "levels x stopes per level x drive segments per heading",
-        &[
-            ("96", &[2, 10, 2]),
-            ("240", &[5, 10, 2]),
-            ("600", &[5, 25, 6]),
-            ("2500", &[10, 50, 16]),
-        ],
+        "96=2x10x2, 240=5x10x2, 600=5x25x6, 2500=10x50x16",
     ),
     (
         "ug_strategic",
         24,
         "levels x stopes per level",
-        &[
-            ("20", &[2, 10]),
-            ("30", &[3, 10]),
-            ("100", &[10, 10]),
-            ("500", &[10, 50]),
-        ],
+        "20=2x10, 30=3x10, 100=10x10, 500=10x50",
     ),
     (
         "shortterm",
         12,
         "benches x polygons per bench",
-        &[("2000", &[4, 500])],
+        "2000=4x500",
     ),
     (
         "pricing",
         15,
         "nx x ny x nz blocks",
-        &[
-            ("13500", &[30, 30, 15]),
-            ("200000", &[100, 100, 20]),
-            ("1000000", &[200, 250, 20]),
-        ],
+        "13500=30x30x15, 200000=100x100x20, 1000000=200x250x20",
     ),
     (
         "rounding",
         15,
         "nx x ny x nz blocks",
-        &[
-            ("13500", &[30, 30, 15]),
-            ("200000", &[100, 100, 20]),
-            ("1000000", &[200, 250, 20]),
-        ],
+        "13500=30x30x15, 200000=100x100x20, 1000000=200x250x20",
     ),
     (
         "lu_identity",
         0,
         "rows",
-        &[
-            ("1000", &[1000]),
-            ("10000", &[10000]),
-            ("100000", &[100_000]),
-        ],
+        "1000=1000, 10000=10000, 100000=100000",
     ),
     (
         "lu_bidiagonal",
         0,
         "rows",
-        &[
-            ("1000", &[1000]),
-            ("10000", &[10000]),
-            ("100000", &[100_000]),
-        ],
+        "1000=1000, 10000=10000, 100000=100000",
     ),
 ];
 
@@ -167,22 +120,27 @@ fn usage() -> String {
         "usage: probe <workload> <size> [--periods N] [--realizations N] [--cap-seconds S] [--ultimate-pit]\n",
     );
     for (name, periods, dims, sizes) in PRESETS {
-        let presets: Vec<String> = sizes
-            .iter()
-            .map(|(size, d)| format!("{size} = {}", join(d, "x")))
-            .collect();
         let _ = writeln!(
             text,
             "  {name}: {dims}, {periods} periods; sizes {}",
-            presets.join(", ")
+            sizes.replace('=', " = ")
         );
     }
     text
 }
 
 fn join(values: &[usize], sep: &str) -> String {
-    let parts: Vec<String> = values.iter().map(usize::to_string).collect();
-    parts.join(sep)
+    values
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+fn parse_dims(spec: &str) -> Option<Vec<usize>> {
+    spec.split('x')
+        .map(|v| v.parse::<usize>().ok().filter(|&v| v > 0))
+        .collect()
 }
 
 struct Args {
@@ -225,17 +183,17 @@ fn parse() -> std::result::Result<Args, String> {
     let Some((_, periods, _, sizes)) = PRESETS.iter().find(|p| p.0 == workload) else {
         return Err(format!("unknown workload {workload:?}"));
     };
-    let dims = match sizes.iter().find(|s| s.0 == size) {
-        Some((_, d)) => d.to_vec(),
-        None => size
-            .split('x')
-            .map(|v| v.parse::<usize>().ok().filter(|&v| v > 0))
-            .collect::<Option<Vec<usize>>>()
-            .filter(|d| d.len() == sizes[0].1.len())
-            .ok_or(format!(
-                "{size:?} is not a preset or dimensions of {workload}"
-            ))?,
-    };
+    let pairs: Vec<(&str, &str)> = sizes
+        .split(", ")
+        .filter_map(|p| p.split_once('='))
+        .collect();
+    let expected = pairs[0].1.split('x').count();
+    let dims = pairs
+        .iter()
+        .find(|p| p.0 == size)
+        .and_then(|p| parse_dims(p.1))
+        .or_else(|| parse_dims(size).filter(|d| d.len() == expected))
+        .ok_or_else(|| format!("{size:?} is not a preset or dimensions of {workload}"))?;
     Ok(Args {
         workload: workload.clone(),
         size: size.clone(),
@@ -537,84 +495,6 @@ fn build(a: &Args) -> Result<Workload> {
     }
 }
 
-fn powershell(command: &str) -> Option<String> {
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", command])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// CPU load right now, as `benches/scale.rs` reads it: `Win32_Processor.LoadPercentage` on
-/// Windows, the 1-minute load average on Linux.
-fn load() -> Option<f64> {
-    if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
-        return text.split_whitespace().next()?.parse().ok();
-    }
-    powershell(
-        "(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average",
-    )?
-    .replace(',', ".")
-    .parse()
-    .ok()
-}
-
-/// Peak resident memory in bytes and CPU seconds of this process, where the system tells.
-fn process_use() -> (Option<f64>, Option<f64>) {
-    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
-        let peak = text
-            .lines()
-            .find_map(|l| l.strip_prefix("VmHWM:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok());
-        return (peak.map(|kb| kb * 1024.0), None);
-    }
-    let text = powershell(&format!(
-        "$p = Get-Process -Id {}; \"$($p.PeakWorkingSet64) $([long]$p.TotalProcessorTime.TotalMilliseconds)\"",
-        std::process::id()
-    ));
-    let mut parts = text.iter().flat_map(|t| t.split_whitespace());
-    let mut next = || parts.next().and_then(|v| v.parse::<f64>().ok());
-    (next(), next().map(|ms| ms / 1e3))
-}
-
-fn num(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else {
-        "null".into()
-    }
-}
-
-fn opt(v: Option<f64>) -> String {
-    v.map_or("null".into(), num)
-}
-
-fn text(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn object(fields: &[(&str, String)]) -> String {
-    let parts: Vec<String> = fields
-        .iter()
-        .map(|(k, v)| format!("{}:{v}", text(k)))
-        .collect();
-    format!("{{{}}}", parts.join(","))
-}
-
 /// Top-level solves listed one by one; the totals cover every solve.
 const SOLVES_LISTED: usize = 300;
 
@@ -638,139 +518,109 @@ impl Run {
         *printed = true;
         let seconds = self.clock.elapsed().as_secs_f64();
         let a = &self.args;
-        let mut events: Vec<(&str, Vec<String>)> = Vec::new();
+        let mut events: Map<String, Value> = Map::new();
         for e in probe::events() {
-            let fields: Vec<(&str, String)> = e.fields.iter().map(|&(k, v)| (k, num(v))).collect();
-            match events.iter_mut().find(|g| g.0 == e.name) {
-                Some(group) => group.1.push(object(&fields)),
-                None => events.push((e.name, vec![object(&fields)])),
-            }
+            let fields: Map<String, Value> = e
+                .fields
+                .into_iter()
+                .map(|(k, v)| (k.into(), json!(v)))
+                .collect();
+            let entry = events
+                .entry(e.name.to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            entry.as_array_mut().unwrap().push(Value::Object(fields));
         }
-        let events: Vec<(&str, String)> = events
-            .into_iter()
-            .map(|(name, list)| (name, format!("[{}]", list.join(","))))
-            .collect();
         let solves = probe::solver::log();
-        let mut totals = Vec::new();
-        for kind in ["lp", "mip"] {
-            let of: Vec<_> = solves.iter().filter(|s| s.kind == kind).collect();
-            let max = |f: fn(&probe::solver::SolveLog) -> usize| {
-                of.iter().map(|s| f(s)).max().unwrap_or(0).to_string()
-            };
-            totals.push((
-                kind,
-                object(&[
-                    ("solves", of.len().to_string()),
-                    (
-                        "seconds",
-                        num(of.iter().map(|s| s.seconds).sum::<f64>() + 0.0),
-                    ),
-                    (
-                        "iterations",
-                        of.iter().map(|s| s.iterations).sum::<u64>().to_string(),
-                    ),
-                    (
-                        "refactorizations",
-                        of.iter()
-                            .map(|s| s.refactorizations)
-                            .sum::<u64>()
-                            .to_string(),
-                    ),
-                    ("nodes", of.iter().map(|s| s.nodes).sum::<u64>().to_string()),
-                    ("max_rows", max(|s| s.rows)),
-                    ("max_cols", max(|s| s.cols)),
-                    ("max_nonzeros", max(|s| s.nonzeros)),
-                ]),
-            ));
-        }
-        let listed: Vec<String> = solves
+        let totals: Map<String, Value> = ["lp", "mip"]
+            .into_iter()
+            .map(|kind| {
+                let of: Vec<_> = solves.iter().filter(|s| s.kind == kind).collect();
+                let max = |f: fn(&probe::solver::SolveLog) -> usize| {
+                    of.iter().map(|s| f(s)).max().unwrap_or(0)
+                };
+                (
+                    kind.into(),
+                    json!({
+                        "solves": of.len(),
+                        "seconds": of.iter().map(|s| s.seconds).sum::<f64>() + 0.0,
+                        "iterations": of.iter().map(|s| s.iterations).sum::<u64>(),
+                        "refactorizations": of.iter().map(|s| s.refactorizations).sum::<u64>(),
+                        "nodes": of.iter().map(|s| s.nodes).sum::<u64>(),
+                        "max_rows": max(|s| s.rows),
+                        "max_cols": max(|s| s.cols),
+                        "max_nonzeros": max(|s| s.nonzeros),
+                    }),
+                )
+            })
+            .collect();
+        let listed: Vec<Value> = solves
             .iter()
             .take(SOLVES_LISTED)
             .map(|s| {
-                object(&[
-                    ("kind", text(s.kind)),
-                    ("rows", s.rows.to_string()),
-                    ("cols", s.cols.to_string()),
-                    ("nonzeros", s.nonzeros.to_string()),
-                    ("integers", s.integers.to_string()),
-                    ("presolved_rows", s.presolved_rows.to_string()),
-                    ("presolved_cols", s.presolved_cols.to_string()),
-                    ("incumbents", s.incumbents.to_string()),
-                    ("last_incumbent_node", s.last_incumbent_node.to_string()),
-                    ("warm_start", s.warm_start.to_string()),
-                    ("iterations", s.iterations.to_string()),
-                    ("refactorizations", s.refactorizations.to_string()),
-                    ("nodes", s.nodes.to_string()),
-                    ("seconds", num(s.seconds)),
-                    ("status", text(s.status)),
-                ])
+                json!({
+                    "kind": s.kind,
+                    "rows": s.rows,
+                    "cols": s.cols,
+                    "nonzeros": s.nonzeros,
+                    "integers": s.integers,
+                    "presolved_rows": s.presolved_rows,
+                    "presolved_cols": s.presolved_cols,
+                    "incumbents": s.incumbents,
+                    "last_incumbent_node": s.last_incumbent_node,
+                    "warm_start": s.warm_start,
+                    "iterations": s.iterations,
+                    "refactorizations": s.refactorizations,
+                    "nodes": s.nodes,
+                    "seconds": s.seconds,
+                    "status": s.status,
+                })
             })
             .collect();
-        let counters: Vec<(&str, String)> = probe::solver::snapshot()
-            .iter()
-            .map(|&(k, v)| (k, v.to_string()))
+        let counters: Map<String, Value> = probe::solver::snapshot()
+            .into_iter()
+            .map(|(k, v)| (k.into(), json!(v)))
             .collect();
-        let during: Vec<String> = self
+        let during: Vec<f64> = self
             .load_during
             .lock()
-            .map(|l| l.iter().map(|&v| num(v)).collect())
+            .map(|l| l.clone())
             .unwrap_or_default();
-        let (peak, cpu) = process_use();
-        let line = object(&[
-            ("workload", text(&a.workload)),
-            ("size", text(&a.size)),
-            ("dims", format!("[{}]", join(&a.dims, ","))),
-            ("periods", a.periods.to_string()),
-            ("realizations", a.realizations.to_string()),
-            ("ultimate_pit", a.ultimate_pit.to_string()),
-            ("status", text(status)),
-            ("phase", text(phase)),
-            ("error", text(error)),
-            ("seconds", num(seconds)),
-            ("cap_seconds", a.cap_seconds.to_string()),
-            ("dataset", text(w.map_or("", |w| &w.dataset))),
-            ("summary", text(w.map_or("", |w| &w.summary))),
-            (
-                "machine",
-                object(&[
-                    ("os", text(std::env::consts::OS)),
-                    (
-                        "hardware_threads",
-                        std::thread::available_parallelism()
-                            .map_or(0, |n| n.get())
-                            .to_string(),
-                    ),
-                    (
-                        "cpu",
-                        text(&std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default()),
-                    ),
-                    (
-                        "rayon_num_threads",
-                        text(&std::env::var("RAYON_NUM_THREADS").unwrap_or("unset".into())),
-                    ),
-                ]),
-            ),
-            (
-                "cpu_load_percent",
-                object(&[
-                    ("before", opt(self.load_before)),
-                    ("during", format!("[{}]", during.join(","))),
-                    ("after", opt(load())),
-                ]),
-            ),
-            (
-                "process",
-                object(&[
-                    ("peak_working_set_bytes", opt(peak)),
-                    ("cpu_seconds", opt(cpu)),
-                ]),
-            ),
-            ("solver", object(&counters)),
-            ("events", object(&events)),
-            ("solve_totals", object(&totals)),
-            ("solves_listed", listed.len().to_string()),
-            ("solves", format!("[{}]", listed.join(","))),
-        ]);
+        let (peak, cpu) = sys::process_use();
+        let line = json!({
+            "workload": a.workload,
+            "size": a.size,
+            "dims": a.dims,
+            "periods": a.periods,
+            "realizations": a.realizations,
+            "ultimate_pit": a.ultimate_pit,
+            "status": status,
+            "phase": phase,
+            "error": error,
+            "seconds": seconds,
+            "cap_seconds": a.cap_seconds,
+            "dataset": w.map_or("", |w| &w.dataset),
+            "summary": w.map_or("", |w| &w.summary),
+            "machine": {
+                "os": std::env::consts::OS,
+                "hardware_threads": sys::hardware_threads(),
+                "cpu": std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default(),
+                "rayon_num_threads": std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
+            },
+            "cpu_load_percent": {
+                "before": self.load_before,
+                "during": during,
+                "after": sys::cpu_load(),
+            },
+            "process": {
+                "peak_working_set_bytes": peak,
+                "cpu_seconds": cpu,
+            },
+            "solver": counters,
+            "events": events,
+            "solve_totals": totals,
+            "solves_listed": listed.len(),
+            "solves": listed,
+        });
         println!("{line}");
         true
     }
@@ -786,7 +636,7 @@ fn main() {
     };
     probe::enable();
     let run = Run {
-        load_before: load(),
+        load_before: sys::cpu_load(),
         clock: Instant::now(),
         args,
         load_during: Mutex::new(Vec::new()),
@@ -809,7 +659,7 @@ fn main() {
                 }
                 if elapsed >= next_sample {
                     next_sample += 60;
-                    if let (Some(v), Ok(mut samples)) = (load(), run.load_during.lock()) {
+                    if let (Some(v), Ok(mut samples)) = (sys::cpu_load(), run.load_during.lock()) {
                         samples.push(v);
                     }
                 }

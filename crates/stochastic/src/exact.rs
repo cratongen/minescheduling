@@ -4,13 +4,11 @@ use mineplanning_solver::{BranchAndBoundSolver, LpModel, MipModel, MipStatus, Se
 use minescheduling_core::search::{exact_nodes, mip_settings};
 use minescheduling_core::{Problem, Result, UNMINED};
 
-use crate::bz::{EtaBox, first_stage_entries, second_stage_columns};
+use crate::bz::{EtaBox, RowIndex, first_stage_entries, second_stage_columns};
 use crate::eval::{Agg, PeriodEval};
 use crate::model::Model;
 use crate::stockpile::{Relaxation, pile_columns, pile_rows};
 use crate::store::{ChunkedRealizationSource, stream};
-
-const NONE: usize = usize::MAX;
 
 pub(crate) struct ExactOut {
     pub period: Option<Vec<i32>>,
@@ -58,45 +56,10 @@ pub(crate) fn build(
         }
     }
     let first_side = lp.num_rows();
-    // Side rows, in the order the master uses, offset past the precedence rows.
-    let mut up = vec![NONE; nr * tt * s];
-    let mut lo = vec![NONE; nr * tt * s];
-    let mut cv = vec![NONE; tt * s];
-    let mut fl = vec![NONE; tt];
-    let mut next = first_side;
-    for r in 0..nr {
-        for t in 0..tt {
-            let q = r * tt + t;
-            for sc in 0..s {
-                if m.has_up[q] {
-                    up[q * s + sc] = next;
-                    next += 1;
-                }
-                if m.has_lo[q] {
-                    lo[q * s + sc] = next;
-                    next += 1;
-                }
-            }
-        }
-    }
-    if m.cvar_rows {
-        for t in 0..tt {
-            for sc in 0..s {
-                cv[t * s + sc] = next;
-                next += 1;
-            }
-            if m.floor[t].is_some() {
-                fl[t] = next;
-                next += 1;
-            }
-        }
-    }
-    let nside = next - first_side;
+    let (idx, nside) = RowIndex::layout(m, first_side);
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nside];
     let mut obj = vec![0.0; n * tt];
-    let mut coef = Vec::new();
-    let mut dest = Vec::new();
-    let mut e = Vec::new();
+    let (mut coef, mut dest, mut e) = (Vec::new(), Vec::new(), Vec::new());
     // Entries of the y columns in the stockpile link rows, at `(kj T + t) S + s`.
     let mut link: Vec<Vec<(usize, f64)>> = match rel {
         Some(_) => vec![Vec::new(); m.piles.len() * m.jmax * tt * s],
@@ -126,9 +89,7 @@ pub(crate) fn build(
                 e.clear();
                 obj[i * tt + t] = first_stage_entries(
                     m,
-                    &up,
-                    &lo,
-                    &cv,
+                    &idx,
                     t,
                     v,
                     &ab[..nr * s],
@@ -145,42 +106,12 @@ pub(crate) fn build(
     for (j, &c) in obj.iter().enumerate() {
         lp.set_objective(j, c)?;
     }
-    for r in 0..nr {
-        for t in 0..tt {
-            let q = r * tt + t;
-            for sc in 0..s {
-                if m.has_up[q] {
-                    lp.add_row(
-                        f64::NEG_INFINITY,
-                        m.uc[q],
-                        &rows[up[q * s + sc] - first_side],
-                    )?;
-                }
-                if m.has_lo[q] {
-                    lp.add_row(
-                        f64::NEG_INFINITY,
-                        -m.lc[q],
-                        &rows[lo[q * s + sc] - first_side],
-                    )?;
-                }
-            }
-        }
-    }
-    if m.cvar_rows {
-        for t in 0..tt {
-            for sc in 0..s {
-                lp.add_row(f64::NEG_INFINITY, 0.0, &rows[cv[t * s + sc] - first_side])?;
-            }
-            if let Some(f) = m.floor[t] {
-                lp.add_row(f, f64::INFINITY, &rows[fl[t] - first_side])?;
-            }
-        }
-    }
+    RowIndex::add_to_lp(m, &mut lp, Some(&rows))?;
     drop(rows);
-    second_stage_columns(m, &mut lp, &up, &lo, &cv, &fl, eta)?;
+    second_stage_columns(m, &mut lp, &idx, eta)?;
     if let Some(rel) = rel {
-        let rows = pile_rows(m, rel, &mut lp, Some(&link))?;
-        pile_columns(m, rel, &mut lp, &rows, &up, &lo, &cv)?;
+        let prows = pile_rows(m, rel, &mut lp, Some(&link))?;
+        pile_columns(m, rel, &mut lp, &prows, &idx)?;
     }
     Ok(lp)
 }

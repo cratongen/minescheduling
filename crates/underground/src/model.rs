@@ -27,6 +27,7 @@ use mineplanning_solver::{LpModel, Sense};
 use minescheduling_core::Result;
 
 use crate::cpm::backward_duration;
+use crate::order::{add_le, positions};
 use crate::plan::{Instance, Plan};
 
 /// Progress in one period below which a solver's tolerance explains it.
@@ -45,8 +46,9 @@ pub(crate) struct ActivityModel {
 /// Columns and rows of the model, for the memory estimate before it is built.
 pub(crate) fn model_size(inst: &Instance) -> (usize, usize, usize) {
     let tt = inst.t;
-    let (mut cols, mut rows, mut nnz) = (0usize, 0usize, 0usize);
+    let (mut cols, mut rows, mut nnz) = (0usize, 3 * tt + inst.num_levels * tt, 0usize);
     for a in 0..inst.n {
+        rows += inst.preds[a].len() * tt;
         if !inst.schedulable[a] {
             continue;
         }
@@ -61,10 +63,6 @@ pub(crate) fn model_size(inst: &Instance) -> (usize, usize, usize) {
             nnz += 4 * w + c * (w + 1);
         }
     }
-    rows += 3 * tt + inst.num_levels * tt;
-    for a in 0..inst.n {
-        rows += inst.preds[a].len() * tt;
-    }
     (cols, rows, nnz)
 }
 
@@ -72,13 +70,8 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
     let (n, tt) = (inst.n, inst.t);
     let mut lp = LpModel::new(Sense::Maximize);
     let mut integer = Vec::new();
-    let mut w = vec![None; n * tt];
-    let mut c = vec![None; n * tt];
-    let mut u = vec![None; n * tt];
-    for a in 0..n {
-        if !inst.schedulable[a] {
-            continue;
-        }
+    let (mut w, mut c, mut u) = (vec![None; n * tt], vec![None; n * tt], vec![None; n * tt]);
+    for a in (0..n).filter(|&a| inst.schedulable[a]) {
         let (es, ef) = (inst.es[a].unwrap_or(0), inst.ef[a].unwrap_or(0));
         for t in es..tt {
             let coef = if t + 1 < tt {
@@ -113,10 +106,8 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
         }
         e
     };
-    for a in 0..n {
-        if !inst.schedulable[a] {
-            continue;
-        }
+    let last = tt - 1;
+    for a in (0..n).filter(|&a| inst.schedulable[a]) {
         let (es, ef) = (inst.es[a].unwrap_or(0), inst.ef[a].unwrap_or(0));
         for t in es..tt {
             lp.add_row(0.0, inst.rho[a * tt + t], &delta(a, t, 1.0))?;
@@ -130,11 +121,7 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
         let mut fewest = usize::MAX;
         for t in ef..tt {
             let ct = c[a * tt + t].expect("completion column");
-            lp.add_row(
-                -inf,
-                0.0,
-                &[(ct, 1.0), (w[a * tt + t].expect("progress column"), -1.0)],
-            )?;
+            add_le(&mut lp, ct, w[a * tt + t].expect("progress column"))?;
             fewest = fewest.min(backward_duration(rho, t).unwrap_or(usize::MAX));
             if u[a * tt + t].is_some() && (2..=tt).contains(&fewest) {
                 let mut e: Vec<(usize, f64)> = (es..=t)
@@ -144,49 +131,28 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
                 lp.add_row(-inf, 0.0, &e)?;
             }
             if t > ef {
-                lp.add_row(
-                    -inf,
-                    0.0,
-                    &[
-                        (c[a * tt + t - 1].expect("completion column"), 1.0),
-                        (ct, -1.0),
-                    ],
-                )?;
+                add_le(&mut lp, c[a * tt + t - 1].expect("completion column"), ct)?;
             }
         }
-        let last = tt - 1;
-        lp.add_row(
-            -inf,
-            0.0,
-            &[
-                (w[a * tt + last].expect("progress column"), 1.0),
-                (c[a * tt + last].expect("completion column"), -1.0),
-            ],
+        add_le(
+            &mut lp,
+            w[a * tt + last].expect("progress column"),
+            c[a * tt + last].expect("completion column"),
         )?;
         for &(i, lag) in &inst.preds[a] {
             for t in es..tt {
-                let tau = t - 1 - lag as usize;
-                lp.add_row(
-                    -inf,
-                    0.0,
-                    &[
-                        (w[a * tt + t].expect("progress column"), 1.0),
-                        (
-                            c[i * tt + tau].expect("predecessor completion column"),
-                            -1.0,
-                        ),
-                    ],
+                add_le(
+                    &mut lp,
+                    w[a * tt + t].expect("progress column"),
+                    c[i * tt + (t - 1 - lag as usize)].expect("predecessor completion column"),
                 )?;
             }
         }
         if let Some(b) = inst.fill[a] {
-            lp.add_row(
-                -inf,
-                0.0,
-                &[
-                    (c[a * tt + last].expect("completion column"), 1.0),
-                    (c[b * tt + last].expect("backfill completion column"), -1.0),
-                ],
+            add_le(
+                &mut lp,
+                c[a * tt + last].expect("completion column"),
+                c[b * tt + last].expect("backfill completion column"),
             )?;
         }
     }
@@ -197,10 +163,10 @@ pub(crate) fn build(inst: &Instance) -> Result<ActivityModel> {
                 continue;
             }
             let mut e = Vec::new();
-            for a in 0..n {
-                if inst.schedulable[a] && inst.resource[a] == r && inst.quantity[a] > 0.0 {
-                    e.extend(delta(a, t, inst.quantity[a]));
-                }
+            for a in (0..n)
+                .filter(|&a| inst.schedulable[a] && inst.resource[a] == r && inst.quantity[a] > 0.0)
+            {
+                e.extend(delta(a, t, inst.quantity[a]));
             }
             if !e.is_empty() {
                 lp.add_row(-inf, cap, &e)?;
@@ -235,10 +201,7 @@ impl ActivityModel {
     pub fn plan_to_x(&self, inst: &Instance, plan: &Plan) -> Vec<f64> {
         let tt = inst.t;
         let mut x = vec![0.0; self.lp.num_cols()];
-        for a in 0..inst.n {
-            if !plan.scheduled(a) {
-                continue;
-            }
+        for a in (0..inst.n).filter(|&a| plan.scheduled(a)) {
             let mut cum = 0.0;
             for t in 0..tt {
                 cum += plan.dw[a * tt + t];
@@ -247,10 +210,10 @@ impl ActivityModel {
                     x[j] = if done { 1.0 } else { cum.min(1.0) };
                 }
                 if let Some(j) = self.c[a * tt + t] {
-                    x[j] = if done { 1.0 } else { 0.0 };
+                    x[j] = f64::from(u8::from(done));
                 }
                 if let Some(j) = self.u[a * tt + t] {
-                    x[j] = if plan.dw[a * tt + t] > 0.0 { 1.0 } else { 0.0 };
+                    x[j] = f64::from(u8::from(plan.dw[a * tt + t] > 0.0));
                 }
             }
         }
@@ -291,10 +254,7 @@ impl ActivityModel {
             }
             start[a] = row.iter().position(|&w| w > 0.0).unwrap_or(0);
         }
-        let mut pos = vec![0usize; inst.n];
-        for (k, &a) in inst.order.iter().enumerate() {
-            pos[a] = k;
-        }
+        let pos = positions(&inst.order);
         // A predecessor finishes before its successor starts, so it comes first.
         let mut list: Vec<usize> = (0..inst.n).filter(|&a| finish[a] >= 0).collect();
         list.sort_by_key(|&a| (start[a], pos[a]));
@@ -306,14 +266,7 @@ impl ActivityModel {
                 plan.place(inst, a, s, tt - 1, false);
             }
         }
-        for a in 0..inst.n {
-            if let Some(b) = inst.fill[a]
-                && plan.scheduled(a)
-                && !plan.scheduled(b)
-            {
-                plan.remove(inst, a);
-            }
-        }
+        plan.drop_unfilled(inst);
         plan
     }
 }

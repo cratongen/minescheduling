@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use criterion::{Criterion, SamplingMode};
 use minescheduling_bench::{
     Workload, openpit_bz_lp, openpit_dbs, pit_model, shortterm, stochastic, stockpile_blending,
-    underground_activities, underground_strategic,
+    sys, underground_activities, underground_strategic,
 };
 use minescheduling_core::Result;
 
@@ -39,32 +39,6 @@ fn secs(s: f64) -> String {
     }
 }
 
-/// CPU load right now: the 1-minute load average on Linux, `Win32_Processor.LoadPercentage`
-/// on Windows.
-fn load() -> String {
-    if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
-        return format!(
-            "load average {}",
-            text.split_whitespace().next().unwrap_or("?")
-        );
-    }
-    if cfg!(windows) {
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average",
-            ])
-            .output();
-        if let Ok(out) = out
-            && out.status.success()
-        {
-            return format!("CPU load {} %", String::from_utf8_lossy(&out.stdout).trim());
-        }
-    }
-    "load not available".into()
-}
-
 fn main() {
     let rounds: usize = std::env::var("MS_BENCH_ROUNDS")
         .ok()
@@ -83,7 +57,7 @@ fn main() {
         "machine: {} {}, {} hardware threads, CPU {}, RAYON_NUM_THREADS {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        sys::hardware_threads(),
         std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown".into()),
         std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
     );
@@ -139,7 +113,7 @@ fn main() {
         .configure_from_args();
     let mut medians = vec![Vec::new(); workloads.len()];
     for round in 0..rounds {
-        println!("round {} of {rounds}, {}", round + 1, load());
+        println!("round {} of {rounds}, {}", round + 1, sys::load_label());
         let mut group = c.benchmark_group("scale");
         group.sampling_mode(SamplingMode::Flat);
         for (k, w) in workloads.iter().enumerate() {
@@ -164,7 +138,7 @@ fn main() {
         }
         group.finish();
     }
-    println!("after round {rounds}, {}", load());
+    println!("after round {rounds}, {}", sys::load_label());
 
     println!("\n| Workload | Dataset | Median of round medians | Range | Rounds |");
     println!("| --- | --- | --- | --- | --- |");

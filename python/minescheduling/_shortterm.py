@@ -8,13 +8,21 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
-from minescheduling._openpit import _optional_count
-from minescheduling._protocol import arcs_array, floats, protocol_dict, read_blocks
+from minescheduling._containers import Table, _ForwardingTableView
+from minescheduling._protocol import needed_attributes, read_blocks, table_columns
+from minescheduling._validate import (
+    as_arcs,
+    as_floats,
+    as_ints,
+    check_bool,
+    check_instance,
+    check_list,
+    check_opt_int,
+)
 from minescheduling.errors import InvalidInput
 
 
-class ShortTermScheduleResult:
+class ShortTermScheduleResult(_ForwardingTableView):
     """A short-term schedule over calendar buckets, its bound, and per-unit report columns.
 
     Arrays are indexed by unit ``p``, destination ``d`` (``destination_names`` order), and
@@ -26,17 +34,8 @@ class ShortTermScheduleResult:
     ``mined_fraction``, and the attribute columns.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._ShortTermSchedule) -> None:
-        if not isinstance(inner, _ext._ShortTermSchedule):
-            raise InvalidInput("ShortTermScheduleResult wraps a result of schedule_shortterm")
-        self._inner = inner
-
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return getattr(object.__getattribute__(self, "_inner"), name)
+    __slots__ = ()
+    _inner_type = _ext._ShortTermSchedule
 
     @property
     def x(self) -> np.ndarray:
@@ -53,18 +52,17 @@ class ShortTermScheduleResult:
     def _columns(self) -> dict[str, np.ndarray]:
         ext = self._inner.extraction_fractions
         mined = ext > 0.0
-        nb = ext.shape[1]
         any_mined = mined.any(axis=1)
-        first = np.where(any_mined, mined.argmax(axis=1), -1)
-        last = np.where(any_mined, nb - 1 - mined[:, ::-1].argmax(axis=1), -1)
         cols = {
             "x": self.x,
             "y": self.y,
             "z": self.z,
             "tonnes": self._inner.tonnes,
             "bucket": self._inner.bucket,
-            "first_bucket": first.astype(np.int32),
-            "last_bucket": last.astype(np.int32),
+            "first_bucket": np.where(any_mined, mined.argmax(axis=1), -1).astype(np.int32),
+            "last_bucket": np.where(any_mined, ext.shape[1] - 1 - mined[:, ::-1].argmax(axis=1), -1).astype(
+                np.int32
+            ),
             "mined_fraction": ext.sum(axis=1),
         }
         for name in self._inner.attribute_names:
@@ -100,12 +98,6 @@ class ShortTermScheduleResult:
         """
         return self._inner.verify()
 
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
-
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
 
@@ -122,14 +114,6 @@ class ShortTermScheduleResult:
     def from_json(data: str) -> ShortTermScheduleResult:
         return ShortTermScheduleResult(_ext._ShortTermSchedule.from_json(data))
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (ShortTermScheduleResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, ShortTermScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         mined = float(self._inner.extraction_fractions.sum())
         return (
@@ -139,51 +123,20 @@ class ShortTermScheduleResult:
         )
 
 
-def _check_list(values: Sequence[Any], cls: type, what: str) -> list[Any]:
-    out = list(values)
-    for v in out:
-        if not isinstance(v, cls):
-            raise InvalidInput(f"{what} must hold {cls.__name__} objects; got {type(v).__name__}")
-    return out
-
-
-def _needed(
-    destinations: Sequence[Any], limits: Sequence[Any], blending: Sequence[Any], targets: Sequence[Any]
-) -> list[str]:
-    names = [d.metal_attribute for d in destinations if d.metal_attribute is not None]
-    for lim in limits:
-        t = lim.target
-        if t.startswith("attribute:"):
-            names.append(t.split(":", 1)[1])
-        elif t in ("dev_metres", "backfill_m3"):
-            names.append(t)
-    names += [b.attribute for b in blending]
-    for tg in targets:
-        names += list(tg.target_metal)
-    return list(dict.fromkeys(names))
-
-
 def _polygon_units(table: Any) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
-    d = protocol_dict(table)
-    if d is None and isinstance(table, Mapping):
-        d = table
-    if d is None or d.get("kind") != "table":
-        raise InvalidInput("polygons_table must be an object or mapping of protocol kind 'table'")
-    cols = dict(d.get("columns") or {})
+    cols, _ = table_columns(table, "polygons_table", ("table",), allow_mapping=True)
     if "tonnes" not in cols:
         raise InvalidInput(f"polygons_table needs a 'tonnes' column; it has {sorted(cols)}")
-    t = floats(cols.pop("tonnes"), "polygons_table tonnes")
-    if t.ndim != 1:
-        raise InvalidInput("polygons_table tonnes must be 1D")
+    t = as_floats(cols.pop("tonnes"), "polygons_table tonnes", ndim=1)
     xyz = np.zeros((len(t), 3))
     for k, name in enumerate(("x", "y", "z")):
         if name in cols:
-            xyz[:, k] = floats(cols.pop(name), f"polygons_table {name}")
-    attrs = {}
-    for name, values in cols.items():
-        arr = np.asarray(values)
-        if arr.dtype.kind in "iuf" and arr.shape == t.shape:
-            attrs[str(name)] = floats(arr, f"polygons_table {name}")
+            xyz[:, k] = as_floats(cols.pop(name), f"polygons_table {name}")
+    attrs = {
+        str(name): as_floats(values, f"polygons_table {name}")
+        for name, values in cols.items()
+        if np.asarray(values).dtype.kind in "iuf" and np.asarray(values).shape == t.shape
+    }
     return xyz, t, attrs
 
 
@@ -300,26 +253,26 @@ def schedule_shortterm(
     >>> bool(np.allclose(res.extraction_fractions.sum(axis=1), 1.0))
     True
     """
-    if not isinstance(calendar, _ext.AvailabilityCalendar):
-        raise InvalidInput(f"calendar must be an AvailabilityCalendar; got {type(calendar).__name__}")
-    dests = _check_list(destinations, _ext.DestinationRule, "destinations")
-    limits = _check_list(equipment_limits, _ext.EquipmentRateLimit, "equipment_limits")
-    blends = _check_list(blending, _ext.BlendingConstraint, "blending")
-    targets = _check_list(parent_targets, _ext.ParentPeriodTarget, "parent_targets")
+    check_instance(calendar, _ext.AvailabilityCalendar, "calendar")
+    dests = check_list(destinations, _ext.DestinationRule, "destinations")
+    limits = check_list(equipment_limits, _ext.EquipmentRateLimit, "equipment_limits")
+    blends = check_list(blending, _ext.BlendingConstraint, "blending")
+    targets = check_list(parent_targets, _ext.ParentPeriodTarget, "parent_targets")
     if polygons_table is not None:
         if block_model is not None or coords is not None or tonnes is not None:
             raise InvalidInput("pass polygons_table alone, without block_model, coords, or tonnes")
         xyz, t, attrs = _polygon_units(polygons_table)
         if attributes is not None:
-            extra = read_blocks(
-                block_model=None,
-                density_column=density_column,
-                coords=xyz,
-                tonnes=t,
-                attributes=attributes,
-                needed=[],
+            attrs.update(
+                read_blocks(
+                    block_model=None,
+                    density_column=density_column,
+                    coords=xyz,
+                    tonnes=t,
+                    attributes=attributes,
+                    needed=(),
+                ).attributes
             )
-            attrs.update(extra.attributes)
     else:
         if block_model is None and coords is None and tonnes is not None:
             coords = np.zeros((len(np.asarray(tonnes)), 3))
@@ -329,34 +282,28 @@ def schedule_shortterm(
             coords=coords,
             tonnes=tonnes,
             attributes=attributes,
-            needed=_needed(dests, limits, blends, targets),
+            needed=needed_attributes(dests, limits=limits, blending=blends, targets=targets),
         )
         xyz, t, attrs = blocks.coords, blocks.tonnes, blocks.attributes
-    arcs = arcs_array(precedence_arcs, len(t))
-    lags = None
-    if arc_lag_buckets is not None:
-        lag = np.asarray(arc_lag_buckets)
-        if lag.shape != (len(arcs),) or lag.dtype.kind not in "iu":
-            raise InvalidInput(
-                f"arc_lag_buckets must be an integer array of shape ({len(arcs)},); got {lag.shape} {lag.dtype}"
-            )
-        lags = np.ascontiguousarray(lag, dtype=np.int64)
-    if not isinstance(allow_partial_polygons, (bool, np.bool_)):
-        raise InvalidInput(f"allow_partial_polygons must be a bool; got {allow_partial_polygons!r}")
-    inner = _ext._schedule_shortterm(
-        np.ascontiguousarray(xyz, dtype=np.float64),
-        np.ascontiguousarray(t, dtype=np.float64),
-        {k: np.ascontiguousarray(v, dtype=np.float64) for k, v in attrs.items()},
-        arcs,
-        lags,
-        calendar,
-        dests,
-        limits,
-        blends,
-        targets,
-        bool(allow_partial_polygons),
-        _optional_count(node_limit, "node_limit"),
-        _optional_count(max_memory_bytes, "max_memory_bytes"),
-        int(seed),
+    arcs = as_arcs(precedence_arcs, n=len(t))
+    lags = (
+        None if arc_lag_buckets is None else as_ints(arc_lag_buckets, "arc_lag_buckets", shape=(len(arcs),))
     )
-    return ShortTermScheduleResult(inner)
+    return ShortTermScheduleResult(
+        _ext._schedule_shortterm(
+            np.ascontiguousarray(xyz, dtype=np.float64),
+            np.ascontiguousarray(t, dtype=np.float64),
+            {k: np.ascontiguousarray(v, dtype=np.float64) for k, v in attrs.items()},
+            arcs,
+            lags,
+            calendar,
+            dests,
+            limits,
+            blends,
+            targets,
+            check_bool(allow_partial_polygons, "allow_partial_polygons"),
+            check_opt_int(node_limit, "node_limit"),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+        )
+    )

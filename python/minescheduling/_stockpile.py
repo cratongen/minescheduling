@@ -8,37 +8,23 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
-from minescheduling._openpit import _check_inputs, _optional_count, _toposort_variants
-from minescheduling._protocol import arcs_array, floats, needed_attributes, read_blocks
+from minescheduling._containers import Table, _ForwardingTableView, _RustWrapper, _TableView
+from minescheduling._openpit import _check_inputs, _toposort_variants
+from minescheduling._protocol import needed_attributes, read_blocks
+from minescheduling._validate import (
+    as_arcs,
+    as_floats,
+    as_ints,
+    check_bool,
+    check_instance,
+    check_int,
+    check_list,
+    check_opt_int,
+)
 from minescheduling.errors import InvalidInput
 
 
-class _TableView:
-    """Protocol kind ``table`` through :meth:`table`."""
-
-    __slots__ = ()
-
-    def table(self) -> Table:
-        raise NotImplementedError
-
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
-
-    def to_pandas(self) -> Any:
-        return self.table().to_pandas()
-
-    def to_polars(self) -> Any:
-        return self.table().to_polars()
-
-    def to_pyarrow(self) -> Any:
-        return self.table().to_pyarrow()
-
-
-class LaneCutoffSchedule(_TableView):
+class LaneCutoffSchedule(_TableView, _RustWrapper):
     """Cut-off policies of an ordered reserve, one row per reserve step.
 
     Columns: ``remaining_reserve_tonnes``, ``step_tonnes``, ``start_year_dp`` (NaN once
@@ -49,12 +35,11 @@ class LaneCutoffSchedule(_TableView):
     Each column is also an attribute.
     """
 
-    __slots__ = ("_cols", "_inner")
+    __slots__ = ("_cols",)
+    _inner_type = _ext._LaneCutoffSchedule
 
     def __init__(self, inner: _ext._LaneCutoffSchedule) -> None:
-        if not isinstance(inner, _ext._LaneCutoffSchedule):
-            raise InvalidInput("LaneCutoffSchedule wraps a result of optimize_lane_cutoffs")
-        self._inner = inner
+        super().__init__(inner)
         self._cols = dict(inner.columns())
 
     def __getattr__(self, name: str) -> Any:
@@ -107,13 +92,15 @@ class LaneCutoffSchedule(_TableView):
 
     def table(self) -> Table:
         """The per-step columns as a :class:`Table`."""
-        units = {
-            "remaining_reserve_tonnes": "t",
-            "step_tonnes": "t",
-            "ore_tonnes_dp": "t",
-            "start_year_dp": "a",
-        }
-        return Table(self._cols, units=units)
+        return Table(
+            self._cols,
+            units={
+                "remaining_reserve_tonnes": "t",
+                "step_tonnes": "t",
+                "ore_tonnes_dp": "t",
+                "start_year_dp": "a",
+            },
+        )
 
     def to_json(self) -> str:
         return self._inner.to_json()
@@ -121,14 +108,6 @@ class LaneCutoffSchedule(_TableView):
     @staticmethod
     def from_json(data: str) -> LaneCutoffSchedule:
         return LaneCutoffSchedule(_ext._LaneCutoffSchedule.from_json(data))
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (LaneCutoffSchedule.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, LaneCutoffSchedule) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         return (
@@ -195,21 +174,17 @@ def optimize_lane_cutoffs(
     >>> res.npv_dp >= res.npv_lane_fixed_point
     True
     """
-    if not isinstance(config, _ext.LaneConfig):
-        raise InvalidInput(f"config must be a LaneConfig; got {type(config).__name__}")
-    t = floats(increment_tonnes, "increment_tonnes")
-    g = floats(increment_grades, "increment_grades")
+    check_instance(config, _ext.LaneConfig, "config")
+    t, g = as_floats(increment_tonnes, "increment_tonnes"), as_floats(increment_grades, "increment_grades")
     if t.ndim == 1 and g.ndim == 1:
         t, g = t[None, :], g[None, :]
     if t.ndim != 2 or t.shape != g.shape:
         raise InvalidInput(
             f"increment_tonnes {t.shape} and increment_grades {g.shape} need one (stages, parcels) shape"
         )
-    steps = _optional_count(num_reserve_steps, "num_reserve_steps")
-    inner = _ext._optimize_lane_cutoffs(
-        np.ascontiguousarray(t), np.ascontiguousarray(g), config, 0 if steps is None else steps
+    return LaneCutoffSchedule(
+        _ext._optimize_lane_cutoffs(t, g, config, check_int(num_reserve_steps, "num_reserve_steps"))
     )
-    return LaneCutoffSchedule(inner)
 
 
 def stockpile_bin_edges(
@@ -245,14 +220,16 @@ def stockpile_bin_edges(
     InvalidInput
         Mismatched lengths, negative tonnes, ``num_bins < 1``, or no positive tonnes.
     """
-    g = np.ascontiguousarray(floats(grades, "grades").ravel())
-    t = np.ascontiguousarray(floats(tonnes, "tonnes").ravel())
-    bins = _optional_count(num_bins, "num_bins")
-    edges, proxy = _ext._bin_edges(g, t, 0 if bins is None else bins, str(method))
+    edges, proxy = _ext._bin_edges(
+        np.ascontiguousarray(as_floats(grades, "grades").ravel()),
+        np.ascontiguousarray(as_floats(tonnes, "tonnes").ravel()),
+        check_int(num_bins, "num_bins"),
+        str(method),
+    )
     return np.array(edges), float(proxy)
 
 
-class StockpileScheduleResult(_TableView):
+class StockpileScheduleResult(_ForwardingTableView):
     """A routed schedule with grade-binned stockpile flows.
 
     Sinks are the destinations followed by the stockpiles. Arrays are indexed by stockpile
@@ -272,34 +249,20 @@ class StockpileScheduleResult(_TableView):
     protocol kind ``table`` with one row per period (see :meth:`table`).
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._StockpileSchedule) -> None:
-        if not isinstance(inner, _ext._StockpileSchedule):
-            raise InvalidInput(
-                "StockpileScheduleResult wraps a result of schedule_openpit_stockpiles_blending"
-            )
-        self._inner = inner
-
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return getattr(object.__getattribute__(self, "_inner"), name)
+    __slots__ = ()
+    _inner_type = _ext._StockpileSchedule
 
     def table(self) -> Table:
         """Per-period mined tonnes, direct and reclaimed feed, true head grades, stockpile
         inflow, reclaim, and closing tonnes, and cash flow."""
         inner = self._inner
-        nt = inner.num_periods
-        tonnes, period, route = inner.tonnes, inner.period, inner.routing_fractions
+        nt, tonnes, period, route = inner.num_periods, inner.tonnes, inner.period, inner.routing_fractions
 
         def by_period(values: np.ndarray) -> np.ndarray:
             return np.array([values[period == t].sum() for t in range(nt)])
 
         cols: dict[str, Any] = {"period": np.array(inner.horizon.labels), "mined_tonnes": by_period(tonnes)}
-        reclaim = inner.bin_reclaim_tonnes
-        mixed = np.nan_to_num(inner.mixed_grade)
-        names = inner.attribute_names
+        reclaim, mixed = inner.bin_reclaim_tonnes, np.nan_to_num(inner.mixed_grade)
         for d, (name, kind) in enumerate(zip(inner.destination_names, inner.destination_kinds, strict=True)):
             direct = by_period(tonnes * route[:, d])
             cols[f"{name}_direct_tonnes"] = direct
@@ -308,9 +271,10 @@ class StockpileScheduleResult(_TableView):
             rec = reclaim[:, :, d, :].sum(axis=(0, 1))
             cols[f"{name}_reclaim_tonnes"] = rec
             feed = direct + rec
-            for qi, q in enumerate(names):
-                mass = by_period(tonnes * route[:, d] * inner.attribute(q))
-                mass = mass + (reclaim[:, :, d, :] * mixed[:, :, :, qi]).sum(axis=(0, 1))
+            for qi, q in enumerate(inner.attribute_names):
+                mass = by_period(tonnes * route[:, d] * inner.attribute(q)) + (
+                    reclaim[:, :, d, :] * mixed[:, :, :, qi]
+                ).sum(axis=(0, 1))
                 with np.errstate(invalid="ignore", divide="ignore"):
                     cols[f"{name}_{q}_grade"] = np.where(feed > 1e-6, mass / feed, np.nan)
         for k, name in enumerate(inner.stockpile_names):
@@ -337,14 +301,6 @@ class StockpileScheduleResult(_TableView):
     @staticmethod
     def from_json(data: str) -> StockpileScheduleResult:
         return StockpileScheduleResult(_ext._StockpileSchedule.from_json(data))
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (StockpileScheduleResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, StockpileScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         return (
@@ -524,55 +480,41 @@ def schedule_openpit_stockpiles_blending(
     >>> res.v_bin <= res.v_true_of_binned_plan <= res.v_bin + res.delta_v_bound + 1e-6
     True
     """
-    _check_inputs(horizon, destinations, capacities)
-    for s in stockpiles:
-        if not isinstance(s, _ext.StockpileSpec):
-            raise InvalidInput(f"stockpiles must hold StockpileSpec objects; got {type(s).__name__}")
-    for b in blending:
-        if not isinstance(b, _ext.BlendingConstraint):
-            raise InvalidInput(f"blending must hold BlendingConstraint objects; got {type(b).__name__}")
-    needed = needed_attributes(destinations, capacities)
-    needed += [s.binning_attribute for s in stockpiles] + [b.attribute for b in blending]
+    dests, caps = _check_inputs(horizon, destinations, capacities)
+    piles = check_list(stockpiles, _ext.StockpileSpec, "stockpiles")
+    blends = check_list(blending, _ext.BlendingConstraint, "blending")
     blocks = read_blocks(
         block_model=block_model,
         density_column=density_column,
         coords=coords,
         tonnes=tonnes,
         attributes=attributes,
-        needed=list(dict.fromkeys(needed)),
+        needed=needed_attributes(dests, caps, stockpiles=piles, blending=blends),
     )
     n = len(blocks.tonnes)
-    fixed = None
-    if period is not None:
-        p = np.asarray(period)
-        if p.shape != (n,) or p.dtype.kind not in "iu":
-            raise InvalidInput(f"period must be an integer array of shape ({n},); got {p.shape} {p.dtype}")
-        fixed = np.ascontiguousarray(p, dtype=np.int32)
-    if not isinstance(run_mixing_pass, (bool, np.bool_)):
-        raise InvalidInput(f"run_mixing_pass must be a bool; got {run_mixing_pass!r}")
-    iters = _optional_count(slp_max_iters, "slp_max_iters")
     if restricted_milp is not None and not isinstance(restricted_milp, str):
         raise InvalidInput(f"restricted_milp must be a string or None; got {restricted_milp!r}")
-    inner = _ext._schedule_openpit_stockpiles_blending(
-        blocks.coords,
-        blocks.tonnes,
-        blocks.attributes,
-        arcs_array(precedence_arcs, n),
-        horizon,
-        list(destinations),
-        list(stockpiles),
-        list(capacities),
-        list(blending),
-        fixed,
-        [float(a) for a in alpha_points],
-        bool(run_mixing_pass),
-        0 if iters is None else iters,
-        float(slp_initial_trust_radius),
-        float(slp_rel_tol),
-        _optional_count(max_memory_bytes, "max_memory_bytes"),
-        int(seed),
-        _toposort_variants(toposort_variants),
-        restricted_milp,
-        _optional_count(milp_node_limit, "milp_node_limit"),
+    return StockpileScheduleResult(
+        _ext._schedule_openpit_stockpiles_blending(
+            blocks.coords,
+            blocks.tonnes,
+            blocks.attributes,
+            as_arcs(precedence_arcs, n=n),
+            horizon,
+            dests,
+            piles,
+            caps,
+            blends,
+            None if period is None else as_ints(period, "period", shape=(n,), dtype=np.int32),
+            [float(a) for a in alpha_points],
+            check_bool(run_mixing_pass, "run_mixing_pass"),
+            check_int(slp_max_iters, "slp_max_iters"),
+            float(slp_initial_trust_radius),
+            float(slp_rel_tol),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+            _toposort_variants(toposort_variants),
+            restricted_milp,
+            check_opt_int(milp_node_limit, "milp_node_limit"),
+        )
     )
-    return StockpileScheduleResult(inner)

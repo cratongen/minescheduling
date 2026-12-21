@@ -285,6 +285,7 @@ dependencies = [
  "minescheduling-shortterm",
  "minescheduling-stochastic",
  "minescheduling-underground",
+ "serde_json",
 ]
 
 [[package]]

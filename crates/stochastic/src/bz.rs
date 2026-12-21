@@ -26,12 +26,11 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use mineplanning_solver::pseudoflow::run_workspace;
 use mineplanning_solver::stats::{self, Counter};
-use mineplanning_solver::{
-    Basis, LpModel, LpStatus, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
+use mineplanning_solver::{Basis, LpModel, LpStatus, PseudoflowWorkspace, Sense, SimplexSolver};
+use minescheduling_core::bz::{
+    BzSettings, TimeExpandedGraph, cell_pairs, consolidate, run_pricing, split_cells,
 };
-use minescheduling_core::bz::{BzSettings, TimeExpandedGraph, cell_pairs, consolidate};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::{Result, SchedulingError, probe};
 use rayon::prelude::*;
@@ -59,11 +58,73 @@ pub(crate) struct EtaBox {
     pub hi: Vec<f64>,
 }
 
-struct RowIndex {
-    up: Vec<usize>,
-    lo: Vec<usize>,
-    cv: Vec<usize>,
-    fl: Vec<usize>,
+pub(crate) struct RowIndex {
+    pub up: Vec<usize>,
+    pub lo: Vec<usize>,
+    pub cv: Vec<usize>,
+    pub fl: Vec<usize>,
+}
+
+impl RowIndex {
+    fn build(m: &Model, mut push: impl FnMut(f64, f64) -> Result<usize>) -> Result<Self> {
+        let (tt, s) = (m.tt, m.s);
+        let mut idx = Self {
+            up: vec![NONE; m.nr * tt * s],
+            lo: vec![NONE; m.nr * tt * s],
+            cv: vec![NONE; tt * s],
+            fl: vec![NONE; tt],
+        };
+        for r in 0..m.nr {
+            for t in 0..tt {
+                let q = r * tt + t;
+                for sc in 0..s {
+                    if m.has_up[q] {
+                        idx.up[q * s + sc] = push(f64::NEG_INFINITY, m.uc[q])?;
+                    }
+                    if m.has_lo[q] {
+                        idx.lo[q * s + sc] = push(f64::NEG_INFINITY, -m.lc[q])?;
+                    }
+                }
+            }
+        }
+        if m.cvar_rows {
+            for t in 0..tt {
+                for sc in 0..s {
+                    idx.cv[t * s + sc] = push(f64::NEG_INFINITY, 0.0)?;
+                }
+                if let Some(fl) = m.floor[t] {
+                    idx.fl[t] = push(fl, f64::INFINITY)?;
+                }
+            }
+        }
+        Ok(idx)
+    }
+
+    /// Computes side-row indices starting at `offset` and returns `(idx, num_side_rows)`.
+    pub fn layout(m: &Model, offset: usize) -> (Self, usize) {
+        let mut next = offset;
+        let idx = Self::build(m, |_, _| {
+            let r = next;
+            next += 1;
+            Ok(r)
+        })
+        .expect("infallible");
+        (idx, next - offset)
+    }
+
+    /// Adds every side row to `lp`, with `entries[k]` when given or empty rows otherwise.
+    pub fn add_to_lp(
+        m: &Model,
+        lp: &mut LpModel,
+        entries: Option<&[Vec<(usize, f64)>]>,
+    ) -> Result<Self> {
+        let mut k = 0;
+        Self::build(m, |lb, ub| {
+            let row = lp.add_row(lb, ub, entries.map_or(&[], |e| &e[k]))?;
+            k += 1;
+            Ok(row)
+        })
+    }
 }
 
 struct Master {
@@ -82,49 +143,13 @@ struct Master {
 /// the bound stays a valid Lagrangian bound for any floor multiplier.
 const FLOOR_SLACK_COST: f64 = 1e4;
 
-fn side_rows(m: &Model, lp: &mut LpModel) -> Result<RowIndex> {
-    let (tt, s) = (m.tt, m.s);
-    let mut idx = RowIndex {
-        up: vec![NONE; m.nr * tt * s],
-        lo: vec![NONE; m.nr * tt * s],
-        cv: vec![NONE; tt * s],
-        fl: vec![NONE; tt],
-    };
-    for r in 0..m.nr {
-        for t in 0..tt {
-            let q = r * tt + t;
-            for sc in 0..s {
-                if m.has_up[q] {
-                    idx.up[q * s + sc] = lp.add_row(f64::NEG_INFINITY, m.uc[q], &[])?;
-                }
-                if m.has_lo[q] {
-                    idx.lo[q * s + sc] = lp.add_row(f64::NEG_INFINITY, -m.lc[q], &[])?;
-                }
-            }
-        }
-    }
-    if m.cvar_rows {
-        for t in 0..tt {
-            for sc in 0..s {
-                idx.cv[t * s + sc] = lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
-            }
-            if let Some(f) = m.floor[t] {
-                idx.fl[t] = lp.add_row(f, f64::INFINITY, &[])?;
-            }
-        }
-    }
-    Ok(idx)
-}
-
 /// Entries of a first-stage column (a cell, or one `y_{i,t}`) of period `tk` whose summed
 /// coefficients are `v[s]`, `a[r * S + s]`, `b[r * S + s]`. The column enters `x` of period
 /// `tk` with +1 and of period `tk + 1` with -1. A smooth row of period `t` measures
 /// `x_t - x_{t-1}`, so the column enters it with +1, -2, +1 in periods `tk` to `tk + 2`.
 pub(crate) fn first_stage_entries(
     m: &Model,
-    idx_up: &[usize],
-    idx_lo: &[usize],
-    idx_cv: &[usize],
+    idx: &RowIndex,
     tk: usize,
     v: &[f64],
     a: &[f64],
@@ -154,10 +179,10 @@ pub(crate) fn first_stage_entries(
                     continue;
                 }
                 if m.has_up[q] {
-                    out.push((idx_up[q * s + sc], w * (av - m.gu[q] * bv)));
+                    out.push((idx.up[q * s + sc], w * (av - m.gu[q] * bv)));
                 }
                 if m.has_lo[q] {
-                    out.push((idx_lo[q * s + sc], -w * (av - m.gl[q] * bv)));
+                    out.push((idx.lo[q * s + sc], -w * (av - m.gl[q] * bv)));
                 }
             }
         }
@@ -170,7 +195,7 @@ pub(crate) fn first_stage_entries(
             }
             obj += sign * (1.0 - m.lambda) * m.probs[sc] * m.df[t2] * v[sc];
             if m.cvar_rows {
-                out.push((idx_cv[t2 * s + sc], -sign * m.df[t2] * v[sc]));
+                out.push((idx.cv[t2 * s + sc], -sign * m.df[t2] * v[sc]));
             }
         }
     }
@@ -181,10 +206,7 @@ pub(crate) fn first_stage_entries(
 pub(crate) fn second_stage_columns(
     m: &Model,
     lp: &mut LpModel,
-    idx_up: &[usize],
-    idx_lo: &[usize],
-    idx_cv: &[usize],
-    idx_fl: &[usize],
+    idx: &RowIndex,
     eta: &EtaBox,
 ) -> Result<()> {
     let (tt, s) = (m.tt, m.s);
@@ -193,15 +215,15 @@ pub(crate) fn second_stage_columns(
             let q = r * tt + t;
             for sc in 0..s {
                 for (has, rows, c) in [
-                    (m.has_up[q], idx_up, m.c_plus[r]),
-                    (m.has_lo[q], idx_lo, m.c_minus[r]),
+                    (m.has_up[q], &idx.up, m.c_plus[r]),
+                    (m.has_lo[q], &idx.lo, m.c_minus[r]),
                 ] {
                     if !has {
                         continue;
                     }
                     let mut e = vec![(rows[q * s + sc], -1.0)];
                     if m.cvar_rows && c != 0.0 {
-                        e.push((idx_cv[t * s + sc], m.rf[t] * c));
+                        e.push((idx.cv[t * s + sc], m.rf[t] * c));
                     }
                     let obj = -(1.0 - m.lambda) * m.probs[sc] * m.rf[t] * c;
                     lp.add_col_with(obj, 0.0, f64::INFINITY, &e)?;
@@ -211,15 +233,15 @@ pub(crate) fn second_stage_columns(
     }
     if m.cvar_rows {
         for t in 0..tt {
-            let mut e: Vec<(usize, f64)> = (0..s).map(|sc| (idx_cv[t * s + sc], 1.0)).collect();
-            if idx_fl[t] != NONE {
-                e.push((idx_fl[t], 1.0));
+            let mut e: Vec<(usize, f64)> = (0..s).map(|sc| (idx.cv[t * s + sc], 1.0)).collect();
+            if idx.fl[t] != NONE {
+                e.push((idx.fl[t], 1.0));
             }
             lp.add_col_with(m.lambda, eta.lo[t], eta.hi[t], &e)?;
             for sc in 0..s {
-                let mut e = vec![(idx_cv[t * s + sc], -1.0)];
-                if idx_fl[t] != NONE {
-                    e.push((idx_fl[t], -m.probs[sc] / m.alpha));
+                let mut e = vec![(idx.cv[t * s + sc], -1.0)];
+                if idx.fl[t] != NONE {
+                    e.push((idx.fl[t], -m.probs[sc] / m.alpha));
                 }
                 lp.add_col_with(-m.lambda * m.probs[sc] / m.alpha, 0.0, f64::INFINITY, &e)?;
             }
@@ -296,7 +318,7 @@ fn solve_master(
     for _ in pairs {
         lp.add_row(f64::NEG_INFINITY, 0.0, &[])?;
     }
-    let idx = side_rows(m, &mut lp)?;
+    let idx = RowIndex::add_to_lp(m, &mut lp, None)?;
     let prows = match piles {
         Some(rel) => Some(pile_rows(m, rel, &mut lp, None)?),
         None => None,
@@ -312,7 +334,7 @@ fn solve_master(
         let (v, rest) = sums[k * stride..(k + 1) * stride].split_at(s);
         let (a, rest) = rest.split_at(rs);
         let (b, ce) = rest.split_at(rs);
-        let obj = first_stage_entries(m, &idx.up, &idx.lo, &idx.cv, cell_t[k], v, a, b, &mut e);
+        let obj = first_stage_entries(m, &idx, cell_t[k], v, a, b, &mut e);
         if let Some(rows) = &prows {
             link_entries(m, rows, cell_t[k], ce, &mut e);
         }
@@ -324,10 +346,10 @@ fn solve_master(
         };
         lp.add_col_with(obj, lb, 1.0, &e)?;
     }
-    second_stage_columns(m, &mut lp, &idx.up, &idx.lo, &idx.cv, &idx.fl, eta)?;
+    second_stage_columns(m, &mut lp, &idx, eta)?;
     let piles = match (prows, piles) {
         (Some(rows), Some(rel)) => {
-            let cols = pile_columns(m, rel, &mut lp, &rows, &idx.up, &idx.lo, &idx.cv)?;
+            let cols = pile_columns(m, rel, &mut lp, &rows, &idx)?;
             Some((rows, cols))
         }
         _ => None,
@@ -484,15 +506,8 @@ pub(crate) fn solve(
     let mut cell = vec![0u32; nv];
     let mut cell_t: Vec<usize> = Vec::new();
     for u in 0..nv {
-        let g = te.gid[u] as usize;
-        let (i, t) = (g / tt, g % tt);
-        let sign = if ev[i] > 0.0 {
-            1
-        } else if ev[i] < 0.0 {
-            -1
-        } else {
-            0
-        };
+        let (i, t) = (te.gid[u] as usize / tt, te.gid[u] as usize % tt);
+        let sign = (ev[i] > 0.0) as i8 - (ev[i] < 0.0) as i8;
         let next = keys.len() as u32;
         cell[u] = *keys.entry((t, sign)).or_insert_with(|| {
             cell_t.push(t);
@@ -665,7 +680,6 @@ pub(crate) fn solve(
         for (x, &g) in wn.iter_mut().zip(&te.gid) {
             *x = w[g as usize];
         }
-        let max_abs = wn.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
         // Forced extraction: a weight above twice the total absolute weight puts every node
         // of the last period in the maximum closure, which is then the closure with
         // y_{i,T-1} = 1; the weight is taken back out of the bound. It only rises, so most
@@ -682,26 +696,12 @@ pub(crate) fn solve(
         }
         let weights_s = clock.elapsed().as_secs_f64();
         let clock = Instant::now();
-        // A tighter tie threshold than the solver default keeps the bound tight: every weak root
-        // may hold that much excess.
-        let tie = 1e-12 * max_abs;
-        let warm = forest.is_some();
-        if let Some(ws) = &mut forest {
-            ws.warm_update_with(&te.graph, &wn, tie)?;
-        }
-        let ws = match &mut forest {
-            Some(ws) => ws,
-            none => none.insert(PseudoflowWorkspace::with_tie_threshold(
-                &te.graph, &wn, tie,
-            )?),
-        };
-        let record = run_workspace(&te.graph, ws, SelectionRule::LowestLabel, warm)?;
-        let mask = ws.closure_mask(&te.graph);
+        let pr = run_pricing(&te.graph, &wn, &mut forest)?;
         if forced > 0 {
             let inside = te
                 .gid
                 .iter()
-                .zip(&mask)
+                .zip(&pr.mask)
                 .filter(|&(&g, &k)| k && g as usize % tt + 1 == tt)
                 .count();
             if inside != forced {
@@ -710,7 +710,7 @@ pub(crate) fn solve(
                 ));
             }
         }
-        bound += ws.flow_bound(&te.graph) - big * forced as f64;
+        bound += pr.flow_bound - big * forced as f64;
         ub = ub.min(bound);
         probe::emit(
             "bz_iteration",
@@ -725,8 +725,8 @@ pub(crate) fn solve(
                 ("master_simplex_iterations", (simplex[1] - before[1]) as f64),
                 ("pricing_weights_s", weights_s),
                 ("pricing_pseudoflow_s", clock.elapsed().as_secs_f64()),
-                ("pseudoflow_run_s", record.solve_time_s),
-                ("pseudoflow_mergers", record.mergers as f64),
+                ("pseudoflow_run_s", pr.run_s),
+                ("pseudoflow_mergers", pr.mergers as f64),
                 ("lower_bound", lb),
                 ("pricing_bound", bound),
                 ("upper_bound", ub),
@@ -750,31 +750,9 @@ pub(crate) fn solve(
             master.objective,
             &mut merged_at,
         );
-        let ncells = cell_t.len();
-        let mut inside = vec![0u32; ncells];
-        let mut size = vec![0u32; ncells];
-        for u in 0..nv {
-            size[cell[u] as usize] += 1;
-            if mask[u] {
-                inside[cell[u] as usize] += 1;
-            }
-        }
-        let mut new_id = vec![u32::MAX; ncells];
-        for c in 0..ncells {
-            if inside[c] > 0 && inside[c] < size[c] {
-                new_id[c] = cell_t.len() as u32;
-                cell_t.push(cell_t[c]);
-            }
-        }
-        if cell_t.len() == ncells {
+        if !split_cells(&mut cell, &mut cell_t, &pr.mask) {
             converged = true;
             break;
-        }
-        for u in 0..nv {
-            let c = cell[u] as usize;
-            if new_id[c] != u32::MAX && !mask[u] {
-                cell[u] = new_id[c];
-            }
         }
     }
     let mut y_lp = vec![0.0; n * tt];

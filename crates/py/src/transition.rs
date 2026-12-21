@@ -5,202 +5,67 @@ use std::collections::BTreeMap;
 use minescheduling_stochastic::transition::{
     TransitionInputs, TransitionStudy, optimize_transition_depth,
 };
-use minescheduling_stochastic::{DenseRealizations, StochasticSettings};
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::convert::{clone_inners, frozen1, opt_slice, read_arcs, read_ints, set_frozen, wrap};
 use crate::inputs::{PyDestinationRule, PyHorizon};
-use crate::stochastic::{PyStochasticSchedule, PyTargetDeviationRow};
-use crate::{frozen, invalid, to_py};
+use crate::invalid;
+use crate::stochastic::{
+    PyStochasticSchedule, PyTargetDeviationRow, build_dense_realizations, build_stochastic_settings,
+};
 
-#[pyclass(module = "minescheduling", name = "_TransitionStudy", frozen)]
-pub struct PyTransitionStudy {
-    inner: TransitionStudy,
-}
+py_class!(PyTransitionStudy, "_TransitionStudy", TransitionStudy, {
+    getters {
+        copy usize { num_candidates, num_scenarios, num_stopes, best }
+        clone Vec<String> { attribute_names }
+        arr1 f64 { probabilities, transition_capital, op_value, ug_value, expected_npv, npv_by_scenario }
+        arr1_map transition_period (|s| s.transition_period.iter().map(|&u| u as i64).collect()) -> i64;
+        arr1 i8 { stope_status }
+    }
+    verify(verify);
+    std(inner, direct);
+    extra {
+        /// The set and mined tonnes and metal arrays, flat, by name.
+        fn balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let s = &self.inner;
+            let out = PyDict::new(py);
+            set_frozen(py, &out, [
+                ("total_tonnes", s.total_tonnes.clone()), ("pit_tonnes", s.pit_tonnes.clone()),
+                ("pillar_tonnes", s.pillar_tonnes.clone()), ("stope_tonnes", s.stope_tonnes.clone()),
+                ("other_tonnes", s.other_tonnes.clone()), ("total_metal", s.total_metal.clone()),
+                ("pit_metal", s.pit_metal.clone()), ("pillar_metal", s.pillar_metal.clone()),
+                ("stope_metal", s.stope_metal.clone()), ("other_metal", s.other_metal.clone()),
+                ("op_mined_tonnes", s.op_mined_tonnes.clone()), ("ug_mined_tonnes", s.ug_mined_tonnes.clone()),
+                ("op_mined_metal", s.op_mined_metal.clone()), ("ug_mined_metal", s.ug_mined_metal.clone()),
+            ])?;
+            Ok(out)
+        }
+        fn op_units<'py>(&self, py: Python<'py>, z: usize) -> PyResult<Bound<'py, PyArray1<u32>>> {
+            frozen1(py, self.inner.op_units[self.candidate(z)?].clone())
+        }
+        fn ug_units<'py>(&self, py: Python<'py>, z: usize) -> PyResult<Bound<'py, PyArray1<u32>>> {
+            frozen1(py, self.inner.ug_units[self.candidate(z)?].clone())
+        }
+        fn op_schedule(&self, z: usize) -> PyResult<PyStochasticSchedule> {
+            Ok(self.inner.op_schedules[self.candidate(z)?].clone().into())
+        }
+        fn ug_schedule(&self, z: usize) -> PyResult<Option<PyStochasticSchedule>> {
+            Ok(self.inner.ug_schedules[self.candidate(z)?].clone().map(Into::into))
+        }
+    }
+});
 
 impl PyTransitionStudy {
     fn candidate(&self, z: usize) -> PyResult<usize> {
-        if z < self.inner.num_candidates {
-            Ok(z)
-        } else {
-            Err(invalid(format!(
+        (z < self.inner.num_candidates).then_some(z).ok_or_else(|| {
+            invalid(format!(
                 "candidate {z} is outside [0, {})",
                 self.inner.num_candidates
-            )))
-        }
-    }
-}
-
-#[pymethods]
-impl PyTransitionStudy {
-    #[getter]
-    fn num_candidates(&self) -> usize {
-        self.inner.num_candidates
-    }
-
-    #[getter]
-    fn num_scenarios(&self) -> usize {
-        self.inner.num_scenarios
-    }
-
-    #[getter]
-    fn num_stopes(&self) -> usize {
-        self.inner.num_stopes
-    }
-
-    #[getter]
-    fn attribute_names(&self) -> Vec<String> {
-        self.inner.attribute_names.clone()
-    }
-
-    #[getter]
-    fn probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.probabilities.clone())
-    }
-
-    #[getter]
-    fn transition_period<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        frozen(
-            py,
-            self.inner
-                .transition_period
-                .iter()
-                .map(|&u| u as i64)
-                .collect(),
-        )
-    }
-
-    #[getter]
-    fn transition_capital<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.transition_capital.clone())
-    }
-
-    #[getter]
-    fn op_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.op_value.clone())
-    }
-
-    #[getter]
-    fn ug_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.ug_value.clone())
-    }
-
-    #[getter]
-    fn expected_npv<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.expected_npv.clone())
-    }
-
-    #[getter]
-    fn npv_by_scenario<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.npv_by_scenario.clone())
-    }
-
-    #[getter]
-    fn best(&self) -> usize {
-        self.inner.best
-    }
-
-    #[getter]
-    fn stope_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i8>>> {
-        frozen(py, self.inner.stope_status.clone())
-    }
-
-    /// The set and mined tonnes and metal arrays, flat, by name.
-    fn balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let s = &self.inner;
-        let out = PyDict::new(py);
-        for (name, values) in [
-            ("total_tonnes", &s.total_tonnes),
-            ("pit_tonnes", &s.pit_tonnes),
-            ("pillar_tonnes", &s.pillar_tonnes),
-            ("stope_tonnes", &s.stope_tonnes),
-            ("other_tonnes", &s.other_tonnes),
-            ("total_metal", &s.total_metal),
-            ("pit_metal", &s.pit_metal),
-            ("pillar_metal", &s.pillar_metal),
-            ("stope_metal", &s.stope_metal),
-            ("other_metal", &s.other_metal),
-            ("op_mined_tonnes", &s.op_mined_tonnes),
-            ("ug_mined_tonnes", &s.ug_mined_tonnes),
-            ("op_mined_metal", &s.op_mined_metal),
-            ("ug_mined_metal", &s.ug_mined_metal),
-        ] {
-            out.set_item(name, frozen(py, values.clone())?)?;
-        }
-        Ok(out)
-    }
-
-    fn op_units<'py>(&self, py: Python<'py>, z: usize) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        let z = self.candidate(z)?;
-        frozen(py, self.inner.op_units[z].clone())
-    }
-
-    fn ug_units<'py>(&self, py: Python<'py>, z: usize) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        let z = self.candidate(z)?;
-        frozen(py, self.inner.ug_units[z].clone())
-    }
-
-    fn op_schedule(&self, z: usize) -> PyResult<PyStochasticSchedule> {
-        let z = self.candidate(z)?;
-        Ok(PyStochasticSchedule {
-            inner: self.inner.op_schedules[z].clone(),
+            ))
         })
     }
-
-    fn ug_schedule(&self, z: usize) -> PyResult<Option<PyStochasticSchedule>> {
-        let z = self.candidate(z)?;
-        Ok(self.inner.ug_schedules[z]
-            .clone()
-            .map(|inner| PyStochasticSchedule { inner }))
-    }
-
-    fn verify(&self) -> PyResult<f64> {
-        self.inner.verify().map_err(to_py)
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(data: &str) -> PyResult<Self> {
-        TransitionStudy::from_json(data)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|o| o.get().inner == self.inner)
-    }
-}
-
-fn pairs(arcs: &PyReadonlyArray2<i64>, what: &str) -> PyResult<Vec<(u32, u32)>> {
-    let mut out = Vec::with_capacity(arcs.as_array().nrows());
-    for row in arcs.as_array().rows() {
-        let (i, j) = (row[0], row[1]);
-        match (u32::try_from(i), u32::try_from(j)) {
-            (Ok(i), Ok(j)) => out.push((i, j)),
-            _ => {
-                return Err(invalid(format!(
-                    "{what} arc ({i}, {j}) has a negative index"
-                )));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn codes(values: &PyReadonlyArray1<i64>, what: &str) -> PyResult<Vec<i32>> {
-    values
-        .as_array()
-        .iter()
-        .map(|&x| {
-            i32::try_from(x).map_err(|_| invalid(format!("{what} value {x} does not fit in int32")))
-        })
-        .collect()
 }
 
 #[pyfunction]
@@ -235,80 +100,54 @@ fn _optimize_transition_depth(
     max_memory_bytes: Option<u64>,
     seed: u64,
 ) -> PyResult<PyTransitionStudy> {
-    let shell = codes(&shell_of_block, "shell_of_block")?;
-    let stope = codes(&stope_of_block, "stope_of_block")?;
-    let block_arcs = pairs(&block_arcs, "block precedence")?;
-    let stope_arcs = pairs(&stope_arcs, "stope precedence")?;
-    let pillar = crown_pillars.as_slice()?;
-    let layout = match &stope_layouts {
-        Some(l) => Some(l.as_slice()?),
-        None => None,
-    };
-    let block_cost = match &block_cost {
-        Some(c) => Some(c.as_slice()?),
-        None => None,
-    };
-    let stope_cost = match &stope_cost {
-        Some(c) => Some(c.as_slice()?),
-        None => None,
-    };
+    let shell = read_ints(&shell_of_block, "shell_of_block")?;
+    let stope = read_ints(&stope_of_block, "stope_of_block")?;
+    let block_arcs = read_arcs(&block_arcs, "block precedence", None)?;
+    let stope_arcs = read_arcs(&stope_arcs, "stope precedence", None)?;
     let inputs = TransitionInputs {
         shell_of_block: &shell,
-        crown_pillar: pillar,
+        crown_pillar: crown_pillars.as_slice()?,
         transition_capital: &transition_capital,
         transition_period: &transition_periods,
         block_arcs: &block_arcs,
-        block_cost,
+        block_cost: opt_slice(&block_cost)?,
         stope_of_block: &stope,
         stope_arcs: &stope_arcs,
         stope_lags: stope_lags.as_deref(),
-        stope_cost,
-        stope_layout: layout,
+        stope_cost: opt_slice(&stope_cost)?,
+        stope_layout: opt_slice(&stope_layouts)?,
     };
-    let settings = StochasticSettings {
-        chunk_units: chunk_blocks,
-        bz: minescheduling_core::BzSettings {
-            rel_tol: bz_rel_tol,
-            max_iters: bz_max_iters,
-            ..Default::default()
-        },
-        exact_threshold: exact_threshold_unit_periods,
+    let settings = build_stochastic_settings(
+        chunk_blocks,
+        bz_rel_tol,
+        bz_max_iters,
+        None,
+        exact_threshold_unit_periods,
         node_limit,
         perturbations,
         max_memory_bytes,
         seed,
-        ..Default::default()
-    };
-    let horizon = horizon.inner.clone();
-    let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
-    let op_rows: Vec<_> = op_target_rows.iter().map(|r| r.inner.clone()).collect();
-    let ug_rows: Vec<_> = ug_target_rows.iter().map(|r| r.inner.clone()).collect();
-    let mut attrs = Vec::with_capacity(realizations.len());
-    for (name, values) in &realizations {
-        attrs.push((name.clone(), values.as_slice()?));
-    }
+    );
+    let (horizon, dests, op_rows, ug_rows) = (
+        horizon.inner.clone(),
+        clone_inners(&destinations),
+        clone_inners(&op_target_rows),
+        clone_inners(&ug_target_rows),
+    );
     let source =
-        DenseRealizations::new(shell.len(), num_scenarios, tonnes.as_slice()?, attrs, None)
-            .map_err(to_py)?;
-    let inner = py
-        .detach(|| {
-            optimize_transition_depth(
-                &source,
-                scenario_probabilities.as_deref(),
-                &inputs,
-                &horizon,
-                &dests,
-                &op_rows,
-                &ug_rows,
-                &settings,
-            )
-        })
-        .map_err(to_py)?;
-    Ok(PyTransitionStudy { inner })
+        build_dense_realizations(shell.len(), num_scenarios, &tonnes, &realizations, None)?;
+    wrap(py.detach(|| {
+        optimize_transition_depth(
+            &source,
+            scenario_probabilities.as_deref(),
+            &inputs,
+            &horizon,
+            &dests,
+            &op_rows,
+            &ug_rows,
+            &settings,
+        )
+    }))
 }
 
-pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_class::<PyTransitionStudy>()?;
-    m.add_function(wrap_pyfunction!(_optimize_transition_depth, m)?)?;
-    Ok(())
-}
+register_module!(classes: [PyTransitionStudy], fns: [_optimize_transition_depth]);

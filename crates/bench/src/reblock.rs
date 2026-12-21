@@ -21,7 +21,7 @@ use minescheduling_stochastic::{
     schedule_reblocked_stochastic,
 };
 
-use crate::{fail, limit, mill, waste};
+use crate::{box_muller, check_bound, count_mined, fail, limit, mill, waste};
 
 const SMU: f64 = 2.0;
 const DENSITY: f64 = 2.7;
@@ -107,7 +107,7 @@ fn realized_grade(count: [u32; 3], cell: u64, ix: u32, iy: u32, offset: f64, sc:
         uniform(2 * k + 1_000_000_007),
         uniform(2 * k + 1_000_000_008),
     );
-    let normal = (-2.0 * (1.0 - u).ln()).sqrt() * (tau * v).cos();
+    let normal = box_muller(u, v);
     let regional = 0.85 + 0.3 * uniform(7 * sc as u64 + 3);
     base * regional * (0.35 * normal - 0.06).exp()
 }
@@ -320,13 +320,8 @@ pub fn reblock_chain(
             ));
         }
     }
-    if det.npv > det.lp_upper_bound + 1e-7 * det.lp_upper_bound.abs().max(1.0) {
-        return fail(format!(
-            "NPV {} above the LP bound {}",
-            det.npv, det.lp_upper_bound
-        ));
-    }
-    let mined = unit_period.iter().filter(|&&p| p >= 0).count();
+    check_bound(det.npv, det.lp_upper_bound, 1e-7, 0.0)?;
+    let mined = count_mined(&unit_period);
     stage(
         "deterministic schedule",
         format!(
@@ -409,7 +404,7 @@ pub fn reblock_chain(
     )?;
     sto.verify()?;
     check_precedence(&arcs, &sto.period)?;
-    let mined = sto.period.iter().filter(|&&p| p >= 0).count();
+    let mined = count_mined(&sto.period);
     let stochastic_gap = sto.gap_rel();
     stage(
         "stochastic schedule",

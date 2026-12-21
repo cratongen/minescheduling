@@ -5,10 +5,11 @@
 //! `quantity`, with `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, parentheses,
 //! and `true`. For example `kind == 'stope' and level <= -300`.
 
+use minescheduling_core::error::{check_pos, invalid};
 use minescheduling_core::{Horizon, Result, SchedulingError};
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{ActivityKind, ActivityNode, invalid};
+use crate::activity::{ActivityKind, ActivityNode};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
@@ -68,14 +69,14 @@ impl Expr {
             Self::And(a, b) => a.eval(n) && b.eval(n),
             Self::Or(a, b) => a.eval(n) || b.eval(n),
             Self::Kind { equal, kind } => (n.kind == *kind) == *equal,
-            Self::Num { field, op, value } => {
-                let x = match field {
+            Self::Num { field, op, value } => op.apply(
+                match field {
                     Field::Level => n.level as f64,
                     Field::Id => n.external_id as f64,
                     Field::Quantity => n.quantity,
-                };
-                op.apply(x, *value)
-            }
+                },
+                *value,
+            ),
         }
     }
 }
@@ -93,11 +94,9 @@ enum Tok {
 fn lex(src: &str) -> Result<Vec<Tok>> {
     let bad = |what: String| invalid(format!("rate filter {src:?}: {what}"));
     let chars: Vec<char> = src.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
+    let (mut out, mut i) = (Vec::new(), 0);
     while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
+        let (c, next) = (chars[i], chars.get(i + 1).copied());
         match c {
             ' ' | '\t' | '\n' | '\r' => i += 1,
             '(' => {
@@ -120,7 +119,7 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                     ('>', false) => Op::Gt,
                     _ => Op::Ge,
                 }));
-                i += 1 + eq as usize;
+                i += 1 + usize::from(eq);
             }
             '\'' | '"' => {
                 let end = chars[i + 1..]
@@ -130,22 +129,21 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 out.push(Tok::Str(chars[i + 1..i + 1 + end].iter().collect()));
                 i += end + 2;
             }
-            c if c.is_ascii_digit() || c == '-' || c == '+' || c == '.' => {
+            c if c.is_ascii_digit() || matches!(c, '-' | '+' | '.') => {
                 let start = i;
                 i += 1;
                 while i < chars.len()
                     && (chars[i].is_ascii_alphanumeric()
                         || chars[i] == '.'
-                        || ((chars[i] == '-' || chars[i] == '+')
-                            && matches!(chars[i - 1], 'e' | 'E')))
+                        || (matches!(chars[i], '-' | '+') && matches!(chars[i - 1], 'e' | 'E')))
                 {
                     i += 1;
                 }
                 let text: String = chars[start..i].iter().collect();
-                let v: f64 = text
-                    .parse()
-                    .map_err(|_| bad(format!("{text:?} is not a number")))?;
-                out.push(Tok::Num(v));
+                out.push(Tok::Num(
+                    text.parse()
+                        .map_err(|_| bad(format!("{text:?} is not a number")))?,
+                ));
             }
             c if c.is_alphabetic() || c == '_' => {
                 let start = i;
@@ -171,14 +169,18 @@ impl Parser<'_> {
         invalid(format!("rate filter {:?}: {what}", self.src))
     }
 
-    fn peek_word(&self, word: &str) -> bool {
-        matches!(self.toks.get(self.pos), Some(Tok::Ident(w)) if w == word)
+    fn eat_word(&mut self, word: &str) -> bool {
+        if matches!(self.toks.get(self.pos), Some(Tok::Ident(w)) if w == word) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn or(&mut self) -> Result<Expr> {
         let mut left = self.and()?;
-        while self.peek_word("or") {
-            self.pos += 1;
+        while self.eat_word("or") {
             left = Expr::Or(Box::new(left), Box::new(self.and()?));
         }
         Ok(left)
@@ -186,19 +188,18 @@ impl Parser<'_> {
 
     fn and(&mut self) -> Result<Expr> {
         let mut left = self.not()?;
-        while self.peek_word("and") {
-            self.pos += 1;
+        while self.eat_word("and") {
             left = Expr::And(Box::new(left), Box::new(self.not()?));
         }
         Ok(left)
     }
 
     fn not(&mut self) -> Result<Expr> {
-        if self.peek_word("not") {
-            self.pos += 1;
-            return Ok(Expr::Not(Box::new(self.not()?)));
+        if self.eat_word("not") {
+            Ok(Expr::Not(Box::new(self.not()?)))
+        } else {
+            self.atom()
         }
-        self.atom()
     }
 
     fn next(&mut self) -> Result<Tok> {
@@ -212,8 +213,7 @@ impl Parser<'_> {
     }
 
     fn atom(&mut self) -> Result<Expr> {
-        let first = self.next()?;
-        match first {
+        match self.next()? {
             Tok::Open => {
                 let e = self.or()?;
                 match self.next()? {
@@ -223,14 +223,10 @@ impl Parser<'_> {
             }
             Tok::Ident(ref w) if w == "true" => Ok(Expr::True),
             left => {
-                let op = match self.next()? {
-                    Tok::Op(op) => op,
-                    other => {
-                        return Err(self.bad(format!("expected a comparison, found {other:?}")));
-                    }
+                let Tok::Op(op) = self.next()? else {
+                    return Err(self.bad("expected a comparison"));
                 };
-                let right = self.next()?;
-                match (left, right) {
+                match (left, self.next()?) {
                     (Tok::Ident(f), lit) => self.compare(&f, op, lit),
                     (lit, Tok::Ident(f)) => self.compare(&f, op.flip(), lit),
                     _ => Err(self.bad("a comparison needs a field on one side")),
@@ -321,11 +317,7 @@ impl RateEntry {
                 )));
             }
         };
-        if !(rate.is_finite() && rate > 0.0) {
-            return Err(invalid(format!(
-                "rate entry {filter_expr:?} needs a finite rate > 0; got {rate}"
-            )));
-        }
+        check_pos(rate, &format!("rate entry {filter_expr:?}"))?;
         let expr = parse(&filter_expr)?;
         Ok(Self {
             filter_expr,
@@ -369,8 +361,7 @@ pub fn period_rates(
     nodes: &[ActivityNode],
     horizon: &Horizon,
 ) -> Result<Vec<f64>> {
-    let tt = horizon.num_periods();
-    let mut rho = Vec::with_capacity(nodes.len() * tt);
+    let mut rho = Vec::with_capacity(nodes.len() * horizon.num_periods());
     for n in nodes {
         let entry = table.iter().find(|e| e.matches(n)).ok_or_else(|| {
             SchedulingError::MissingColumn(format!(
@@ -381,9 +372,8 @@ pub fn period_rates(
             ))
         })?;
         for &years in &horizon.period_years {
-            let r = entry.per_period(years);
             rho.push(if n.quantity > 0.0 {
-                (r / n.quantity).min(1.0)
+                (entry.per_period(years) / n.quantity).min(1.0)
             } else {
                 1.0
             });

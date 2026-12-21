@@ -1,12 +1,11 @@
 //! Primary/secondary two-colouring of the shared-face graph of stopes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::Result;
+use minescheduling_core::error::{check_all_finite, check_len, invalid};
 
-fn invalid(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
+use crate::activity::LevelProgression;
 
 /// Sorted, duplicate-free neighbour lists of the undirected shared-face graph.
 pub(crate) fn face_adjacency(num_stopes: usize, faces: &[(u32, u32)]) -> Result<Vec<Vec<usize>>> {
@@ -33,6 +32,90 @@ pub(crate) fn face_adjacency(num_stopes: usize, faces: &[(u32, u32)]) -> Result<
     Ok(adj)
 }
 
+/// Validates user-supplied primary flags against `shared_faces`, or two-colours them in
+/// `stope_id` order when `primary` is `None`.
+pub(crate) fn resolve_primary(
+    stope_id: &[u32],
+    shared_faces: &[(u32, u32)],
+    primary: Option<&[bool]>,
+) -> Result<Vec<bool>> {
+    let m = stope_id.len();
+    match primary {
+        Some(p) => {
+            check_len(p.len(), m, "primary_flags")?;
+            let adj = face_adjacency(m, shared_faces)?;
+            for (a, list) in adj.iter().enumerate() {
+                for &b in list {
+                    if a < b && p[a] == p[b] {
+                        let which = if p[a] { "primary" } else { "secondary" };
+                        return Err(invalid(format!(
+                            "stopes {} and {} share a face but are both {which}",
+                            stope_id[a], stope_id[b]
+                        )));
+                    }
+                }
+            }
+            Ok(p.to_vec())
+        }
+        None => {
+            let order: Vec<f64> = stope_id.iter().map(|&i| f64::from(i)).collect();
+            colour_primary_secondary(m, shared_faces, Some(&order), Some(stope_id))
+        }
+    }
+}
+
+/// Primary/secondary (P5) and vertical (P6) stope arcs `(succ, pred, lag, rule)`, with
+/// duplicate pairs keeping their longest lag.
+pub(crate) fn sequence_stope_arcs(
+    stope_id: &[u32],
+    level: &[i32],
+    cure_lag: &[u16],
+    primary: &[bool],
+    shared_faces: &[(u32, u32)],
+    vertical: &[(u32, u32)],
+    progression: &[LevelProgression],
+) -> Result<Vec<(u32, u32, u16, [u8; 2])>> {
+    let m = stope_id.len();
+    let mut map: BTreeMap<(u32, u32), (u16, [u8; 2])> = BTreeMap::new();
+    let mut add = |s: usize, p: usize, lag: u16, rule: [u8; 2]| {
+        let e = map.entry((s as u32, p as u32)).or_insert((lag, rule));
+        if lag > e.0 {
+            *e = (lag, rule);
+        }
+    };
+    for &(a, b) in shared_faces {
+        let (a, b) = (a as usize, b as usize);
+        let (p, s) = if primary[a] { (a, b) } else { (b, a) };
+        add(s, p, cure_lag[p], *b"P5");
+    }
+    let progression = LevelProgression::per_pair(progression, vertical.len())?;
+    for (row, &(a, b)) in vertical.iter().enumerate() {
+        let (a, b) = (a as usize, b as usize);
+        if a >= m || b >= m {
+            return Err(invalid(format!(
+                "vertical_stope_arcs row {row} = ({a}, {b}) names a stope outside [0, {m})"
+            )));
+        }
+        let (la, lb) = (level[a], level[b]);
+        if la == lb {
+            return Err(invalid(format!(
+                "vertical_stope_arcs row {row} joins stopes {} and {} on the same level {la}",
+                stope_id[a], stope_id[b]
+            )));
+        }
+        let (lower, upper) = if la < lb { (a, b) } else { (b, a) };
+        let (first, second) = match progression[row] {
+            LevelProgression::Overhand => (lower, upper),
+            LevelProgression::Underhand => (upper, lower),
+        };
+        add(second, first, cure_lag[first], *b"P6");
+    }
+    Ok(map
+        .into_iter()
+        .map(|((s, p), (lag, rule))| (s, p, lag, rule))
+        .collect())
+}
+
 /// Primary flags (`true`) of a two-colouring of the shared-face graph.
 ///
 /// Each connected component starts primary at its stope of least `order` (ties, and every
@@ -48,15 +131,8 @@ pub fn colour_primary_secondary(
     ids: Option<&[u32]>,
 ) -> Result<Vec<bool>> {
     if let Some(o) = order {
-        if o.len() != num_stopes {
-            return Err(invalid(format!(
-                "strike_order has {} entries; there are {num_stopes} stopes",
-                o.len()
-            )));
-        }
-        if let Some(i) = o.iter().position(|v| !v.is_finite()) {
-            return Err(invalid(format!("strike_order[{i}] is not finite")));
-        }
+        check_len(o.len(), num_stopes, "strike_order")?;
+        check_all_finite(o, "strike_order")?;
     }
     let adj = face_adjacency(num_stopes, faces)?;
     let mut roots: Vec<usize> = (0..num_stopes).collect();

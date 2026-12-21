@@ -1,11 +1,8 @@
 //! Linearized head-grade blending bounds at processing destinations.
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::error::{check_nonneg, check_pos, invalid};
+use minescheduling_core::{Result, impl_json};
 use serde::{Deserialize, Serialize};
-
-fn bad(message: String) -> SchedulingError {
-    SchedulingError::InvalidInput(message)
-}
 
 /// Lower and upper head-grade bounds on one attribute of one processing destination.
 ///
@@ -28,27 +25,21 @@ impl BlendingConstraint {
             self.attribute, self.destination
         );
         if self.destination.is_empty() || self.attribute.is_empty() {
-            return Err(bad(format!("{what} needs a destination and an attribute")));
+            return Err(invalid(format!(
+                "{what} needs a destination and an attribute"
+            )));
         }
         let all = self.min_grade.iter().chain(&self.max_grade);
         if !all.clone().any(Option::is_some) {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "{what} has neither a min_grade nor a max_grade"
             )));
         }
-        for v in all.flatten() {
-            if !(v.is_finite() && *v >= 0.0) {
-                return Err(bad(format!(
-                    "{what} has a grade bound {v} that is not finite and >= 0"
-                )));
-            }
+        for &v in all.flatten() {
+            check_nonneg(v, &format!("{what} grade bound"))?;
         }
-        if let Some(p) = self.soft_penalty_per_unit
-            && !(p.is_finite() && p > 0.0)
-        {
-            return Err(bad(format!(
-                "{what} needs a finite soft_penalty_per_unit > 0; got {p}"
-            )));
+        if let Some(p) = self.soft_penalty_per_unit {
+            check_pos(p, &format!("{what} soft_penalty_per_unit"))?;
         }
         Ok(())
     }
@@ -59,21 +50,12 @@ impl BlendingConstraint {
             0 => Ok(vec![None; num_periods]),
             1 => Ok(vec![list[0]; num_periods]),
             l if l == num_periods => Ok(list.to_vec()),
-            l => Err(bad(format!(
+            l => Err(invalid(format!(
                 "blending bound on {:?} at {:?} has {l} periods; the horizon has {num_periods}",
                 self.attribute, self.destination
             ))),
         }
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("blending to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self =
-            serde_json::from_str(text).map_err(|e| bad(format!("blending from_json: {e}")))?;
-        s.validate()?;
-        Ok(s)
-    }
 }
+
+impl_json!(BlendingConstraint, "blending", BlendingConstraint::validate);

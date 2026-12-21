@@ -7,6 +7,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from minescheduling._validate import as_floats
 from minescheduling.errors import InvalidInput
 
 PROTOCOL = 1
@@ -27,6 +28,13 @@ class Model(NamedTuple):
     raw: Mapping[str, Any]
 
 
+class Blocks(NamedTuple):
+    coords: np.ndarray
+    tonnes: np.ndarray
+    attributes: dict[str, np.ndarray]
+    model: Model | None
+
+
 def protocol_dict(obj: Any) -> Mapping[str, Any] | None:
     """The ``__minetypes__`` dict of ``obj``, or None when ``obj`` does not carry the protocol."""
     if not hasattr(type(obj), "__minetypes__"):
@@ -39,6 +47,40 @@ def protocol_dict(obj: Any) -> Mapping[str, Any] | None:
             f"__minetypes__ protocol {d.get('protocol')!r} is not supported; minescheduling reads {PROTOCOL}"
         )
     return d
+
+
+def table_columns(
+    obj: Any, what: str, kinds: tuple[str, ...] = ("table",), *, allow_mapping: bool = False
+) -> tuple[dict[str, Any], Mapping[str, Any]]:
+    """Columns and the protocol dict of a protocol object (or mapping) of one of ``kinds``."""
+    d = protocol_dict(obj)
+    if d is None and allow_mapping and isinstance(obj, Mapping):
+        d = obj
+    expected = " or ".join(map(repr, kinds))
+    if d is None:
+        raise InvalidInput(f"{what} must carry __minetypes__ (kind {expected})")
+    if d.get("kind") not in kinds:
+        raise InvalidInput(f"{what} has kind {d.get('kind')!r}; expected {expected}")
+    return dict(d.get("columns") or {}), d
+
+
+def attribute_source(
+    attributes: Any, *, what: str = "attributes", model: Model | None = None
+) -> dict[str, Any]:
+    if attributes is None:
+        return {}
+    d = protocol_dict(attributes)
+    if d is not None:
+        if d.get("kind") != "table":
+            raise InvalidInput(f"{what} of kind {d.get('kind')!r} are not a table")
+        if model is not None and d.get("crs") is not None and model.crs is not None and d["crs"] != model.crs:
+            raise InvalidInput(
+                f"{what} table CRS {d['crs']!r} differs from the block model CRS {model.crs!r}"
+            )
+        return {k: v for k, v in (d.get("columns") or {}).items() if np.asarray(v).dtype.kind in "iuf"}
+    if isinstance(attributes, Mapping):
+        return dict(attributes)
+    raise InvalidInput(f"{what} must be a mapping of arrays or a kind 'table' object; got {type(attributes)}")
 
 
 def _triple(d: Mapping[str, Any], key: str, default: Any = None) -> np.ndarray:
@@ -59,26 +101,19 @@ def read_model(model: Any) -> Model:
     shaped (nz, ny, nx). Lengths are metres.
     """
     d = protocol_dict(model)
-    if d is not None:
-        kind = d.get("kind")
-        if kind == "grid":
-            layout = "regular"
-        elif kind == "block_model":
-            layout = d.get("layout", "regular")
-        else:
-            raise InvalidInput(f"kind {kind!r} is not a block model; pass kind 'block_model' or 'grid'")
-    elif isinstance(model, Mapping):
-        d = model
-        if d.get("kind") not in (None, "block_model", "grid"):
+    from_proto = d is not None
+    if not from_proto:
+        if not isinstance(model, Mapping):
             raise InvalidInput(
-                f"kind {d.get('kind')!r} is not a block model; pass kind 'block_model' or 'grid'"
+                f"{type(model).__name__} is not a block model: pass an object with __minetypes__ "
+                "or a mapping with origin, size, and count"
             )
-        layout = d.get("layout", "masked" if d.get("index") is not None else "regular")
-    else:
-        raise InvalidInput(
-            f"{type(model).__name__} is not a block model: pass an object with __minetypes__ "
-            "or a mapping with origin, size, and count"
-        )
+        d = model
+    kind = d.get("kind")
+    if kind not in (("block_model", "grid") if from_proto else (None, "block_model", "grid")):
+        raise InvalidInput(f"kind {kind!r} is not a block model; pass kind 'block_model' or 'grid'")
+    default_layout = "regular" if (from_proto or d.get("index") is None) else "masked"
+    layout = "regular" if kind == "grid" else d.get("layout", default_layout)
     if layout == "subblocked":
         raise InvalidInput(
             "minescheduling reads regular and masked block models; regularise a sub-blocked model"
@@ -88,8 +123,7 @@ def read_model(model: Any) -> Model:
     if d.get("length_unit") not in (None, "m"):
         raise InvalidInput(f"block model lengths must be metres; length_unit is {d.get('length_unit')!r}")
 
-    origin = _triple(d, "origin").astype(np.float64)
-    size = _triple(d, "size").astype(np.float64)
+    origin, size = _triple(d, "origin").astype(np.float64), _triple(d, "size").astype(np.float64)
     rotation = _triple(d, "rotation", (0.0, 0.0, 0.0)).astype(np.float64)
     if np.any(rotation != 0.0):
         raise InvalidInput(f"rotated block models are not supported; rotation is {tuple(rotation.tolist())}")
@@ -133,12 +167,11 @@ def read_model(model: Any) -> Model:
 def centroids(m: Model) -> np.ndarray:
     nx, ny, _ = m.count
     cell = np.arange(m.n, dtype=np.int64) if m.index is None else m.index.astype(np.int64)
-    ijk = np.stack([cell % nx, (cell // nx) % ny, cell // (nx * ny)], axis=1)
-    return m.origin + (ijk + 0.5) * m.size
+    return m.origin + (np.stack([cell % nx, (cell // nx) % ny, cell // (nx * ny)], axis=1) + 0.5) * m.size
 
 
-def column(m: Model, value: Any, what: str) -> np.ndarray:
-    """A named column of ``m``, or an array, as a float64 array of length N."""
+def raw_column(m: Model, value: Any, what: str) -> np.ndarray:
+    """Resolve a named column of ``m`` (or an array) to a 1D array of length N without casting."""
     if isinstance(value, str):
         if value not in m.columns:
             names = ", ".join(map(repr, m.columns)) or "none"
@@ -150,60 +183,52 @@ def column(m: Model, value: Any, what: str) -> np.ndarray:
     if arr.shape != (m.n,):
         want = f"({m.n},)" if m.shape is None else f"({m.n},) or {m.shape}"
         raise InvalidInput(f"{what} has shape {arr.shape}; the block model needs {want}")
-    return floats(arr, what)
+    return arr
 
 
-def floats(arr: Any, what: str) -> np.ndarray:
-    arr = np.asarray(arr)
-    if arr.dtype.kind not in "iuf":
-        raise InvalidInput(f"{what} must be numeric; got dtype {arr.dtype}")
-    return np.ascontiguousarray(arr, dtype=np.float64)
+def column(m: Model, value: Any, what: str) -> np.ndarray:
+    """A named column of ``m``, or an array, as a float64 array of length N."""
+    return as_floats(raw_column(m, value, what), what)
 
 
-def arcs_array(arcs: Any, n: int) -> np.ndarray:
-    arr = np.asarray(arcs)
-    if arr.size == 0:
-        return np.zeros((0, 2), dtype=np.int64)
-    if arr.ndim != 2 or arr.shape[1] != 2 or arr.dtype.kind not in "iu":
-        raise InvalidInput(
-            f"precedence_arcs must be an integer array of shape (E, 2); got {arr.shape} {arr.dtype}"
-        )
-    if arr.min() < 0 or arr.max() >= n:
-        raise InvalidInput(f"precedence_arcs name blocks outside [0, {n})")
-    return np.ascontiguousarray(arr, dtype=np.int64)
+def tonnes_from_density(m: Model, density_column: str) -> np.ndarray:
+    if m.units.get(density_column) not in _TONNES_PER_M3:
+        raise InvalidInput(f"density column {density_column!r} is in {m.units[density_column]!r}; pass t/m3")
+    rho = column(m, density_column, "density")
+    # NaN or zero density marks air: zero tonnes.
+    rho = np.where(np.isfinite(rho), rho, 0.0)
+    if np.any(rho < 0):
+        raise InvalidInput("density must be >= 0")
+    return rho * float(np.prod(m.size))
 
 
-def needed_attributes(destinations: Sequence[Any], capacities: Sequence[Any]) -> list[str]:
+def needed_attributes(
+    destinations: Sequence[Any] = (),
+    capacities: Sequence[Any] = (),
+    *,
+    stockpiles: Sequence[Any] = (),
+    blending: Sequence[Any] = (),
+    limits: Sequence[Any] = (),
+    targets: Sequence[Any] = (),
+    target_rows: Sequence[Any] = (),
+) -> list[str]:
     names = [d.metal_attribute for d in destinations if d.metal_attribute is not None]
     names += [c.target.split(":", 1)[1] for c in capacities if c.target.startswith("metal:")]
+    names += [s.binning_attribute for s in stockpiles] + [b.attribute for b in blending]
+    names += [
+        lim.target.split(":", 1)[1] if lim.target.startswith("attribute:") else lim.target
+        for lim in limits
+        if lim.target.startswith("attribute:") or lim.target in ("dev_metres", "backfill_m3")
+    ]
+    for tg in targets:
+        names.extend(tg.target_metal)
+    for r in target_rows:
+        parts = r.kind.split(":", 2)
+        if parts[0] in ("metal", "attribute"):
+            names.append(parts[1])
+        elif parts[0] == "grade":
+            names.append(parts[2])
     return list(dict.fromkeys(names))
-
-
-def _attribute_source(attributes: Any, model: Model | None) -> dict[str, Any]:
-    if attributes is None:
-        return {}
-    d = protocol_dict(attributes)
-    if d is not None:
-        if d.get("kind") != "table":
-            raise InvalidInput(f"attributes of kind {d.get('kind')!r} are not a table")
-        if model is not None and d.get("crs") is not None and model.crs is not None and d["crs"] != model.crs:
-            raise InvalidInput(
-                f"attributes table CRS {d['crs']!r} differs from the block model CRS {model.crs!r}"
-            )
-        cols = d.get("columns") or {}
-        return {k: v for k, v in cols.items() if np.asarray(v).dtype.kind in "iuf"}
-    if isinstance(attributes, Mapping):
-        return dict(attributes)
-    raise InvalidInput(
-        f"attributes must be a mapping of arrays or a kind 'table' object; got {type(attributes)}"
-    )
-
-
-class Blocks(NamedTuple):
-    coords: np.ndarray
-    tonnes: np.ndarray
-    attributes: dict[str, np.ndarray]
-    model: Model | None
 
 
 def read_blocks(
@@ -220,45 +245,29 @@ def read_blocks(
         m = read_model(block_model)
         if coords is not None:
             raise InvalidInput("pass block_model or coords, not both")
-        xyz = centroids(m)
-        if tonnes is None:
-            if m.units.get(density_column) not in _TONNES_PER_M3:
-                raise InvalidInput(
-                    f"density column {density_column!r} is in {m.units[density_column]!r}; pass t/m3"
-                )
-            rho = column(m, density_column, "density")
-            # NaN or zero density marks air: zero tonnes.
-            rho = np.where(np.isfinite(rho), rho, 0.0)
-            if np.any(rho < 0):
-                raise InvalidInput("density must be >= 0")
-            t = rho * float(np.prod(m.size))
-        else:
-            t = column(m, tonnes, "tonnes")
-        given = _attribute_source(attributes, m)
-        attrs = {name: column(m, values, f"attribute {name!r}") for name, values in given.items()}
+        t = tonnes_from_density(m, density_column) if tonnes is None else column(m, tonnes, "tonnes")
+        attrs = {
+            name: column(m, values, f"attribute {name!r}")
+            for name, values in attribute_source(attributes, model=m).items()
+        }
         for name in needed:
             if name not in attrs and name in m.columns:
                 attrs[name] = column(m, name, f"attribute {name!r}")
         air = t == 0
-        for name, values in attrs.items():
-            attrs[name] = np.where(air & ~np.isfinite(values), 0.0, values)
-        return Blocks(xyz, t, attrs, m)
+        attrs = {name: np.where(air & ~np.isfinite(values), 0.0, values) for name, values in attrs.items()}
+        return Blocks(centroids(m), t, attrs, m)
 
     if coords is None or tonnes is None:
         raise InvalidInput("pass block_model, or both coords and tonnes")
-    xyz = floats(coords, "coords")
+    xyz = as_floats(coords, "coords")
     if xyz.ndim != 2 or xyz.shape[1] != 3:
         raise InvalidInput(f"coords must have shape (N, 3); got {xyz.shape}")
-    t = floats(tonnes, "tonnes")
-    if t.shape != (len(xyz),):
-        raise InvalidInput(f"tonnes has shape {t.shape}; coords has {len(xyz)} rows")
-    attrs = {}
-    for name, values in _attribute_source(attributes, None).items():
-        arr = floats(values, f"attribute {name!r}")
-        if arr.shape != t.shape:
-            raise InvalidInput(f"attribute {name!r} has shape {arr.shape}; expected {t.shape}")
-        attrs[str(name)] = arr
-    return Blocks(np.ascontiguousarray(xyz), t, attrs, None)
+    t = as_floats(tonnes, "tonnes", shape=(len(xyz),))
+    attrs = {
+        str(name): as_floats(values, f"attribute {name!r}", shape=t.shape)
+        for name, values in attribute_source(attributes).items()
+    }
+    return Blocks(xyz, t, attrs, None)
 
 
 def lattice(coords: np.ndarray) -> tuple[tuple[int, int, int], tuple[float, float, float], np.ndarray]:

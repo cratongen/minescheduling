@@ -21,11 +21,13 @@
 //! least its binned value and exceeds it by at most `delta`.
 
 use mineplanning_solver::{LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
+use minescheduling_core::error::invalid;
 use minescheduling_core::{DestinationRule, Result, SchedulingError};
 use minescheduling_openpit::stockpile::{EdgeMethod, StockpileSpec, bin_of};
 
+use crate::bz::RowIndex;
 use crate::eval::Agg;
-use crate::model::{Measure, Model, invalid};
+use crate::model::{Measure, Model};
 use crate::store::{ChunkedRealizationSource, RealizationChunkView, stream};
 
 /// A validated stockpile.
@@ -89,41 +91,8 @@ pub(crate) fn compile(
                     spec.binning_attribute
                 ))
             })?;
-        let mut reclaim = Vec::with_capacity(spec.reclaim_destinations.len());
-        for rd in &spec.reclaim_destinations {
-            let d = dests.iter().position(|d| &d.name == rd).ok_or_else(|| {
-                invalid(format!(
-                    "stockpile {name:?} reclaims to {rd:?}, which is not a destination"
-                ))
-            })?;
-            if !dests[d].kind.is_processing() {
-                return Err(invalid(format!(
-                    "stockpile {name:?} reclaims to waste destination {rd:?}"
-                )));
-            }
-            if reclaim.contains(&d) {
-                return Err(invalid(format!("stockpile {name:?} names {rd:?} twice")));
-            }
-            reclaim.push(d);
-        }
-        // The deterministic stockpile scheduler's default floor: the grade at which reclaiming
-        // to the best destination paying for the binning attribute pays.
-        let floor = spec.min_grade.unwrap_or_else(|| {
-            reclaim
-                .iter()
-                .filter(|&&d| dest_attr[d] == Some(q))
-                .map(|&d| {
-                    let pay = payable(&dests[d]);
-                    if pay > 0.0 {
-                        (dests[d].processing_cost_per_t + spec.reclaim_cost_per_t) / pay
-                    } else {
-                        f64::INFINITY
-                    }
-                })
-                .fold(f64::NEG_INFINITY, |a, b| {
-                    if a == f64::NEG_INFINITY { b } else { a.min(b) }
-                })
-        });
+        let reclaim = spec.resolve_reclaim(dests)?;
+        let floor = spec.default_floor(dests, &reclaim, dest_attr, q);
         out.push(Pile {
             name: name.clone(),
             q,
@@ -320,6 +289,20 @@ impl Model {
         }
     }
 
+    /// Metal attribute index of processing destination `d`.
+    fn dest_grade_attr(&self, d: usize) -> usize {
+        self.dest_attr[d].expect("processing destinations have a metal attribute")
+    }
+
+    /// Iterates `(pile_idx, pile, flat_bin_idx)` over every active bin of every stockpile.
+    fn pile_bins(&self) -> impl Iterator<Item = (usize, &Pile, usize)> {
+        let jj = self.jmax;
+        self.piles
+            .iter()
+            .enumerate()
+            .flat_map(move |(k, p)| (0..p.bins()).map(move |j| (k, p, k * jj + j)))
+    }
+
     /// Value of one reclaimed tonne to destination `d` from pile `k` at metal grade `g`; mining was
     /// paid when the tonne entered the pile.
     fn reclaim_value(&self, k: usize, d: usize, g: f64) -> f64 {
@@ -510,77 +493,67 @@ pub(crate) fn pile_columns(
     rel: &Relaxation,
     lp: &mut LpModel,
     rows: &PileRows,
-    up: &[usize],
-    lo: &[usize],
-    cv: &[usize],
+    idx: &RowIndex,
 ) -> Result<Vec<PileCol>> {
-    let (tt, s, nr, nq, jj) = (m.tt, m.s, m.nr, m.nq, m.jmax);
+    let (tt, s, nr, nq) = (m.tt, m.s, m.nr, m.nq);
     let mut cols = Vec::new();
-    for (k, p) in m.piles.iter().enumerate() {
-        for j in 0..p.bins() {
-            let kj = k * jj + j;
-            for sc in 0..s {
-                let b = kj * s + sc;
-                let ub = rel.tonnes[b];
-                if ub == 0.0 {
-                    continue;
+    for (k, p, kj) in m.pile_bins() {
+        for sc in 0..s {
+            let b = kj * s + sc;
+            let ub = rel.tonnes[b];
+            if ub == 0.0 {
+                continue;
+            }
+            let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
+            for t in 0..tt {
+                let i = (kj * tt + t) * s + sc;
+                let mut add = |cash: f64, mut entries: Vec<(usize, f64)>| -> Result<()> {
+                    if m.cvar_rows {
+                        entries.push((idx.cv[t * s + sc], -cash));
+                    }
+                    let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
+                    lp.add_col_with(obj, 0.0, ub, &entries)?;
+                    cols.push(PileCol { obj, ub, entries });
+                    Ok(())
+                };
+                // Diverted tonnes: the least value and the row terms that help most.
+                let mut e = vec![(rows.link[i], 1.0), (rows.stock[i], -1.0)];
+                for r in 0..nr {
+                    let (q, o) = (r * tt + t, (b * nr + r) * tt + t);
+                    if m.has_up[q] {
+                        e.push((idx.up[q * s + sc], -rel.up[o]));
+                    }
+                    if m.has_lo[q] {
+                        e.push((idx.lo[q * s + sc], rel.dn[o]));
+                    }
                 }
-                let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
-                for t in 0..tt {
-                    let i = (kj * tt + t) * s + sc;
-                    let mut add = |cash: f64, mut entries: Vec<(usize, f64)>| -> Result<()> {
-                        if m.cvar_rows {
-                            entries.push((cv[t * s + sc], -cash));
-                        }
-                        let obj = (1.0 - m.lambda) * m.probs[sc] * cash;
-                        lp.add_col_with(obj, 0.0, ub, &entries)?;
-                        cols.push(PileCol { obj, ub, entries });
-                        Ok(())
-                    };
-                    // Diverted tonnes: the least value and the row terms that help most.
-                    let mut e = vec![(rows.link[i], 1.0), (rows.stock[i], -1.0)];
-                    for r in 0..nr {
-                        let (q, o) = (r * tt + t, (b * nr + r) * tt + t);
-                        if m.has_up[q] {
-                            e.push((up[q * s + sc], -rel.up[o]));
-                        }
-                        if m.has_lo[q] {
-                            e.push((lo[q * s + sc], rel.dn[o]));
-                        }
-                    }
-                    add(m.df[t] * (-p.mine_cost - rel.v_lo[b]), e)?;
-                    for &d in &p.reclaim {
-                        let q =
-                            m.dest_attr[d].expect("processing destinations have a metal attribute");
-                        let g = if payable(&m.dests[d]) >= 0.0 {
-                            ghi[q]
-                        } else {
-                            glo[q]
-                        };
-                        let mut e = vec![(rows.stock[i], 1.0)];
-                        for r in 0..nr {
-                            let qr = r * tt + t;
-                            if m.has_up[qr] {
-                                let (ca, cb) = m.reclaim_terms(r, d, glo);
-                                e.push((up[qr * s + sc], ca - m.gu[qr] * cb));
-                            }
-                            if m.has_lo[qr] {
-                                let (ca, cb) = m.reclaim_terms(r, d, ghi);
-                                e.push((lo[qr * s + sc], -(ca - m.gl[qr] * cb)));
-                            }
-                        }
-                        add(m.df[t] * m.reclaim_value(k, d, g), e)?;
-                    }
+                add(m.df[t] * (-p.mine_cost - rel.v_lo[b]), e)?;
+                for &d in &p.reclaim {
+                    let q = m.dest_grade_attr(d);
+                    let g = m.value_edge(d, q, ghi, glo);
                     let mut e = vec![(rows.stock[i], 1.0)];
-                    if t + 1 < tt {
-                        e.push((rows.stock[i + s], -1.0));
+                    for r in 0..nr {
+                        let qr = r * tt + t;
+                        if m.has_up[qr] {
+                            let (ca, cb) = m.reclaim_terms(r, d, glo);
+                            e.push((idx.up[qr * s + sc], ca - m.gu[qr] * cb));
+                        }
+                        if m.has_lo[qr] {
+                            let (ca, cb) = m.reclaim_terms(r, d, ghi);
+                            e.push((idx.lo[qr * s + sc], -(ca - m.gl[qr] * cb)));
+                        }
                     }
-                    let cap = rows.cap[(k * tt + t) * s + sc];
-                    if cap != NONE {
-                        e.push((cap, 1.0));
-                    }
-                    add(-m.df[t] * p.holding, e)?;
+                    add(m.df[t] * m.reclaim_value(k, d, g), e)?;
                 }
+                let mut e = vec![(rows.stock[i], 1.0)];
+                if t + 1 < tt {
+                    e.push((rows.stock[i + s], -1.0));
+                }
+                let cap = rows.cap[(k * tt + t) * s + sc];
+                if cap != NONE {
+                    e.push((cap, 1.0));
+                }
+                add(-m.df[t] * p.holding, e)?;
             }
         }
     }
@@ -608,43 +581,38 @@ pub(crate) fn pile_lagrangian(m: &Model, rows: &PileRows, cols: &[PileCol], y: &
 /// flow in period `t`: per member tonne, the diverted value and mining cost, the reclaim value,
 /// the holding cost, and the penalties of the row terms of diverted and reclaimed tonnes.
 pub(crate) fn widen_eta(m: &Model, rel: &Relaxation, lo: &mut [f64], hi: &mut [f64]) {
-    let (tt, s, nr, nq, jj) = (m.tt, m.s, m.nr, m.nq, m.jmax);
+    let (tt, s, nr, nq) = (m.tt, m.s, m.nr, m.nq);
     for t in 0..tt {
         let mut most = 0.0f64;
         for sc in 0..s {
             let mut sum = 0.0;
-            for (k, p) in m.piles.iter().enumerate() {
-                for j in 0..p.bins() {
-                    let b = (k * jj + j) * s + sc;
-                    if rel.tonnes[b] == 0.0 {
-                        continue;
-                    }
-                    let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
-                    let mut value =
-                        p.mine_cost + rel.v_lo[b].abs().max(rel.v_hi[b].abs()) + p.holding;
-                    let mut rows = 0.0;
-                    for &d in &p.reclaim {
-                        let q =
-                            m.dest_attr[d].expect("processing destinations have a metal attribute");
-                        value += m
-                            .reclaim_value(k, d, glo[q])
-                            .abs()
-                            .max(m.reclaim_value(k, d, ghi[q]).abs());
-                    }
-                    for r in 0..nr {
-                        let q = r * tt + t;
-                        let o = (b * nr + r) * tt + t;
-                        let mut move_ = rel.up[o].abs().max(rel.dn[o].abs());
-                        for &d in &p.reclaim {
-                            for g in [glo, ghi] {
-                                let (ca, cb) = m.reclaim_terms(r, d, g);
-                                move_ += (ca - m.gu[q] * cb).abs().max((ca - m.gl[q] * cb).abs());
-                            }
-                        }
-                        rows += (m.c_plus[r] + m.c_minus[r]) * move_;
-                    }
-                    sum += rel.tonnes[b] * (m.df[t] * value + m.rf[t] * rows);
+            for (k, p, kj) in m.pile_bins() {
+                let b = kj * s + sc;
+                if rel.tonnes[b] == 0.0 {
+                    continue;
                 }
+                let (glo, ghi) = (&rel.lo[b * nq..(b + 1) * nq], &rel.hi[b * nq..(b + 1) * nq]);
+                let mut value = p.mine_cost + rel.v_lo[b].abs().max(rel.v_hi[b].abs()) + p.holding;
+                let mut rows = 0.0;
+                for &d in &p.reclaim {
+                    let q = m.dest_grade_attr(d);
+                    value += m
+                        .reclaim_value(k, d, glo[q])
+                        .abs()
+                        .max(m.reclaim_value(k, d, ghi[q]).abs());
+                }
+                for r in 0..nr {
+                    let (q, o) = (r * tt + t, (b * nr + r) * tt + t);
+                    let mut move_ = rel.up[o].abs().max(rel.dn[o].abs());
+                    for &d in &p.reclaim {
+                        for g in [glo, ghi] {
+                            let (ca, cb) = m.reclaim_terms(r, d, g);
+                            move_ += (ca - m.gu[q] * cb).abs().max((ca - m.gl[q] * cb).abs());
+                        }
+                    }
+                    rows += (m.c_plus[r] + m.c_minus[r]) * move_;
+                }
+                sum += rel.tonnes[b] * (m.df[t] * value + m.rf[t] * rows);
             }
             most = most.max(sum);
         }
@@ -708,7 +676,7 @@ fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>
                     row.push((c, -e));
                 }
                 for &d in &p.reclaim {
-                    let q = m.dest_attr[d].expect("processing destinations have a metal attribute");
+                    let q = m.dest_grade_attr(d);
                     let g = m.value_edge(d, q, lo, hi);
                     let c = lp.add_col(m.df[t] * m.reclaim_value(k, d, g), 0.0, inf)?;
                     rc[(kj * nd + d) * tt + t] = Some(c);
@@ -746,24 +714,21 @@ fn solve_lp(m: &Model, sums: &BinSums, agg: &Agg, sc: usize) -> Result<(Vec<f64>
                 }
                 // Terms of the row quantity A - g B in the stockpile columns.
                 let mut terms = Vec::new();
-                for (k, p) in m.piles.iter().enumerate() {
-                    for j in 0..p.bins() {
-                        let kj = k * jj + j;
-                        if let Some(c) = th[kj * tt + t] {
-                            let x = sums.at(kj, t, sc);
-                            let v = -(x[rec.a(r)] - g * x[rec.b(r)]);
+                for (_, p, kj) in m.pile_bins() {
+                    if let Some(c) = th[kj * tt + t] {
+                        let x = sums.at(kj, t, sc);
+                        let v = -(x[rec.a(r)] - g * x[rec.b(r)]);
+                        if v != 0.0 {
+                            terms.push((c, v));
+                        }
+                    }
+                    let (lo, hi) = sums.range(kj, sc);
+                    for &d in &p.reclaim {
+                        if let Some(c) = rc[(kj * nd + d) * tt + t] {
+                            let (ca, cb) = m.reclaim_terms(r, d, if upper { hi } else { lo });
+                            let v = ca - g * cb;
                             if v != 0.0 {
                                 terms.push((c, v));
-                            }
-                        }
-                        let (lo, hi) = sums.range(kj, sc);
-                        for &d in &p.reclaim {
-                            if let Some(c) = rc[(kj * nd + d) * tt + t] {
-                                let (ca, cb) = m.reclaim_terms(r, d, if upper { hi } else { lo });
-                                let v = ca - g * cb;
-                                if v != 0.0 {
-                                    terms.push((c, v));
-                                }
                             }
                         }
                     }
@@ -841,87 +806,84 @@ pub(crate) fn plan_scenario(
     // how far the true row quantity moves.
     let mut spread = vec![0.0; nr * tt];
     let mut grade = vec![0.0; nq];
-    for (k, p) in m.piles.iter().enumerate() {
-        for j in 0..p.bins() {
-            let kj = k * jj + j;
-            if (0..tt).all(|t| sums.at(kj, t, sc)[Rec::E] == 0.0) {
-                continue;
+    for (k, p, kj) in m.pile_bins() {
+        if (0..tt).all(|t| sums.at(kj, t, sc)[Rec::E] == 0.0) {
+            continue;
+        }
+        let (lo, hi) = sums.range(kj, sc);
+        let mut close = 0.0;
+        let mut close_mass = vec![0.0; nq];
+        for t in 0..tt {
+            let x = sums.at(kj, t, sc);
+            let th = theta[kj * tt + t];
+            let into = th * x[Rec::E];
+            let diverted = th * (-x[Rec::E] * p.mine_cost - x[Rec::V]);
+            v_bin[t] += diverted;
+            v_true[t] += diverted;
+            for r in 0..nr {
+                let (da, db) = (th * x[rec.a(r)], th * x[rec.b(r)]);
+                a_up[r * tt + t] -= da;
+                a_lo[r * tt + t] -= da;
+                a_true[r * tt + t] -= da;
+                b[r * tt + t] -= db;
             }
-            let (lo, hi) = sums.range(kj, sc);
-            let mut close = 0.0;
-            let mut close_mass = vec![0.0; nq];
-            for t in 0..tt {
-                let x = sums.at(kj, t, sc);
-                let th = theta[kj * tt + t];
-                let into = th * x[Rec::E];
-                let diverted = th * (-x[Rec::E] * p.mine_cost - x[Rec::V]);
-                v_bin[t] += diverted;
-                v_true[t] += diverted;
-                for r in 0..nr {
-                    let (da, db) = (th * x[rec.a(r)], th * x[rec.b(r)]);
-                    a_up[r * tt + t] -= da;
-                    a_lo[r * tt + t] -= da;
-                    a_true[r * tt + t] -= da;
-                    b[r * tt + t] -= db;
-                }
-                for d in 0..nd {
-                    dest_tonnes[d * tt + t] -= th * x[rec.dt(d)];
-                    dest_metal[d * tt + t] -= th * x[rec.dm(d)];
-                }
-                let avail = close + into;
-                for q in 0..nq {
-                    let mass = th * x[rec.mass(q)];
-                    inflow_mass[(kj * nq + q) * tt + t] = mass;
-                    let total = close_mass[q] + mass;
-                    grade[q] = if avail > 0.0 { total / avail } else { 0.0 };
-                }
-                // Solver tolerance can overdraw a bin by a sliver; scale the reclaim back.
-                let want: f64 = p
-                    .reclaim
-                    .iter()
-                    .map(|&d| reclaim[(kj * nd + d) * tt + t])
-                    .sum();
-                if want > avail {
-                    let f = if want > 0.0 { avail / want } else { 0.0 };
-                    for &d in &p.reclaim {
-                        reclaim[(kj * nd + d) * tt + t] *= f;
-                    }
-                }
-                let mut out = 0.0;
+            for d in 0..nd {
+                dest_tonnes[d * tt + t] -= th * x[rec.dt(d)];
+                dest_metal[d * tt + t] -= th * x[rec.dm(d)];
+            }
+            let avail = close + into;
+            for q in 0..nq {
+                let mass = th * x[rec.mass(q)];
+                inflow_mass[(kj * nq + q) * tt + t] = mass;
+                let total = close_mass[q] + mass;
+                grade[q] = if avail > 0.0 { total / avail } else { 0.0 };
+            }
+            // Solver tolerance can overdraw a bin by a sliver; scale the reclaim back.
+            let want: f64 = p
+                .reclaim
+                .iter()
+                .map(|&d| reclaim[(kj * nd + d) * tt + t])
+                .sum();
+            if want > avail {
+                let f = if want > 0.0 { avail / want } else { 0.0 };
                 for &d in &p.reclaim {
-                    let r_kd = reclaim[(kj * nd + d) * tt + t];
-                    if r_kd == 0.0 {
-                        continue;
-                    }
-                    out += r_kd;
-                    let q = m.dest_attr[d].expect("processing destinations have a metal attribute");
-                    let pay = payable(&m.dests[d]);
-                    v_bin[t] += r_kd * m.reclaim_value(k, d, m.value_edge(d, q, lo, hi));
-                    v_true[t] += r_kd * m.reclaim_value(k, d, grade[q]);
-                    delta[t] += m.df[t] * r_kd * pay.abs() * (hi[q] - lo[q]);
-                    dest_tonnes[d * tt + t] += r_kd;
-                    dest_metal[d * tt + t] += r_kd * grade[q];
-                    for r in 0..nr {
-                        let (cu, cb) = m.reclaim_terms(r, d, hi);
-                        let (cl, _) = m.reclaim_terms(r, d, lo);
-                        let (ct, _) = m.reclaim_terms(r, d, &grade);
-                        a_up[r * tt + t] += r_kd * cu;
-                        a_lo[r * tt + t] += r_kd * cl;
-                        a_true[r * tt + t] += r_kd * ct;
-                        b[r * tt + t] += r_kd * cb;
-                        spread[r * tt + t] += r_kd * (cu - cl);
-                    }
+                    reclaim[(kj * nd + d) * tt + t] *= f;
                 }
-                close = (avail - out).max(0.0);
-                inflow[kj * tt + t] = into;
-                closing[kj * tt + t] = close;
-                for q in 0..nq {
-                    close_mass[q] = grade[q] * close;
-                    closing_mass[(kj * nq + q) * tt + t] = close_mass[q];
-                }
-                v_bin[t] -= p.holding * close;
-                v_true[t] -= p.holding * close;
             }
+            let mut out = 0.0;
+            for &d in &p.reclaim {
+                let r_kd = reclaim[(kj * nd + d) * tt + t];
+                if r_kd == 0.0 {
+                    continue;
+                }
+                out += r_kd;
+                let q = m.dest_grade_attr(d);
+                let pay = payable(&m.dests[d]);
+                v_bin[t] += r_kd * m.reclaim_value(k, d, m.value_edge(d, q, lo, hi));
+                v_true[t] += r_kd * m.reclaim_value(k, d, grade[q]);
+                delta[t] += m.df[t] * r_kd * pay.abs() * (hi[q] - lo[q]);
+                dest_tonnes[d * tt + t] += r_kd;
+                dest_metal[d * tt + t] += r_kd * grade[q];
+                for r in 0..nr {
+                    let (cu, cb) = m.reclaim_terms(r, d, hi);
+                    let (cl, _) = m.reclaim_terms(r, d, lo);
+                    let (ct, _) = m.reclaim_terms(r, d, &grade);
+                    a_up[r * tt + t] += r_kd * cu;
+                    a_lo[r * tt + t] += r_kd * cl;
+                    a_true[r * tt + t] += r_kd * ct;
+                    b[r * tt + t] += r_kd * cb;
+                    spread[r * tt + t] += r_kd * (cu - cl);
+                }
+            }
+            close = (avail - out).max(0.0);
+            inflow[kj * tt + t] = into;
+            closing[kj * tt + t] = close;
+            for q in 0..nq {
+                close_mass[q] = grade[q] * close;
+                closing_mass[(kj * nq + q) * tt + t] = close_mass[q];
+            }
+            v_bin[t] -= p.holding * close;
+            v_true[t] -= p.holding * close;
         }
     }
     let mut value_bin = vec![0.0; tt];

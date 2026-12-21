@@ -1,6 +1,7 @@
 //! Gantt rows of activity, stope, or unit schedules.
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::Result;
+use minescheduling_core::error::{check_len, invalid};
 use serde::{Deserialize, Serialize};
 
 /// One bar: the activity occupies periods `start..=finish`.
@@ -27,19 +28,18 @@ pub fn gantt_rows(
     finish: &[i64],
 ) -> Result<Vec<GanttRow>> {
     let n = id.len();
-    if kind.len() != n || level.len() != n || start.len() != n || finish.len() != n {
-        return Err(SchedulingError::InvalidInput(format!(
-            "gantt inputs need {n} entries each; got {}, {}, {}, {}",
-            kind.len(),
-            level.len(),
-            start.len(),
-            finish.len()
-        )));
+    for (what, len) in [
+        ("kind", kind.len()),
+        ("level", level.len()),
+        ("start", start.len()),
+        ("finish", finish.len()),
+    ] {
+        check_len(len, n, what)?;
     }
     let mut rows = Vec::with_capacity(n);
     for i in (0..n).filter(|&i| start[i] >= 0) {
         if finish[i] < start[i] {
-            return Err(SchedulingError::InvalidInput(format!(
+            return Err(invalid(format!(
                 "activity {} finishes in period {} before it starts in {}",
                 id[i], finish[i], start[i]
             )));

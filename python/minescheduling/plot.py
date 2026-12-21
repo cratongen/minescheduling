@@ -14,16 +14,23 @@ def _axes(ax: Any) -> tuple[Any, Any]:
         import matplotlib.pyplot as plt
     except ImportError as exc:  # pragma: no cover
         raise ImportError("minescheduling.plot needs matplotlib: pip install 'minescheduling[plot]'") from exc
-    if ax is None:
-        fig, ax = plt.subplots()
-        return fig, ax
-    return ax.figure, ax
+    return plt.subplots() if ax is None else (ax.figure, ax)
 
 
 def _report(report: Any) -> Any:
     from minescheduling._report import PeriodReport, summarize_period_schedule
 
     return report if isinstance(report, PeriodReport) else summarize_period_schedule(report)
+
+
+def _finish(ax: Any, x: np.ndarray, labels: Any, ylabel: str, *, legend: Any = True) -> None:
+    ax.set_xticks(x, labels)
+    ax.set_xlabel("period")
+    ax.set_ylabel(ylabel)
+    if legend is True:
+        ax.legend()
+    elif legend:
+        ax.legend(loc=legend)
 
 
 def plot_period_tonnage_grade(
@@ -47,39 +54,31 @@ def plot_period_tonnage_grade(
     """
     rep = _report(report)
     fig, ax = _axes(ax)
-    names = list(rep.column_names)
-    labels = rep.labels
+    names, labels = list(rep.column_names), rep.labels
     x = np.arange(len(labels))
     bottom = np.zeros(len(labels))
     stacks = [
         c
         for c in names
-        if (
-            c.endswith("_tonnes")
-            and c not in ("mined_tonnes", "ore_mined_tonnes", "waste_mined_tonnes")
-            and "_bin" not in c
-            and not c.endswith(("_reclaim_tonnes", "_closing_tonnes"))
-        )
+        if c.endswith("_tonnes")
+        and c not in ("mined_tonnes", "ore_mined_tonnes", "waste_mined_tonnes")
+        and "_bin" not in c
+        and not c.endswith(("_reclaim_tonnes", "_closing_tonnes"))
     ]
     for c in stacks:
         v = np.asarray(rep[c])
         ax.bar(x, v, bottom=bottom, label=c.removesuffix("_tonnes"))
         bottom = bottom + v
-    ax.set_xticks(x, labels)
-    ax.set_xlabel("period")
-    ax.set_ylabel("tonnes")
     grades = [c for c in names if c.endswith("_grade")]
     if grade_attribute is not None:
         grades = [c for c in grades if c.endswith(f"_{grade_attribute}_grade")]
         if not grades:
             raise InvalidInput(f"the report has no head-grade column for {grade_attribute!r}")
-    g = grades[0] if grades else None
-    if g is not None:
+    if grades:
         ax2 = ax.twinx()
-        ax2.plot(x, np.asarray(rep[g]), color="black", marker="o", label=g)
-        ax2.set_ylabel(g)
-    if stacks:
-        ax.legend(loc="upper left")
+        ax2.plot(x, np.asarray(rep[grades[0]]), color="black", marker="o", label=grades[0])
+        ax2.set_ylabel(grades[0])
+    _finish(ax, x, labels, "tonnes", legend="upper left" if stacks else False)
     return fig, ax
 
 
@@ -105,11 +104,7 @@ def plot_stockpile_inventory(
     """
     rep = _report(report)
     fig, ax = _axes(ax)
-    names = list(rep.column_names)
-    if by_bin:
-        cols = [c for c in names if "_bin" in c and c.endswith("_closing_tonnes")]
-    else:
-        cols = [c for c in names if c.endswith("_closing_tonnes") and "_bin" not in c]
+    cols = [c for c in rep.column_names if c.endswith("_closing_tonnes") and (("_bin" in c) == by_bin)]
     if stockpile_name is not None:
         cols = [c for c in cols if c.startswith(f"{stockpile_name}_")]
         if not cols:
@@ -117,11 +112,7 @@ def plot_stockpile_inventory(
     x = np.arange(len(rep.labels))
     for c in cols:
         ax.plot(x, np.asarray(rep[c]), marker="o", label=c.removesuffix("_closing_tonnes"))
-    ax.set_xticks(x, rep.labels)
-    ax.set_xlabel("period")
-    ax.set_ylabel("closing tonnes")
-    if cols:
-        ax.legend()
+    _finish(ax, x, rep.labels, "closing tonnes", legend=bool(cols))
     return fig, ax
 
 
@@ -144,10 +135,9 @@ def plot_cumulative_npv(report: Any, *, show_lp_bound: bool = True, ax: Any = No
     """
     rep = _report(report)
     fig, ax = _axes(ax)
-    names = set(rep.column_names)
     x = np.arange(len(rep.labels))
     ax.plot(x, np.asarray(rep["cumulative_npv"]), marker="o", label="cumulative NPV")
-    if {"cumulative_npv_p10", "cumulative_npv_p90"} <= names:
+    if {"cumulative_npv_p10", "cumulative_npv_p90"} <= set(rep.column_names):
         ax.fill_between(
             x,
             np.asarray(rep["cumulative_npv_p10"]),
@@ -158,10 +148,7 @@ def plot_cumulative_npv(report: Any, *, show_lp_bound: bool = True, ax: Any = No
     bound = np.asarray(rep["lp_upper_bound"])
     if show_lp_bound and len(bound) and np.isfinite(bound[0]):
         ax.axhline(float(bound[0]), linestyle="--", color="grey", label="LP upper bound")
-    ax.set_xticks(x, rep.labels)
-    ax.set_xlabel("period")
-    ax.set_ylabel("discounted cash flow")
-    ax.legend()
+    _finish(ax, x, rep.labels, "discounted cash flow")
     return fig, ax
 
 
@@ -186,16 +173,11 @@ def plot_underground_gantt(ug_schedule: Any, *, level_filter: Any = None, ax: An
 
     table = ug_schedule if isinstance(ug_schedule, Table) else activity_gantt_table(ug_schedule)
     fig, ax = _axes(ax)
-    kinds = list(dict.fromkeys(np.asarray(table["kind"]).tolist()))
-    colours = {k: f"C{i % 10}" for i, k in enumerate(kinds)}
-    start = np.asarray(table["start"])
-    finish = np.asarray(table["finish"])
-    kind = np.asarray(table["kind"])
-    level = np.asarray(table["level"])
+    start, finish, kind, level = (np.asarray(table[c]) for c in ("start", "finish", "kind", "level"))
+    colours = {k: f"C{i % 10}" for i, k in enumerate(dict.fromkeys(kind.tolist()))}
     if level_filter is not None:
         keep = np.isin(level, np.asarray(list(level_filter)))
         start, finish, kind, level = start[keep], finish[keep], kind[keep], level[keep]
-    kinds = list(dict.fromkeys(kind.tolist()))
     seen: set[str] = set()
     for row in range(len(start)):
         k = str(kind[row])
@@ -210,7 +192,7 @@ def plot_underground_gantt(ug_schedule: Any, *, level_filter: Any = None, ax: An
     ax.set_yticks(np.arange(len(start)), [f"L{lv} {k}" for lv, k in zip(level, kind, strict=True)])
     ax.invert_yaxis()
     ax.set_xlabel("period")
-    if kinds:
+    if seen:
         ax.legend()
     return fig, ax
 

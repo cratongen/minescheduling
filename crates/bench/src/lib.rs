@@ -6,6 +6,8 @@
 //! closure. The tests below run every builder on a small model.
 
 pub mod reblock;
+#[doc(hidden)]
+pub mod sys;
 
 use std::collections::BTreeMap;
 
@@ -46,6 +48,21 @@ fn fail<T>(message: String) -> Result<T> {
     )))
 }
 
+pub(crate) fn check_bound(npv: f64, bound: f64, rel: f64, abs: f64) -> Result<()> {
+    if npv > bound + rel * bound.abs().max(1.0) + abs {
+        return fail(format!("NPV {npv} above the LP bound {bound}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn count_mined(period: &[i32]) -> usize {
+    period.iter().filter(|&&p| p >= 0).count()
+}
+
+pub(crate) fn box_muller(u: f64, v: f64) -> f64 {
+    (-2.0 * (1.0 - u).ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+}
+
 /// Uniform draws in [0, 1) from one seeded stream.
 fn uniforms(seed: u64, n: usize) -> Vec<f64> {
     let mut rng = Xoshiro256PlusPlus::seed(seed);
@@ -57,11 +74,7 @@ fn uniforms(seed: u64, n: usize) -> Vec<f64> {
 /// Standard normal draws by Box-Muller from one seeded stream.
 fn normals(seed: u64, n: usize) -> Vec<f64> {
     let u = uniforms(seed, 2 * n);
-    (0..n)
-        .map(|k| {
-            (-2.0 * (1.0 - u[2 * k]).ln()).sqrt() * (std::f64::consts::TAU * u[2 * k + 1]).cos()
-        })
-        .collect()
+    (0..n).map(|k| box_muller(u[2 * k], u[2 * k + 1])).collect()
 }
 
 fn mill(recovery: f64, net_price: f64) -> Result<DestinationRule> {
@@ -267,13 +280,8 @@ pub fn openpit_dbs(m: PitModel) -> Result<Workload> {
     if p.violation(&p.usage(&s.period)) > 0.0 {
         return fail("the schedule breaks a capacity".into());
     }
-    if s.npv > s.lp_upper_bound + 1e-7 * s.lp_upper_bound.abs().max(1.0) {
-        return fail(format!(
-            "NPV {} above the LP bound {}",
-            s.npv, s.lp_upper_bound
-        ));
-    }
-    let mined = s.period.iter().filter(|&&t| t >= 0).count();
+    check_bound(s.npv, s.lp_upper_bound, 1e-7, 0.0)?;
+    let mined = count_mined(&s.period);
     Ok(Workload {
         name: "openpit_dbs_window_repair",
         dataset: pit_dataset(&m),
@@ -283,14 +291,7 @@ pub fn openpit_dbs(m: PitModel) -> Result<Workload> {
             100.0 * s.gap_rel,
             s.method
         ),
-        run: Box::new(move || {
-            solve(&m)
-                .unwrap()
-                .period
-                .iter()
-                .filter(|&&t| t >= 0)
-                .count()
-        }),
+        run: Box::new(move || count_mined(&solve(&m).unwrap().period)),
     })
 }
 
@@ -364,7 +365,7 @@ pub fn stockpile_blending(m: PitModel) -> Result<Workload> {
     let s = solve(&m)?;
     let residual = s.verify_balance()?;
     let reclaimed: f64 = s.bin_reclaim_tonnes.iter().sum();
-    let mined = s.period.iter().filter(|&&t| t >= 0).count();
+    let mined = count_mined(&s.period);
     Ok(Workload {
         name: "stockpile_blending",
         dataset: format!(
@@ -524,13 +525,8 @@ pub fn underground_activities(
     };
     let s = solve()?;
     let residual = s.verify()?;
-    if s.npv > s.lp_upper_bound * (1.0 + 1e-7) + 1e-6 {
-        return fail(format!(
-            "NPV {} above the LP bound {}",
-            s.npv, s.lp_upper_bound
-        ));
-    }
-    let done = s.finish_period.iter().filter(|&&p| p >= 0).count();
+    check_bound(s.npv, s.lp_upper_bound, 1e-7, 1e-6)?;
+    let done = count_mined(&s.finish_period);
     Ok(Workload {
         name: "underground_activities",
         dataset,
@@ -624,13 +620,8 @@ pub fn underground_strategic(levels: usize, per_level: usize, periods: usize) ->
     };
     let s = solve()?;
     s.verify()?;
-    if s.npv > s.lp_upper_bound * (1.0 + 1e-7) + 1e-6 {
-        return fail(format!(
-            "NPV {} above the LP bound {}",
-            s.npv, s.lp_upper_bound
-        ));
-    }
-    let mined = s.stope_period.iter().filter(|&&p| p >= 0).count();
+    check_bound(s.npv, s.lp_upper_bound, 1e-7, 1e-6)?;
+    let mined = count_mined(&s.stope_period);
     Ok(Workload {
         name: "underground_strategic",
         dataset: format!("{levels} levels, {m} stopes, {periods} monthly periods"),
@@ -722,7 +713,7 @@ pub fn stochastic(m: PitModel, scenarios: usize) -> Result<Workload> {
     };
     let s = solve()?;
     let residual = s.verify()?;
-    let mined = s.period.iter().filter(|&&t| t >= 0).count();
+    let mined = count_mined(&s.period);
     Ok(Workload {
         name: "stochastic",
         dataset,

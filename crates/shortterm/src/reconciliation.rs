@@ -2,14 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::error::{check_len, check_nonneg, invalid};
+use minescheduling_core::{Result, SchedulingError, impl_json};
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::{AvailabilityCalendar, EquipmentRateLimit, RateTarget};
-
-fn bad(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
 
 /// The units a long-term schedule mines in `parent_period`, and the totals the short-term
 /// buckets of that period must deliver.
@@ -28,6 +25,21 @@ pub struct ParentPeriodTarget {
 }
 
 impl ParentPeriodTarget {
+    fn validate(&self) -> Result<()> {
+        for (what, map) in [
+            ("target_ore_tonnes", &self.target_ore_tonnes),
+            ("target_metal", &self.target_metal),
+        ] {
+            for (k, &v) in map {
+                check_nonneg(
+                    v,
+                    &format!("{what}[{k:?}] of parent period {}", self.parent_period),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         parent_period: usize,
         unit_mask: Vec<bool>,
@@ -35,43 +47,23 @@ impl ParentPeriodTarget {
         target_metal: BTreeMap<String, f64>,
         strict_reconciliation: bool,
     ) -> Result<Self> {
-        for (what, map) in [
-            ("target_ore_tonnes", &target_ore_tonnes),
-            ("target_metal", &target_metal),
-        ] {
-            for (k, v) in map {
-                if !(v.is_finite() && *v >= 0.0) {
-                    return Err(bad(format!(
-                        "{what}[{k:?}] of parent period {parent_period} must be finite and >= 0; got {v}"
-                    )));
-                }
-            }
-        }
-        Ok(Self {
+        let out = Self {
             parent_period,
             unit_mask,
             target_ore_tonnes,
             target_metal,
             strict_reconciliation,
-        })
-    }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("ParentPeriodTarget to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self = serde_json::from_str(text)
-            .map_err(|e| bad(format!("ParentPeriodTarget from_json: {e}")))?;
-        Self::new(
-            s.parent_period,
-            s.unit_mask,
-            s.target_ore_tonnes,
-            s.target_metal,
-            s.strict_reconciliation,
-        )
+        };
+        out.validate()?;
+        Ok(out)
     }
 }
+
+impl_json!(
+    ParentPeriodTarget,
+    "ParentPeriodTarget",
+    ParentPeriodTarget::validate
+);
 
 /// Bucket window `[start, end]` of every unit, its target index, and whether it must be
 /// mined out by `end`. Units outside every mask may go in any bucket and are optional.
@@ -88,47 +80,42 @@ pub(crate) fn unit_windows(
     calendar: &AvailabilityCalendar,
     targets: &[ParentPeriodTarget],
 ) -> Result<Windows> {
-    let last = calendar.num_buckets() - 1;
     let mut w = Windows {
         start: vec![0; n],
-        end: vec![last; n],
+        end: vec![calendar.num_buckets() - 1; n],
         target: vec![None; n],
         strict: vec![false; n],
     };
     for (k, tg) in targets.iter().enumerate() {
-        if tg.unit_mask.len() != n {
-            return Err(bad(format!(
-                "unit_mask of parent period {} has {} entries; there are {n} units",
-                tg.parent_period,
-                tg.unit_mask.len()
-            )));
-        }
+        check_len(
+            tg.unit_mask.len(),
+            n,
+            &format!("unit_mask of parent period {}", tg.parent_period),
+        )?;
         if targets[..k]
             .iter()
             .any(|o| o.parent_period == tg.parent_period)
         {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "parent period {} has two targets",
                 tg.parent_period
             )));
         }
         let (s, e) = calendar.window(tg.parent_period).ok_or_else(|| {
-            bad(format!(
+            invalid(format!(
                 "no calendar bucket belongs to parent period {}",
                 tg.parent_period
             ))
         })?;
         for p in (0..n).filter(|&p| tg.unit_mask[p]) {
             if let Some(other) = w.target[p] {
-                return Err(bad(format!(
+                return Err(invalid(format!(
                     "unit {p} is in the masks of parent periods {} and {}",
                     targets[other].parent_period, tg.parent_period
                 )));
             }
-            w.start[p] = s;
-            w.end[p] = e;
-            w.target[p] = Some(k);
-            w.strict[p] = tg.strict_reconciliation;
+            (w.start[p], w.end[p], w.target[p], w.strict[p]) =
+                (s, e, Some(k), tg.strict_reconciliation);
         }
     }
     Ok(w)
@@ -147,19 +134,17 @@ pub(crate) fn check_capacity(
         let Some((s, e)) = calendar.window(tg.parent_period) else {
             continue;
         };
+        let masked_sum = |col: &[f64]| -> f64 {
+            col.iter()
+                .zip(&tg.unit_mask)
+                .filter(|&(_, &m)| m)
+                .map(|(&v, _)| v)
+                .sum()
+        };
         for lim in limits {
-            let required: f64 = match &lim.target {
-                RateTarget::TotalTonnes => (0..tonnes.len())
-                    .filter(|&p| tg.unit_mask[p])
-                    .map(|p| tonnes[p])
-                    .sum(),
-                RateTarget::Attribute(a) => {
-                    let col = &attributes[a];
-                    (0..tonnes.len())
-                        .filter(|&p| tg.unit_mask[p])
-                        .map(|p| col[p])
-                        .sum()
-                }
+            let required = match &lim.target {
+                RateTarget::TotalTonnes => masked_sum(tonnes),
+                RateTarget::Attribute(a) => masked_sum(&attributes[a]),
                 RateTarget::DestinationTonnes(d) => {
                     tg.target_ore_tonnes.get(d).copied().unwrap_or(0.0)
                 }

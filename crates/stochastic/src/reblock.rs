@@ -7,12 +7,14 @@
 //! as routed units (see [`RoutedView`]).
 
 use mineplanning_core::NeumaierSum;
+use minescheduling_core::economics::tie_order;
+use minescheduling_core::error::{check_finite, check_nonneg, invalid};
 use minescheduling_core::memory::ensure_budget;
-use minescheduling_core::{Horizon, Result, SchedulingError};
-use minescheduling_openpit::reblock::{ReblockedUnits, tie_order};
+use minescheduling_core::{Horizon, Result, SchedulingError, impl_json};
+use minescheduling_openpit::reblock::ReblockedUnits;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{DestinationStage, PeriodCvar, TargetRow, invalid};
+use crate::model::{DestinationStage, PeriodCvar, TargetRow};
 use crate::schedule::{StochasticSchedule, StochasticSettings, schedule_stochastic};
 use crate::store::{ChunkedRealizationSource, RealizationChunkView, RoutedView};
 
@@ -216,12 +218,13 @@ impl<'a> RealizationAggregator<'a> {
                         Some(_) if t == 0.0 => 0.0,
                         Some(q) => {
                             let g = chunk.attributes[q][at];
-                            if !(g.is_finite() && g >= 0.0) {
-                                return Err(invalid(format!(
-                                    "attribute {:?} of SMU {smu} in scenario {sc} must be finite and >= 0; got {g}",
+                            check_nonneg(
+                                g,
+                                &format!(
+                                    "attribute {:?} of SMU {smu} in scenario {sc}",
                                     self.out.attribute_names[a]
-                                )));
-                            }
+                                ),
+                            )?;
                             g
                         }
                     };
@@ -232,12 +235,13 @@ impl<'a> RealizationAggregator<'a> {
                     let v = match chunk.values {
                         Some(values) => {
                             let v = values[at * nd + d];
-                            if !v.is_finite() {
-                                return Err(invalid(format!(
-                                    "the value of SMU {smu} in scenario {sc} at destination {:?} is not finite",
+                            check_finite(
+                                v,
+                                &format!(
+                                    "the value of SMU {smu} in scenario {sc} at destination {:?}",
                                     dests[d].name
-                                )));
-                            }
+                                ),
+                            )?;
                             v
                         }
                         None if t == 0.0 => 0.0,
@@ -347,41 +351,36 @@ impl UnitRealizations {
             }
             Ok(())
         };
-        for sc in 0..s {
-            let mut value = NeumaierSum::new();
+        let sum_u = |f: &dyn Fn(usize) -> f64| {
+            let mut acc = NeumaierSum::new();
             for u in 0..nu {
-                value.add(self.value[u * s + sc]);
+                acc.add(f(u));
             }
+            acc.total()
+        };
+        for sc in 0..s {
             check(
                 format!("the value in scenario {sc}"),
-                value.total(),
+                sum_u(&|u| self.value[u * s + sc]),
                 self.smu_value[sc],
                 self.smu_abs_value[sc],
             )?;
             for d in 0..nd {
-                let mut tonnes = NeumaierSum::new();
-                for u in 0..nu {
-                    tonnes.add(self.tonnes[(u * s + sc) * nd + d]);
-                }
                 let want = self.smu_tonnes[sc * nd + d];
                 check(
                     format!("tonnes to destination {d} in scenario {sc}"),
-                    tonnes.total(),
+                    sum_u(&|u| self.tonnes[(u * s + sc) * nd + d]),
                     want,
                     want,
                 )?;
                 for a in 0..na {
-                    let mut metal = NeumaierSum::new();
-                    for u in 0..nu {
-                        metal.add(self.metal[((u * s + sc) * nd + d) * na + a]);
-                    }
                     let want = self.smu_metal[(sc * nd + d) * na + a];
                     check(
                         format!(
                             "{:?} mass to destination {d} in scenario {sc}",
                             self.attribute_names[a]
                         ),
-                        metal.total(),
+                        sum_u(&|u| self.metal[((u * s + sc) * nd + d) * na + a]),
                         want,
                         want,
                     )?;
@@ -391,32 +390,32 @@ impl UnitRealizations {
         Ok(worst)
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("realizations to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let r: Self = serde_json::from_str(text)
-            .map_err(|e| invalid(format!("realizations from_json: {e}")))?;
+    fn check_json(&self) -> Result<()> {
         let (cells, na) = (
-            r.num_units * r.num_scenarios * r.num_destinations,
-            r.attribute_names.len(),
+            self.num_units * self.num_scenarios * self.num_destinations,
+            self.attribute_names.len(),
         );
-        let per_scenario = r.num_scenarios * r.num_destinations;
-        if r.tonnes.len() != cells
-            || r.metal.len() != cells * na
-            || r.value.len() != r.num_units * r.num_scenarios
-            || r.smu_tonnes.len() != per_scenario
-            || r.smu_metal.len() != per_scenario * na
-            || r.smu_value.len() != r.num_scenarios
-            || r.smu_abs_value.len() != r.num_scenarios
+        let per_scenario = self.num_scenarios * self.num_destinations;
+        if self.tonnes.len() != cells
+            || self.metal.len() != cells * na
+            || self.value.len() != self.num_units * self.num_scenarios
+            || self.smu_tonnes.len() != per_scenario
+            || self.smu_metal.len() != per_scenario * na
+            || self.smu_value.len() != self.num_scenarios
+            || self.smu_abs_value.len() != self.num_scenarios
         {
             return Err(invalid("realizations from_json: array lengths disagree"));
         }
-        r.verify_balance()?;
-        Ok(r)
+        self.verify_balance()?;
+        Ok(())
     }
 }
+
+impl_json!(
+    UnitRealizations,
+    "realizations",
+    UnitRealizations::check_json
+);
 
 impl ChunkedRealizationSource for UnitRealizations {
     fn num_units(&self) -> usize {

@@ -2,15 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::error::{check_len, check_nonneg, check_pos, invalid};
+use minescheduling_core::{Result, impl_json};
 use serde::{Deserialize, Serialize};
 
 /// Hours in a Julian year (365.25 days), which converts bucket hours to discounting years.
 pub const HOURS_PER_YEAR: f64 = 8766.0;
-
-fn bad(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
 
 /// Ordered calendar buckets, the long-term period each one belongs to, and the fraction
 /// of each bucket every named resource is available.
@@ -49,48 +46,30 @@ impl AvailabilityCalendar {
     ) -> Result<Self> {
         let nb = bucket_hours.len();
         if nb == 0 {
-            return Err(bad("a calendar needs at least one bucket"));
+            return Err(invalid("a calendar needs at least one bucket"));
         }
-        if labels.len() != nb || parent_period.len() != nb {
-            return Err(bad(format!(
-                "bucket_labels and parent_period_index need {nb} entries; got {} and {}",
-                labels.len(),
-                parent_period.len()
-            )));
-        }
+        check_len(labels.len(), nb, "bucket_labels")?;
+        check_len(parent_period.len(), nb, "parent_period_index")?;
         for (b, &h) in bucket_hours.iter().enumerate() {
-            if !(h.is_finite() && h > 0.0) {
-                return Err(bad(format!(
-                    "bucket_hours[{b}] must be finite and > 0; got {h}"
-                )));
-            }
+            check_pos(h, &format!("bucket_hours[{b}]"))?;
         }
         if let Some(b) = (1..nb).find(|&b| parent_period[b] < parent_period[b - 1]) {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "parent_period_index must be non-decreasing; bucket {b} goes back from {} to {}",
                 parent_period[b - 1],
                 parent_period[b]
             )));
         }
         for (name, values) in &availability {
-            if values.len() != nb {
-                return Err(bad(format!(
-                    "availability of {name:?} has {} entries; the calendar has {nb} buckets",
-                    values.len()
-                )));
-            }
-            if let Some(b) = values.iter().position(|a| !(*a >= 0.0 && *a <= 1.0)) {
-                return Err(bad(format!(
+            check_len(values.len(), nb, &format!("availability of {name:?}"))?;
+            if let Some(b) = values.iter().position(|a| !(0.0..=1.0).contains(a)) {
+                return Err(invalid(format!(
                     "availability of {name:?} in bucket {b} must lie in [0, 1]; got {}",
                     values[b]
                 )));
             }
         }
-        if !(discount_rate_annual.is_finite() && discount_rate_annual >= 0.0) {
-            return Err(bad(format!(
-                "discount_rate_annual must be finite and >= 0; got {discount_rate_annual}"
-            )));
-        }
+        check_nonneg(discount_rate_annual, "discount_rate_annual")?;
         let mut tau = 0.0;
         let discount_factors = bucket_hours
             .iter()
@@ -134,13 +113,14 @@ impl AvailabilityCalendar {
     }
 
     pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("AvailabilityCalendar to_json: {e}")))
+        serde_json::to_string(self)
+            .map_err(|e| invalid(format!("AvailabilityCalendar to_json: {e}")))
     }
 
     /// Rebuilds from the stored inputs, so the discount factors are recomputed.
     pub fn from_json(text: &str) -> Result<Self> {
         let d: CalendarDto = serde_json::from_str(text)
-            .map_err(|e| bad(format!("AvailabilityCalendar from_json: {e}")))?;
+            .map_err(|e| invalid(format!("AvailabilityCalendar from_json: {e}")))?;
         Self::new(
             d.labels,
             d.bucket_hours,
@@ -170,7 +150,7 @@ impl RateTarget {
         if target == "total_tonnes" {
             return Ok(Self::TotalTonnes);
         }
-        if target == "dev_metres" || target == "backfill_m3" {
+        if matches!(target, "dev_metres" | "backfill_m3") {
             return Ok(Self::Attribute(target.to_string()));
         }
         if let Some(name) = target.strip_prefix("destination_tonnes:")
@@ -183,7 +163,7 @@ impl RateTarget {
         {
             return Ok(Self::Attribute(name.to_string()));
         }
-        Err(bad(format!(
+        Err(invalid(format!(
             "rate target {target:?} is not \"total_tonnes\", \"destination_tonnes:<name>\", \
              \"attribute:<name>\", \"dev_metres\", or \"backfill_m3\""
         )))
@@ -193,7 +173,7 @@ impl RateTarget {
         match self {
             Self::TotalTonnes => "total_tonnes".into(),
             Self::DestinationTonnes(d) => format!("destination_tonnes:{d}"),
-            Self::Attribute(a) if a == "dev_metres" || a == "backfill_m3" => a.clone(),
+            Self::Attribute(a) if matches!(a.as_str(), "dev_metres" | "backfill_m3") => a.clone(),
             Self::Attribute(a) => format!("attribute:{a}"),
         }
     }
@@ -209,31 +189,40 @@ pub struct EquipmentRateLimit {
 }
 
 impl EquipmentRateLimit {
+    fn validate(&self) -> Result<()> {
+        if self.resource_name.is_empty() {
+            return Err(invalid(
+                "an equipment limit needs a non-empty resource_name",
+            ));
+        }
+        check_nonneg(
+            self.nominal_rate_per_hour,
+            &format!("nominal_rate_per_hour of {:?}", self.resource_name),
+        )?;
+        if self.max_units_active == 0 {
+            return Err(invalid(format!(
+                "max_units_active of {:?} must be at least 1",
+                self.resource_name
+            )));
+        }
+        RateTarget::parse(&self.target.as_string())?;
+        Ok(())
+    }
+
     pub fn new(
         resource_name: String,
         target: &str,
         nominal_rate_per_hour: f64,
         max_units_active: u32,
     ) -> Result<Self> {
-        if resource_name.is_empty() {
-            return Err(bad("an equipment limit needs a non-empty resource_name"));
-        }
-        if !(nominal_rate_per_hour.is_finite() && nominal_rate_per_hour >= 0.0) {
-            return Err(bad(format!(
-                "nominal_rate_per_hour of {resource_name:?} must be finite and >= 0; got {nominal_rate_per_hour}"
-            )));
-        }
-        if max_units_active == 0 {
-            return Err(bad(format!(
-                "max_units_active of {resource_name:?} must be at least 1"
-            )));
-        }
-        Ok(Self {
+        let out = Self {
             target: RateTarget::parse(target)?,
             resource_name,
             nominal_rate_per_hour,
             max_units_active,
-        })
+        };
+        out.validate()?;
+        Ok(out)
     }
 
     /// `U[b] = H_b * alpha[b] * K * R` for every bucket.
@@ -247,22 +236,13 @@ impl EquipmentRateLimit {
             })
             .collect()
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("EquipmentRateLimit to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self = serde_json::from_str(text)
-            .map_err(|e| bad(format!("EquipmentRateLimit from_json: {e}")))?;
-        Self::new(
-            s.resource_name,
-            &s.target.as_string(),
-            s.nominal_rate_per_hour,
-            s.max_units_active,
-        )
-    }
 }
+
+impl_json!(
+    EquipmentRateLimit,
+    "EquipmentRateLimit",
+    EquipmentRateLimit::validate
+);
 
 #[cfg(test)]
 mod tests {

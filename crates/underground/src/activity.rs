@@ -4,14 +4,11 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::MineplanningError;
 use mineplanning_solver::PrecedenceGraph;
-use minescheduling_core::{Result, SchedulingError, topo_order};
+use minescheduling_core::error::{check_all_finite, check_all_nonneg, check_len, invalid};
+use minescheduling_core::{Result, topo_order};
 use serde::{Deserialize, Serialize};
 
-use crate::colouring::{colour_primary_secondary, face_adjacency};
-
-pub(crate) fn invalid(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
+use crate::colouring::{resolve_primary, sequence_stope_arcs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,29 +165,31 @@ pub struct ActivityNetwork {
     pub num_stopes: usize,
 }
 
-fn check_len(name: &str, len: usize, want: usize) -> Result<()> {
-    if len != want {
-        return Err(invalid(format!(
-            "{name} has {len} entries; expected {want}"
-        )));
-    }
-    Ok(())
-}
-
 impl ActivityNetwork {
     pub fn build(dev: &DevelopmentInput, stopes: &StopeInput, seq: &SequenceInput) -> Result<Self> {
-        let d = dev.segment_id.len();
-        check_len("dev_kind", dev.kind.len(), d)?;
-        check_len("dev_level", dev.level.len(), d)?;
-        check_len("dev_length_m", dev.length_m.len(), d)?;
-        check_len("dev_cost_per_m", dev.cost_per_m.len(), d)?;
-        let m = stopes.stope_id.len();
-        check_len("stope_level", stopes.level.len(), m)?;
-        check_len("stope_tonnes", stopes.tonnes.len(), m)?;
-        check_len("stope_net_value", stopes.net_value.len(), m)?;
-        check_len("stope_backfill_m3", stopes.backfill_m3.len(), m)?;
-        check_len("stope_backfill_cost", stopes.backfill_cost.len(), m)?;
-        check_len("stope cure lags", stopes.cure_lag_periods.len(), m)?;
+        let (d, m) = (dev.segment_id.len(), stopes.stope_id.len());
+        for (what, len, want) in [
+            ("dev_kind", dev.kind.len(), d),
+            ("dev_level", dev.level.len(), d),
+            ("dev_length_m", dev.length_m.len(), d),
+            ("dev_cost_per_m", dev.cost_per_m.len(), d),
+            ("stope_level", stopes.level.len(), m),
+            ("stope_tonnes", stopes.tonnes.len(), m),
+            ("stope_net_value", stopes.net_value.len(), m),
+            ("stope_backfill_m3", stopes.backfill_m3.len(), m),
+            ("stope_backfill_cost", stopes.backfill_cost.len(), m),
+            ("stope cure lags", stopes.cure_lag_periods.len(), m),
+        ] {
+            check_len(len, want, what)?;
+        }
+        check_all_nonneg(&dev.length_m, "dev_length_m")?;
+        check_all_finite(&dev.cost_per_m, "dev_cost_per_m")?;
+        check_all_nonneg(&stopes.tonnes, "stope_tonnes")?;
+        check_all_finite(&stopes.net_value, "stope_net_value")?;
+        check_all_nonneg(&stopes.backfill_m3, "stope_backfill_m3")?;
+        check_all_finite(&stopes.backfill_cost, "stope_backfill_cost")?;
+
+        let primary = resolve_primary(&stopes.stope_id, &seq.shared_faces, seq.primary.as_deref())?;
         let mut nodes = Vec::with_capacity(d + 2 * m);
         for s in 0..d {
             let kind = ActivityKind::from_dev_code(dev.kind[s]).ok_or_else(|| {
@@ -199,100 +198,44 @@ impl ActivityNetwork {
                     dev.kind[s]
                 ))
             })?;
-            let (len, cost) = (dev.length_m[s], dev.cost_per_m[s]);
-            if !(len.is_finite() && len >= 0.0) {
-                return Err(invalid(format!(
-                    "dev_length_m[{s}] must be finite and >= 0; got {len}"
-                )));
-            }
-            if !cost.is_finite() {
-                return Err(invalid(format!("dev_cost_per_m[{s}] is not finite")));
-            }
             nodes.push(ActivityNode {
                 id: s as u32,
                 external_id: dev.segment_id[s],
                 kind,
                 level: dev.level[s],
-                quantity: len,
-                net_value: -len * cost,
+                quantity: dev.length_m[s],
+                net_value: -dev.length_m[s] * dev.cost_per_m[s],
                 primary: None,
             });
         }
-        let primary = match &seq.primary {
-            Some(p) => {
-                check_len("primary_flags", p.len(), m)?;
-                let adj = face_adjacency(m, &seq.shared_faces)?;
-                for (a, list) in adj.iter().enumerate() {
-                    for &b in list {
-                        if a < b && p[a] == p[b] {
-                            let which = if p[a] { "primary" } else { "secondary" };
-                            return Err(invalid(format!(
-                                "stopes {} and {} share a face but are both {which}",
-                                stopes.stope_id[a], stopes.stope_id[b]
-                            )));
-                        }
-                    }
-                }
-                p.clone()
+        for (offset, kind, qty, sign_val) in [
+            (d, ActivityKind::StopeProduction, &stopes.tonnes, true),
+            (d + m, ActivityKind::Backfill, &stopes.backfill_m3, false),
+        ] {
+            for k in 0..m {
+                nodes.push(ActivityNode {
+                    id: (offset + k) as u32,
+                    external_id: stopes.stope_id[k],
+                    kind,
+                    level: stopes.level[k],
+                    quantity: qty[k],
+                    net_value: if sign_val {
+                        stopes.net_value[k]
+                    } else {
+                        -stopes.backfill_cost[k]
+                    },
+                    primary: Some(primary[k]),
+                });
             }
-            None => {
-                let order: Vec<f64> = stopes.stope_id.iter().map(|&i| i as f64).collect();
-                colour_primary_secondary(
-                    m,
-                    &seq.shared_faces,
-                    Some(&order),
-                    Some(&stopes.stope_id),
-                )?
-            }
-        };
-        for k in 0..m {
-            let (t, v) = (stopes.tonnes[k], stopes.net_value[k]);
-            if !(t.is_finite() && t >= 0.0) {
-                return Err(invalid(format!(
-                    "stope_tonnes[{k}] must be finite and >= 0; got {t}"
-                )));
-            }
-            if !v.is_finite() {
-                return Err(invalid(format!("stope_net_value[{k}] is not finite")));
-            }
-            nodes.push(ActivityNode {
-                id: (d + k) as u32,
-                external_id: stopes.stope_id[k],
-                kind: ActivityKind::StopeProduction,
-                level: stopes.level[k],
-                quantity: t,
-                net_value: v,
-                primary: Some(primary[k]),
-            });
-        }
-        for k in 0..m {
-            let (vol, cost) = (stopes.backfill_m3[k], stopes.backfill_cost[k]);
-            if !(vol.is_finite() && vol >= 0.0) {
-                return Err(invalid(format!(
-                    "stope_backfill_m3[{k}] must be finite and >= 0; got {vol}"
-                )));
-            }
-            if !cost.is_finite() {
-                return Err(invalid(format!("stope_backfill_cost[{k}] is not finite")));
-            }
-            nodes.push(ActivityNode {
-                id: (d + m + k) as u32,
-                external_id: stopes.stope_id[k],
-                kind: ActivityKind::Backfill,
-                level: stopes.level[k],
-                quantity: vol,
-                net_value: -cost,
-                primary: Some(primary[k]),
-            });
         }
         let prod = |k: usize| (d + k) as u32;
         let fill = |k: usize| (d + m + k) as u32;
         // (succ, pred) -> (lag, rule); a repeated pair keeps its longest lag.
         let mut arcs: BTreeMap<(u32, u32), (u16, [u8; 2])> = BTreeMap::new();
-        let mut add = |succ: u32, pred: u32, lag: u16, rule: &[u8; 2]| {
-            let e = arcs.entry((succ, pred)).or_insert((lag, *rule));
+        let mut add = |succ: u32, pred: u32, lag: u16, rule: [u8; 2]| {
+            let e = arcs.entry((succ, pred)).or_insert((lag, rule));
             if lag > e.0 {
-                *e = (lag, *rule);
+                *e = (lag, rule);
             }
         };
         for (row, &(succ, pred)) in dev.arcs.iter().enumerate() {
@@ -303,7 +246,7 @@ impl ActivityNetwork {
             }
             let both_decline = nodes[succ as usize].kind == ActivityKind::Decline
                 && nodes[pred as usize].kind == ActivityKind::Decline;
-            add(succ, pred, 0, if both_decline { b"P1" } else { b"P2" });
+            add(succ, pred, 0, if both_decline { *b"P1" } else { *b"P2" });
         }
         for (row, &(stope, seg)) in seq.dev_to_stope.iter().enumerate() {
             if stope as usize >= m || seg as usize >= d {
@@ -311,49 +254,28 @@ impl ActivityNetwork {
                     "dev_to_stope_arcs row {row} = ({stope}, {seg}) is outside {m} stopes and {d} segments"
                 )));
             }
-            add(prod(stope as usize), seg, 0, b"P3");
+            add(prod(stope as usize), seg, 0, *b"P3");
         }
         for k in 0..m {
-            add(fill(k), prod(k), 0, b"P4");
+            add(fill(k), prod(k), 0, *b"P4");
         }
-        for &(a, b) in &seq.shared_faces {
-            let (a, b) = (a as usize, b as usize);
-            let (p, s) = if primary[a] { (a, b) } else { (b, a) };
-            add(prod(s), fill(p), stopes.cure_lag_periods[p], b"P5");
+        for (s, p, lag, rule) in sequence_stope_arcs(
+            &stopes.stope_id,
+            &stopes.level,
+            &stopes.cure_lag_periods,
+            &primary,
+            &seq.shared_faces,
+            &seq.vertical,
+            &seq.progression,
+        )? {
+            add(prod(s as usize), fill(p as usize), lag, rule);
         }
-        let progression = LevelProgression::per_pair(&seq.progression, seq.vertical.len())?;
-        for (row, &(a, b)) in seq.vertical.iter().enumerate() {
-            let (a, b) = (a as usize, b as usize);
-            if a >= m || b >= m {
-                return Err(invalid(format!(
-                    "vertical_stope_arcs row {row} = ({a}, {b}) names a stope outside [0, {m})"
-                )));
-            }
-            let (la, lb) = (stopes.level[a], stopes.level[b]);
-            if la == lb {
-                return Err(invalid(format!(
-                    "vertical_stope_arcs row {row} joins stopes {} and {} on the same level {la}",
-                    stopes.stope_id[a], stopes.stope_id[b]
-                )));
-            }
-            let (lower, upper) = if la < lb { (a, b) } else { (b, a) };
-            let (first, second) = match progression[row] {
-                LevelProgression::Overhand => (lower, upper),
-                LevelProgression::Underhand => (upper, lower),
-            };
-            add(
-                prod(second),
-                fill(first),
-                stopes.cure_lag_periods[first],
-                b"P6",
-            );
-        }
-        let arcs: Vec<ActivityArc> = arcs
+        let arcs = arcs
             .into_iter()
-            .map(|((succ, pred), (lag, rule))| ActivityArc {
+            .map(|((succ, pred), (lag_periods, rule))| ActivityArc {
                 pred,
                 succ,
-                lag_periods: lag,
+                lag_periods,
                 rule,
             })
             .collect();
@@ -430,8 +352,7 @@ impl ActivityNetwork {
 
     /// Topological order, predecessors first, ties by activity index.
     pub fn order(&self) -> Result<Vec<usize>> {
-        let graph = self.graph()?;
-        Ok(topo_order(&graph)
+        Ok(topo_order(&self.graph()?)
             .0
             .into_iter()
             .map(|a| a as usize)

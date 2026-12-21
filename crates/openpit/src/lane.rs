@@ -7,12 +7,9 @@
 //! grade v, plus "mill nothing". The dynamic program over these candidates is exact over every
 //! cut-off policy, continuous or not.
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::error::{check_nonneg, check_pos, invalid};
+use minescheduling_core::{Result, impl_json};
 use serde::{Deserialize, Serialize};
-
-fn bad(message: String) -> SchedulingError {
-    SchedulingError::InvalidInput(message)
-}
 
 /// Prices, costs, capacities, and discounting of Lane's model.
 ///
@@ -43,34 +40,27 @@ impl LaneConfig {
             ("fixed_cost_per_year", self.fixed_cost_per_year),
             ("discount_rate", self.discount_rate),
         ] {
-            if !(v.is_finite() && v >= 0.0) {
-                return Err(bad(format!("{what} must be finite and >= 0; got {v}")));
-            }
+            check_nonneg(v, what)?;
         }
         if !(self.price > self.selling_cost) {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "price {} must exceed selling_cost {}",
                 self.price, self.selling_cost
             )));
         }
         if !(self.recovery > 0.0 && self.recovery <= 1.0) {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "recovery must be in (0, 1]; got {}",
                 self.recovery
             )));
         }
-        if !(self.mining_capacity_tpy.is_finite() && self.mining_capacity_tpy > 0.0) {
-            return Err(bad(format!(
-                "mining_capacity_tpy must be finite and > 0; got {}",
-                self.mining_capacity_tpy
-            )));
-        }
+        check_pos(self.mining_capacity_tpy, "mining_capacity_tpy")?;
         for (what, v) in [
             ("milling_capacity_tpy", self.milling_capacity_tpy),
             ("refining_capacity_py", self.refining_capacity_py),
         ] {
             if !(v > 0.0) {
-                return Err(bad(format!(
+                return Err(invalid(format!(
                     "{what} must be > 0 (inf for no limit); got {v}"
                 )));
             }
@@ -221,18 +211,7 @@ pub struct LaneCutoffSchedule {
     pub lane_converged: bool,
 }
 
-impl LaneCutoffSchedule {
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("lane schedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self =
-            serde_json::from_str(text).map_err(|e| bad(format!("lane schedule from_json: {e}")))?;
-        s.config.validate()?;
-        Ok(s)
-    }
-}
+impl_json!(LaneCutoffSchedule, "lane schedule", |s| s.config.validate());
 
 /// Splits the stages, mined in order, into `num_steps` equal rock steps. Row `s` of
 /// `tonnes` and `grades` (each `num_stages * parcels` long) is stage `s`'s grade-tonnage curve.
@@ -243,25 +222,19 @@ fn build_steps(
     num_steps: usize,
 ) -> Result<Vec<Step>> {
     if parcels == 0 || tonnes.len() != grades.len() || !tonnes.len().is_multiple_of(parcels) {
-        return Err(bad(format!(
+        return Err(invalid(format!(
             "increment_tonnes and increment_grades need equal (stages, parcels) shapes; got {} and {} values for {parcels} parcels",
             tonnes.len(),
             grades.len()
         )));
     }
     if num_steps == 0 {
-        return Err(bad("num_reserve_steps must be at least 1".into()));
+        return Err(invalid("num_reserve_steps must be at least 1"));
     }
     for (i, (&t, &g)) in tonnes.iter().zip(grades).enumerate() {
-        if !(t.is_finite() && t >= 0.0) {
-            return Err(bad(format!(
-                "increment_tonnes[{i}] must be finite and >= 0; got {t}"
-            )));
-        }
-        if t > 0.0 && !(g.is_finite() && g >= 0.0) {
-            return Err(bad(format!(
-                "increment_grades[{i}] must be finite and >= 0; got {g}"
-            )));
+        check_nonneg(t, &format!("increment_tonnes[{i}]"))?;
+        if t > 0.0 {
+            check_nonneg(g, &format!("increment_grades[{i}]"))?;
         }
     }
     let stages: Vec<(f64, &[f64], &[f64])> = tonnes
@@ -272,7 +245,7 @@ fn build_steps(
         .collect();
     let total: f64 = stages.iter().map(|s| s.0).sum();
     if !(total > 0.0) {
-        return Err(bad("the reserve has no tonnes".into()));
+        return Err(invalid("the reserve has no tonnes"));
     }
     let width = total / num_steps as f64;
     let mut steps = Vec::with_capacity(num_steps);

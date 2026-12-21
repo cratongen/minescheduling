@@ -7,23 +7,24 @@ use std::time::Instant;
 use mineplanning_core::NeumaierSum;
 use mineplanning_solver::MipStatus;
 use minescheduling_core::bz::{BzSettings, TimeExpandedGraph};
+use minescheduling_core::error::{check_all_nonneg, check_len, check_pos, invalid};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::better;
 use minescheduling_core::toposort::{
     CONE_PERIODS, FIXED_ORDERS, ORDER_SCRATCH, clean_fractions, cone_orders,
-    expected_extraction_time, threshold_round,
+    expected_extraction_time, reverse_topological, threshold_round,
 };
 use minescheduling_core::{
     DestinationRule, Horizon, PrecedenceGraph, Problem, Result, SchedulingError, SideRow, UNMINED,
-    probe,
+    impl_json, probe,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::bz::{self, EtaBox};
-use crate::eval::{PeriodEval, total};
+use crate::eval::{Agg, PeriodEval, total};
 use crate::exact;
-use crate::model::{DestinationStage, Measure, Model, PeriodCvar, TargetRow, invalid};
+use crate::model::{DestinationStage, Measure, Model, PeriodCvar, TargetRow};
 use crate::search::{State, aggregate, improve};
 use crate::stockpile::{self, BinSums, Pile, plan_scenario};
 use crate::store::{ChunkedRealizationSource, ScenarioSubset, stream};
@@ -178,6 +179,8 @@ pub struct Provenance {
     pub seed: Option<u64>,
 }
 
+impl_json!(StochasticSchedule, "schedule");
+
 impl StochasticSchedule {
     pub fn num_periods(&self) -> usize {
         self.horizon.num_periods()
@@ -192,14 +195,6 @@ impl StochasticSchedule {
     pub fn gap_rel(&self) -> f64 {
         self.lp_upper_bound
             .map_or(f64::NAN, |ub| self.gap_abs() / ub.abs().max(1.0))
-    }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("schedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text).map_err(|e| invalid(format!("schedule from_json: {e}")))
     }
 
     /// Rechecks the report: routed tonnes close on mined tonnes less the stockpile inflow plus
@@ -285,12 +280,7 @@ fn check_settings(s: &StochasticSettings) -> Result<()> {
     if let Some(a) = s.alpha_points.iter().find(|a| !(**a > 0.0 && **a <= 1.0)) {
         return Err(invalid(format!("alpha_points must lie in (0, 1]; got {a}")));
     }
-    if !(s.bz.rel_tol.is_finite() && s.bz.rel_tol > 0.0) {
-        return Err(invalid(format!(
-            "bz_rel_tol must be finite and > 0; got {}",
-            s.bz.rel_tol
-        )));
-    }
+    check_pos(s.bz.rel_tol, "bz_rel_tol")?;
     if s.bz.max_iters == 0 {
         return Err(invalid("bz_max_iters must be at least 1"));
     }
@@ -304,17 +294,9 @@ fn probabilities(given: Option<&[f64]>, s: usize) -> Result<Vec<f64>> {
     let Some(p) = given else {
         return Ok(vec![1.0 / s as f64; s]);
     };
-    if p.len() != s {
-        return Err(invalid(format!(
-            "scenario_probabilities has {} entries; there are {s} scenarios",
-            p.len()
-        )));
-    }
-    if let Some(k) = p.iter().position(|x| !(x.is_finite() && *x > 0.0)) {
-        return Err(invalid(format!(
-            "scenario_probabilities[{k}] must be finite and > 0; got {}",
-            p[k]
-        )));
+    check_len(p.len(), s, "scenario_probabilities")?;
+    for (k, &x) in p.iter().enumerate() {
+        check_pos(x, &format!("scenario_probabilities[{k}]"))?;
     }
     let sum: f64 = p.iter().sum();
     if (sum - 1.0).abs() > 1e-9 {
@@ -428,6 +410,7 @@ fn estimate_bytes(
 pub(crate) struct Prepared {
     pub m: Model,
     pub ev: Vec<f64>,
+    pub tbar: Vec<f64>,
     pub eta: EtaBox,
     pub p: Problem,
     pub resolved_penalties: Vec<(String, f64, f64)>,
@@ -501,27 +484,12 @@ pub(crate) fn prepare(
         }
     }
     if let Some(cost) = terms.cost {
-        if cost.len() != n {
-            return Err(invalid(format!(
-                "unit costs have {} values; there are {n} units",
-                cost.len()
-            )));
-        }
-        if let Some(i) = cost.iter().position(|c| !(c.is_finite() && *c >= 0.0)) {
-            return Err(invalid(format!(
-                "unit cost {i} must be finite and >= 0; got {}",
-                cost[i]
-            )));
-        }
+        check_len(cost.len(), n, "unit costs")?;
+        check_all_nonneg(cost, "unit cost")?;
         m.unit_cost = cost.to_vec();
     }
-    if let Some(e) = terms.earliest
-        && e.len() != n
-    {
-        return Err(invalid(format!(
-            "earliest periods have {} values; there are {n} units",
-            e.len()
-        )));
+    if let Some(e) = terms.earliest {
+        check_len(e.len(), n, "earliest periods")?;
     }
     m.mine_all = terms.mine_all;
     if !m.piles.is_empty() && (terms.cost.is_some() || terms.earliest.is_some() || terms.mine_all) {
@@ -540,8 +508,13 @@ pub(crate) fn prepare(
     let k = lay.k();
     let nr = m.nr;
 
-    // Pass 1: validation, expected values, and the cash-flow box of eta.
+    // Pass 1: validation, expected values, expected tonnes, and the cash-flow box of eta.
     let mut ev = vec![0.0; n];
+    let mut tbar = if time_expanded {
+        vec![0.0; n]
+    } else {
+        Vec::new()
+    };
     let mut vpos = NeumaierSum::new();
     let mut vneg = NeumaierSum::new();
     let mut dmax_up = vec![0.0; nr * tt];
@@ -555,6 +528,13 @@ pub(crate) fn prepare(
             m.validate_chunk(&view, &names)?;
             m.chunk(&view, &mut coef, &mut dest);
             for u in 0..view.num_units {
+                if time_expanded {
+                    let mut acc = NeumaierSum::new();
+                    for sc in 0..s {
+                        acc.add(m.probs[sc] * view.tonnes(u, sc));
+                    }
+                    tbar[view.first_unit + u] = acc.total();
+                }
                 for (k, p) in m.piles.iter().enumerate() {
                     if !p.default_edges {
                         continue;
@@ -637,6 +617,7 @@ pub(crate) fn prepare(
     Ok(Prepared {
         m,
         ev,
+        tbar,
         eta,
         p,
         resolved_penalties,
@@ -701,7 +682,6 @@ fn echo(
     m: &Model,
     num_scenarios: usize,
     ids: &[usize],
-    attribute_names: &[String],
     num_arcs: usize,
     lagged: bool,
     horizon: &Horizon,
@@ -717,7 +697,7 @@ fn echo(
         num_scenarios,
         scenarios: ids.to_vec(),
         scenario_probabilities: m.probs.clone(),
-        attribute_names: attribute_names.to_vec(),
+        attribute_names: m.attribute_names.clone(),
         num_precedence_arcs: num_arcs,
         lagged_precedence: lagged,
         horizon: horizon.clone(),
@@ -825,6 +805,7 @@ pub(crate) fn schedule_with(
     let Prepared {
         m,
         ev,
+        tbar,
         mut eta,
         mut p,
         resolved_penalties,
@@ -848,7 +829,6 @@ pub(crate) fn schedule_with(
         &m,
         num_scenarios,
         &sel.ids,
-        source.attribute_names(),
         arcs.len(),
         arc_lags.is_some(),
         horizon,
@@ -859,7 +839,7 @@ pub(crate) fn schedule_with(
         settings.max_memory_bytes,
         Some(settings),
     );
-    let (n, s, tt) = (m.n, m.s, m.tt);
+    let (n, tt) = (m.n, m.tt);
     let chunk = settings.chunk_units;
     let rel = if m.piles.is_empty() {
         None
@@ -898,17 +878,6 @@ pub(crate) fn schedule_with(
 
     // TopoSort rounding against the exact objective: per-unit thresholds, and the units in
     // order of LP expected extraction time filled into the LP's expected period tonnage.
-    let mut tbar = vec![0.0; n];
-    stream(source, chunk, &mut |view| {
-        for u in 0..view.num_units {
-            let mut acc = NeumaierSum::new();
-            for sc in 0..s {
-                acc.add(m.probs[sc] * view.tonnes(u, sc));
-            }
-            tbar[view.first_unit + u] = acc.total();
-        }
-        Ok(())
-    })?;
     // Cone orders dig what pays most, in expected value, per share of the LP's tonnage.
     p.value = ev;
     p.rows = vec![SideRow {
@@ -919,7 +888,9 @@ pub(crate) fn schedule_with(
     }];
     let lp_time = expected_extraction_time(&y, tt);
     let (mut orders, noisy) = cone_orders(&p, &y, &lp_time, settings.perturbations, settings.seed);
-    orders.push(expected_time_order(&y, tt, &topological_rank(n, arcs)));
+    let mut time_order = reverse_topological(&p, &lp_time);
+    time_order.reverse();
+    orders.push(time_order);
     let fills = |orders: &[Vec<u32>], beta: f64| -> Vec<Vec<i32>> {
         orders
             .par_iter()
@@ -987,11 +958,12 @@ pub(crate) fn schedule_with(
                 state = cand;
             }
         }
-        if out.status == MipStatus::Optimal {
-            method = "exact".into();
+        method = if out.status == MipStatus::Optimal {
+            "exact"
         } else {
-            method = "exact_node_limit".into();
+            "exact_node_limit"
         }
+        .into();
     }
     if method != "exact" {
         let kicks = fills(&noisy, beta);
@@ -1083,12 +1055,7 @@ pub fn evaluate_fixed_schedule(
     max_memory_bytes: Option<u64>,
 ) -> Result<StochasticSchedule> {
     let n = source.num_units();
-    if period.len() != n {
-        return Err(invalid(format!(
-            "period has {} entries; there are {n} units",
-            period.len()
-        )));
-    }
+    check_len(period.len(), n, "period")?;
     let tt = horizon.num_periods();
     if let Some(i) = period.iter().position(|&p| p < -1 || p >= tt as i32) {
         return Err(invalid(format!(
@@ -1125,7 +1092,6 @@ pub fn evaluate_fixed_schedule(
         &m,
         m.s,
         &(0..m.s).collect::<Vec<_>>(),
-        source.attribute_names(),
         0,
         false,
         horizon,
@@ -1186,13 +1152,7 @@ fn report(
     let lay = m.layout();
     let k = lay.k();
     let (nr, nd) = (m.nr, m.dests.len());
-    let agg = aggregate(m, source, chunk, &[&period])?.remove(0);
-    let mut per: Vec<PeriodEval> = Vec::with_capacity(tt);
-    let mut period_cash_flow = vec![0.0; tt * s];
-    for t in 0..tt {
-        let (v, a, b) = agg.period(m, t);
-        per.push(m.period_eval(t, v, a, b, &mut period_cash_flow[t * s..(t + 1) * s]));
-    }
+    let mut agg = Agg::new(m);
     let mut destination = vec![-1i32; n * s];
     let mut expected_value = vec![0.0; n];
     let mut recourse_value = vec![0.0; n];
@@ -1220,6 +1180,7 @@ fn report(
                     continue;
                 }
                 let t = pi as usize;
+                agg.add(m, &lay, rec, t, 1.0);
                 if m.stage == DestinationStage::Both {
                     vri.add(m.df[t] * (rec[lay.ev() + 1] - fs));
                 }
@@ -1245,6 +1206,12 @@ fn report(
             }
             Ok(())
         })?;
+    }
+    let mut per: Vec<PeriodEval> = Vec::with_capacity(tt);
+    let mut period_cash_flow = vec![0.0; tt * s];
+    for t in 0..tt {
+        let (v, a, b) = agg.period(m, t);
+        per.push(m.period_eval(t, v, a, b, &mut period_cash_flow[t * s..(t + 1) * s]));
     }
     let mut row_a = vec![0.0; nr * tt * s];
     let mut row_b = vec![0.0; nr * tt * s];
@@ -1282,40 +1249,29 @@ fn report(
             .into_par_iter()
             .map(|sc| plan_scenario(m, &sums, &agg, sc))
             .collect::<Result<Vec<_>>>()?;
+        let scatter = |dst: &mut [f64], src: &[f64], sc: usize| {
+            for (i, &v) in src.iter().enumerate() {
+                dst[i * s + sc] = v;
+            }
+        };
+        let scatter_add = |dst: &mut [f64], src: &[f64], sc: usize| {
+            for (i, &v) in src.iter().enumerate() {
+                dst[i * s + sc] += v;
+            }
+        };
         for (sc, pl) in plans.iter().enumerate() {
-            for kj in 0..nk * jj {
-                for t in 0..tt {
-                    let i = (kj * tt + t) * s + sc;
-                    fraction[i] = pl.theta[kj * tt + t];
-                    inflow[i] = pl.inflow[kj * tt + t];
-                    closing[i] = pl.closing[kj * tt + t];
-                    for d in 0..nd_ {
-                        reclaim[((kj * nd_ + d) * tt + t) * s + sc] =
-                            pl.reclaim[(kj * nd_ + d) * tt + t];
-                    }
-                    for q in 0..nq {
-                        inflow_mass[((kj * nq + q) * tt + t) * s + sc] =
-                            pl.inflow_mass[(kj * nq + q) * tt + t];
-                        closing_mass[((kj * nq + q) * tt + t) * s + sc] =
-                            pl.closing_mass[(kj * nq + q) * tt + t];
-                    }
-                }
-            }
-            for d in 0..nd_ {
-                for t in 0..tt {
-                    destination_tonnes[(d * tt + t) * s + sc] += pl.dest_tonnes[d * tt + t];
-                    destination_metal[(d * tt + t) * s + sc] += pl.dest_metal[d * tt + t];
-                }
-            }
-            for r in 0..nr {
-                for t in 0..tt {
-                    let j = (r * tt + t) * s + sc;
-                    row_a[j] = pl.row_a[r * tt + t];
-                    row_b[j] = pl.row_b[r * tt + t];
-                    surplus[j] = pl.surplus[r * tt + t];
-                    shortfall[j] = pl.shortfall[r * tt + t];
-                }
-            }
+            scatter(&mut fraction, &pl.theta, sc);
+            scatter(&mut inflow, &pl.inflow, sc);
+            scatter(&mut closing, &pl.closing, sc);
+            scatter(&mut reclaim, &pl.reclaim, sc);
+            scatter(&mut inflow_mass, &pl.inflow_mass, sc);
+            scatter(&mut closing_mass, &pl.closing_mass, sc);
+            scatter_add(&mut destination_tonnes, &pl.dest_tonnes, sc);
+            scatter_add(&mut destination_metal, &pl.dest_metal, sc);
+            scatter(&mut row_a, &pl.row_a, sc);
+            scatter(&mut row_b, &pl.row_b, sc);
+            scatter(&mut surplus, &pl.surplus, sc);
+            scatter(&mut shortfall, &pl.shortfall, sc);
             v_true[sc] = pl.cash_true.iter().sum();
             delta_v_bound[sc] = pl.delta.iter().sum();
         }
@@ -1432,54 +1388,6 @@ fn report(
         provenance,
     };
     Ok((out, per))
-}
-
-/// Longest-path depth of every unit below the units it needs; acyclic `arcs` (i needs j).
-fn topological_rank(n: usize, arcs: &[(u32, u32)]) -> Vec<u32> {
-    let mut succ: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut indeg = vec![0u32; n];
-    for &(i, j) in arcs {
-        succ[j as usize].push(i);
-        indeg[i as usize] += 1;
-    }
-    let mut rank = vec![0u32; n];
-    let mut queue: Vec<u32> = (0..n as u32).filter(|&i| indeg[i as usize] == 0).collect();
-    let mut head = 0;
-    while head < queue.len() {
-        let j = queue[head] as usize;
-        head += 1;
-        for &i in &succ[j] {
-            let i = i as usize;
-            rank[i] = rank[i].max(rank[j] + 1);
-            indeg[i] -= 1;
-            if indeg[i] == 0 {
-                queue.push(i as u32);
-            }
-        }
-    }
-    rank
-}
-
-/// Units by LP expected extraction time `sum_t (1 - y_{i,t})`, ties by depth then index.
-/// A needed unit has `y` no smaller in every period, so it never sorts after its successor.
-fn expected_time_order(y: &[f64], tt: usize, rank: &[u32]) -> Vec<u32> {
-    let n = rank.len();
-    let time: Vec<f64> = (0..n)
-        .map(|i| {
-            y[i * tt..(i + 1) * tt]
-                .iter()
-                .fold(0.0, |acc, v| acc + (1.0 - v))
-        })
-        .collect();
-    let mut order: Vec<u32> = (0..n as u32).collect();
-    order.sort_by(|&a, &b| {
-        let (a, b) = (a as usize, b as usize);
-        time[a]
-            .total_cmp(&time[b])
-            .then(rank[a].cmp(&rank[b]))
-            .then(a.cmp(&b))
-    });
-    order
 }
 
 /// Expected tonnes the LP mines in each period.
@@ -1644,6 +1552,104 @@ mod tests {
         ]
     }
 
+    fn run_sched(
+        src: &dyn ChunkedRealizationSource,
+        arcs: &[(u32, u32)],
+        lags: Option<&[u32]>,
+        horizon: &Horizon,
+        rows: &[TargetRow],
+        piles: &[StockpileSpec],
+        cvar: Option<PeriodCvar>,
+        stage: DestinationStage,
+        settings: &StochasticSettings,
+    ) -> Result<StochasticSchedule> {
+        schedule_stochastic(
+            src,
+            None,
+            arcs,
+            lags,
+            horizon,
+            &dests(),
+            rows,
+            piles,
+            cvar,
+            stage,
+            &BTreeMap::new(),
+            None,
+            &[],
+            settings,
+        )
+    }
+
+    /// Checks that BZ decomposition matches the extensive-form LP, returning `(bz_out, tol, lp_obj)`.
+    fn check_bz_vs_extensive(
+        src: &dyn ChunkedRealizationSource,
+        arcs: &[(u32, u32)],
+        lags: Option<&[u32]>,
+        horizon: &Horizon,
+        rows: &[TargetRow],
+        piles: &[StockpileSpec],
+        cvar: Option<PeriodCvar>,
+        settings: &StochasticSettings,
+    ) -> (bz::BzOut, f64, f64, Prepared, Option<stockpile::Relaxation>) {
+        let mut prep = prepare(
+            src,
+            None,
+            arcs,
+            lags,
+            horizon,
+            &dests(),
+            rows,
+            piles,
+            cvar.clone(),
+            DestinationStage::Recourse,
+            &BTreeMap::new(),
+            settings,
+            true,
+            &UnitTerms::default(),
+        )
+        .unwrap();
+        let rel = if piles.is_empty() {
+            None
+        } else {
+            let rel = stockpile::relaxation(&prep.m, src, 3).unwrap();
+            assert!(rel.tonnes.iter().sum::<f64>() > 0.0);
+            stockpile::widen_eta(&prep.m, &rel, &mut prep.eta.lo, &mut prep.eta.hi);
+            Some(rel)
+        };
+        let te = TimeExpandedGraph::build(&prep.p).unwrap();
+        let out = bz::solve(
+            &prep.m,
+            src,
+            3,
+            &te,
+            &prep.ev,
+            &prep.eta,
+            &settings.bz,
+            None,
+            rel.as_ref(),
+        )
+        .unwrap();
+        let lp = exact::build(&prep.m, src, 3, &prep.p, &prep.eta, rel.as_ref()).unwrap();
+        let sol = SimplexSolver::default().solve(&lp).unwrap();
+        assert_eq!(sol.status, LpStatus::Optimal);
+        let tol = 1e-6 * sol.objective.abs().max(1.0);
+        assert!(
+            out.upper_bound >= sol.objective - tol,
+            "{cvar:?}: {} < {}",
+            out.upper_bound,
+            sol.objective
+        );
+        assert!(
+            (out.upper_bound - sol.objective).abs() <= tol,
+            "{cvar:?}: {} vs {}",
+            out.upper_bound,
+            sol.objective
+        );
+        assert!(out.master_lower_bound <= sol.objective + tol);
+        (out, tol, sol.objective, prep, rel)
+    }
+
     #[test]
     fn decomposition_bound_matches_the_extensive_lp() {
         let tt = 3;
@@ -1651,6 +1657,7 @@ mod tests {
         let src =
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        let rows = rows(tt);
         for (cvar, consolidate_above) in [
             None,
             Some(PeriodCvar::new(0.4, 0.3, None).unwrap()),
@@ -1661,67 +1668,25 @@ mod tests {
         {
             let mut settings = StochasticSettings::default();
             settings.bz.consolidate_above = consolidate_above;
-            let prep = prepare(
+            let (_, tol, _, _, _) = check_bz_vs_extensive(
                 &src,
-                None,
                 &c.arcs,
                 None,
                 &horizon,
-                &dests(),
-                &rows(tt),
+                &rows,
                 &[],
                 cvar.clone(),
-                DestinationStage::Recourse,
-                &BTreeMap::new(),
                 &settings,
-                true,
-                &UnitTerms::default(),
-            )
-            .unwrap();
-            let te = TimeExpandedGraph::build(&prep.p).unwrap();
-            let out = bz::solve(
-                &prep.m,
-                &src,
-                3,
-                &te,
-                &prep.ev,
-                &prep.eta,
-                &settings.bz,
-                None,
-                None,
-            )
-            .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
-            let sol = SimplexSolver::default().solve(&lp).unwrap();
-            assert_eq!(sol.status, LpStatus::Optimal);
-            let tol = 1e-6 * sol.objective.abs().max(1.0);
-            assert!(
-                out.upper_bound >= sol.objective - tol,
-                "{cvar:?}: {} < {}",
-                out.upper_bound,
-                sol.objective
             );
-            assert!(
-                (out.upper_bound - sol.objective).abs() <= tol,
-                "{cvar:?}: {} vs {}",
-                out.upper_bound,
-                sol.objective
-            );
-            assert!(out.master_lower_bound <= sol.objective + tol);
-            let res = schedule_stochastic(
+            let res = run_sched(
                 &src,
-                None,
                 &c.arcs,
                 None,
                 &horizon,
-                &dests(),
-                &rows(tt),
+                &rows,
                 &[],
                 cvar,
                 DestinationStage::Recourse,
-                &BTreeMap::new(),
-                None,
-                &[],
                 &settings,
             )
             .unwrap();
@@ -1783,61 +1748,26 @@ mod tests {
         {
             let mut settings = StochasticSettings::default();
             settings.bz.consolidate_above = consolidate_above;
-            let prep = prepare(
+            let (_, tol, _, _, _) = check_bz_vs_extensive(
                 &src,
-                None,
                 &c.arcs,
                 None,
                 &horizon,
-                &dests(),
                 &rows,
                 &[],
                 cvar.clone(),
-                DestinationStage::Recourse,
-                &BTreeMap::new(),
                 &settings,
-                true,
-                &UnitTerms::default(),
-            )
-            .unwrap();
-            let te = TimeExpandedGraph::build(&prep.p).unwrap();
-            let out = bz::solve(
-                &prep.m,
-                &src,
-                3,
-                &te,
-                &prep.ev,
-                &prep.eta,
-                &settings.bz,
-                None,
-                None,
-            )
-            .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
-            let sol = SimplexSolver::default().solve(&lp).unwrap();
-            assert_eq!(sol.status, LpStatus::Optimal);
-            let tol = 1e-6 * sol.objective.abs().max(1.0);
-            assert!(
-                (out.upper_bound - sol.objective).abs() <= tol,
-                "{cvar:?}: {} vs {}",
-                out.upper_bound,
-                sol.objective
             );
             for threshold in [settings.exact_threshold, 0] {
-                let res = schedule_stochastic(
+                let res = run_sched(
                     &src,
-                    None,
                     &c.arcs,
                     None,
                     &horizon,
-                    &dests(),
                     &rows,
                     &[],
                     cvar.clone(),
                     DestinationStage::Recourse,
-                    &BTreeMap::new(),
-                    None,
-                    &[],
                     &StochasticSettings {
                         exact_threshold: threshold,
                         ..Default::default()
@@ -1867,27 +1797,22 @@ mod tests {
         let src =
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, None, None).unwrap();
+        let rows = rows(tt);
         let run = |chunk: usize| {
-            let settings = StochasticSettings {
-                chunk_units: chunk,
-                exact_threshold: 0,
-                ..Default::default()
-            };
-            schedule_stochastic(
+            run_sched(
                 &src,
-                None,
                 &c.arcs,
                 None,
                 &horizon,
-                &dests(),
-                &rows(tt),
+                &rows,
                 &[],
                 Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
                 DestinationStage::Both,
-                &BTreeMap::new(),
-                None,
-                &[],
-                &settings,
+                &StochasticSettings {
+                    chunk_units: chunk,
+                    exact_threshold: 0,
+                    ..Default::default()
+                },
             )
             .unwrap()
         };
@@ -1908,20 +1833,16 @@ mod tests {
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
         let cvar = Some(PeriodCvar::new(0.5, 0.2, None).unwrap());
-        let res = schedule_stochastic(
+        let rows = rows(tt);
+        let res = run_sched(
             &src,
-            None,
             &c.arcs,
             None,
             &horizon,
-            &dests(),
-            &rows(tt),
+            &rows,
             &[],
             cvar.clone(),
             DestinationStage::Both,
-            &BTreeMap::new(),
-            None,
-            &[],
             &StochasticSettings::default(),
         )
         .unwrap();
@@ -1930,7 +1851,7 @@ mod tests {
             None,
             &horizon,
             &dests(),
-            &rows(tt),
+            &rows,
             &[],
             cvar,
             DestinationStage::Both,
@@ -1977,26 +1898,19 @@ mod tests {
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
         let all_rows = rows(tt);
-        let run = |piles: &[StockpileSpec]| {
-            schedule_stochastic(
-                &src,
-                None,
-                &c.arcs,
-                None,
-                &horizon,
-                &dests(),
-                &all_rows,
-                piles,
-                Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
-                DestinationStage::Recourse,
-                &BTreeMap::new(),
-                None,
-                &[],
-                &StochasticSettings::default(),
-            )
-            .unwrap()
-        };
-        let sp = run(&[pile()]);
+        let cvar = Some(PeriodCvar::new(0.5, 0.2, None).unwrap());
+        let sp = run_sched(
+            &src,
+            &c.arcs,
+            None,
+            &horizon,
+            &all_rows,
+            &[pile()],
+            cvar.clone(),
+            DestinationStage::Recourse,
+            &StochasticSettings::default(),
+        )
+        .unwrap();
         let fixed = |piles: &[StockpileSpec]| {
             evaluate_fixed_schedule(
                 &src,
@@ -2005,7 +1919,7 @@ mod tests {
                 &dests(),
                 &all_rows,
                 piles,
-                Some(PeriodCvar::new(0.5, 0.2, None).unwrap()),
+                cvar.clone(),
                 DestinationStage::Recourse,
                 &BTreeMap::new(),
                 &sp.period,
@@ -2037,23 +1951,20 @@ mod tests {
         sp.verify().unwrap();
         let back = StochasticSchedule::from_json(&sp.to_json().unwrap()).unwrap();
         assert_eq!(back, sp);
-        let first = schedule_stochastic(
-            &src,
-            None,
-            &c.arcs,
-            None,
-            &horizon,
-            &dests(),
-            &rows(tt),
-            &[pile()],
-            None,
-            DestinationStage::FirstStage,
-            &BTreeMap::new(),
-            None,
-            &[],
-            &StochasticSettings::default(),
+        assert!(
+            run_sched(
+                &src,
+                &c.arcs,
+                None,
+                &horizon,
+                &all_rows,
+                &[pile()],
+                None,
+                DestinationStage::FirstStage,
+                &StochasticSettings::default(),
+            )
+            .is_err()
         );
-        assert!(first.is_err());
     }
 
     /// The decomposition with the stockpile columns reaches the extensive LP that holds them.
@@ -2064,75 +1975,38 @@ mod tests {
         let src =
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
+        let rows = rows(tt);
+        let piles = [pile()];
         for (cvar, consolidate_above) in [None, Some(PeriodCvar::new(0.5, 0.3, None).unwrap())]
             .into_iter()
             .flat_map(merge_rules)
         {
             let mut settings = StochasticSettings::default();
             settings.bz.consolidate_above = consolidate_above;
-            let mut prep = prepare(
+            let (out, tol, sol_obj, prep, _) = check_bz_vs_extensive(
                 &src,
-                None,
                 &c.arcs,
                 None,
                 &horizon,
-                &dests(),
-                &rows(tt),
-                &[pile()],
+                &rows,
+                &piles,
                 cvar.clone(),
-                DestinationStage::Recourse,
-                &BTreeMap::new(),
                 &settings,
-                true,
-                &UnitTerms::default(),
-            )
-            .unwrap();
-            let rel = stockpile::relaxation(&prep.m, &src, 3).unwrap();
-            assert!(rel.tonnes.iter().sum::<f64>() > 0.0);
-            stockpile::widen_eta(&prep.m, &rel, &mut prep.eta.lo, &mut prep.eta.hi);
-            let te = TimeExpandedGraph::build(&prep.p).unwrap();
-            let out = bz::solve(
-                &prep.m,
-                &src,
-                3,
-                &te,
-                &prep.ev,
-                &prep.eta,
-                &settings.bz,
-                None,
-                Some(&rel),
-            )
-            .unwrap();
-            let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, Some(&rel)).unwrap();
-            let sol = SimplexSolver::default().solve(&lp).unwrap();
-            assert_eq!(sol.status, LpStatus::Optimal);
-            let tol = 1e-6 * sol.objective.abs().max(1.0);
-            assert!(
-                (out.upper_bound - sol.objective).abs() <= tol,
-                "{cvar:?}: {} vs {}",
-                out.upper_bound,
-                sol.objective
             );
-            assert!(out.master_lower_bound <= sol.objective + tol);
             let plain = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
             let plain = SimplexSolver::default().solve(&plain).unwrap();
-            assert!(sol.objective > plain.objective + tol);
+            assert!(sol_obj > plain.objective + tol);
             // The first partition is not optimal here, so pricing splits cells.
             assert!(out.iterations > 1);
-            let res = schedule_stochastic(
+            let res = run_sched(
                 &src,
-                None,
                 &c.arcs,
                 None,
                 &horizon,
-                &dests(),
-                &rows(tt),
-                &[pile()],
+                &rows,
+                &piles,
                 cvar,
                 DestinationStage::Recourse,
-                &BTreeMap::new(),
-                None,
-                &[],
                 &settings,
             )
             .unwrap();
@@ -2153,70 +2027,44 @@ mod tests {
         let p = [0.1, 0.2, 0.3, 0.25, 0.15];
         let warn = |k: usize, code: &str| (k, code.to_string(), "flagged".to_string());
         let warnings = vec![warn(1, "a"), warn(2, "b"), warn(3, "c")];
-        let settings = StochasticSettings::default();
-        let sub = schedule_stochastic(
-            &src,
-            Some(&p),
-            &c.arcs,
-            None,
-            &horizon,
-            &dests(),
-            &rows(tt),
-            &[],
-            None,
-            DestinationStage::Recourse,
-            &BTreeMap::new(),
-            Some(&keep),
-            &warnings,
-            &settings,
-        )
-        .unwrap();
+        let rows = rows(tt);
+        let run = |s: &dyn ChunkedRealizationSource,
+                   probs: &[f64],
+                   sub: Option<&[usize]>,
+                   w: &[(usize, String, String)]| {
+            schedule_stochastic(
+                s,
+                Some(probs),
+                &c.arcs,
+                None,
+                &horizon,
+                &dests(),
+                &rows,
+                &[],
+                None,
+                DestinationStage::Recourse,
+                &BTreeMap::new(),
+                sub,
+                w,
+                &StochasticSettings::default(),
+            )
+            .unwrap()
+        };
+        let sub = run(&src, &p, Some(&keep), &warnings);
         let cu: Vec<f64> = (0..c.n)
             .flat_map(|i| keep.iter().map(move |&k| (i, k)))
             .map(|(i, k)| c.cu[i * c.s + k])
             .collect();
         let sliced =
             DenseRealizations::new(c.n, 2, &c.tonnes, vec![("cu".into(), &cu)], None).unwrap();
-        let direct = schedule_stochastic(
-            &sliced,
-            Some(&[0.25 / 0.45, 0.2 / 0.45]),
-            &c.arcs,
-            None,
-            &horizon,
-            &dests(),
-            &rows(tt),
-            &[],
-            None,
-            DestinationStage::Recourse,
-            &BTreeMap::new(),
-            None,
-            &[],
-            &settings,
-        )
-        .unwrap();
+        let direct = run(&sliced, &[0.25 / 0.45, 0.2 / 0.45], None, &[]);
         assert_eq!(sub.period, direct.period);
         assert!((sub.objective - direct.objective).abs() <= 1e-9 * direct.objective.abs());
         assert_eq!(sub.scenario_ids, vec![3, 1]);
         assert_eq!(sub.scenario_warnings, vec![warn(1, "a"), warn(3, "c")]);
         assert_eq!(sub.provenance.scenarios, vec![3, 1]);
         assert_eq!(sub.provenance.num_scenarios, 5);
-        let full = schedule_stochastic(
-            &src,
-            Some(&p),
-            &c.arcs,
-            None,
-            &horizon,
-            &dests(),
-            &rows(tt),
-            &[],
-            None,
-            DestinationStage::Recourse,
-            &BTreeMap::new(),
-            None,
-            &warnings,
-            &settings,
-        )
-        .unwrap();
+        let full = run(&src, &p, None, &warnings);
         assert_eq!(full.scenario_warnings, warnings);
         assert_eq!(full.scenario_ids, vec![0, 1, 2, 3, 4]);
     }
@@ -2230,64 +2078,30 @@ mod tests {
             DenseRealizations::new(c.n, c.s, &c.tonnes, vec![("cu".into(), &c.cu)], None).unwrap();
         let horizon = Horizon::new(vec![1.0; tt], 0.1, Some(0.2), None).unwrap();
         let settings = StochasticSettings::default();
-        let prep = prepare(
+        let rows = rows(tt);
+        let (_, tol, _, prep, _) = check_bz_vs_extensive(
             &src,
-            None,
             &c.arcs,
             Some(&lags),
             &horizon,
-            &dests(),
-            &rows(tt),
+            &rows,
             &[],
             None,
-            DestinationStage::Recourse,
-            &BTreeMap::new(),
             &settings,
-            true,
-            &UnitTerms::default(),
-        )
-        .unwrap();
+        );
         // A lower unit waits one period after its lag-0 parent and two after a lag-1 parent.
         assert!(prep.p.earliest[c.n / 2..].iter().all(|&e| e >= 1));
-        let te = TimeExpandedGraph::build(&prep.p).unwrap();
-        assert!(te.gid.len() < c.n * tt);
-        let out = bz::solve(
-            &prep.m,
-            &src,
-            3,
-            &te,
-            &prep.ev,
-            &prep.eta,
-            &settings.bz,
-            None,
-            None,
-        )
-        .unwrap();
-        let lp = exact::build(&prep.m, &src, 3, &prep.p, &prep.eta, None).unwrap();
-        let sol = SimplexSolver::default().solve(&lp).unwrap();
-        assert_eq!(sol.status, LpStatus::Optimal);
-        let tol = 1e-6 * sol.objective.abs().max(1.0);
-        assert!(
-            (out.upper_bound - sol.objective).abs() <= tol,
-            "{} vs {}",
-            out.upper_bound,
-            sol.objective
-        );
+        assert!(TimeExpandedGraph::build(&prep.p).unwrap().gid.len() < c.n * tt);
         for threshold in [settings.exact_threshold, 0] {
-            let res = schedule_stochastic(
+            let res = run_sched(
                 &src,
-                None,
                 &c.arcs,
                 Some(&lags),
                 &horizon,
-                &dests(),
-                &rows(tt),
+                &rows,
                 &[],
                 None,
                 DestinationStage::Recourse,
-                &BTreeMap::new(),
-                None,
-                &[],
                 &StochasticSettings {
                     exact_threshold: threshold,
                     ..Default::default()

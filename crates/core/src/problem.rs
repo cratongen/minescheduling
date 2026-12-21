@@ -5,7 +5,7 @@ use mineplanning_solver::pseudoflow::run_workspace;
 use mineplanning_solver::{PrecedenceGraph, PseudoflowWorkspace, SelectionRule};
 
 use crate::cuts::TimeCut;
-use crate::error::{Result, invalid};
+use crate::error::{Result, check_all_finite, check_all_nonneg, invalid};
 
 /// Period value of a unit that is never mined.
 pub const UNMINED: i32 = -1;
@@ -103,9 +103,7 @@ impl Problem {
                 bench.len()
             )));
         }
-        if let Some(i) = value.iter().position(|v| !v.is_finite()) {
-            return Err(invalid(format!("value[{i}] is not finite")));
-        }
+        check_all_finite(&value, "value")?;
         for row in &rows {
             if row.q.len() != n || row.upper.len() != t || row.lower.len() != t {
                 return Err(invalid(format!(
@@ -113,12 +111,7 @@ impl Problem {
                     row.name
                 )));
             }
-            if let Some(i) = row.q.iter().position(|q| !(q.is_finite() && *q >= 0.0)) {
-                return Err(invalid(format!(
-                    "row {:?} consumption at unit {i} must be finite and >= 0",
-                    row.name
-                )));
-            }
+            check_all_nonneg(&row.q, &format!("row {:?} consumption", row.name))?;
         }
         let (order, depth) = topo_order(&graph);
         let mut earliest = earliest;
@@ -291,9 +284,7 @@ impl Problem {
     /// Row usage, indexed `r * T + t`.
     pub fn usage(&self, period: &[i32]) -> Vec<f64> {
         let tt = self.t();
-        let mut sums: Vec<NeumaierSum> = (0..self.rows.len() * tt)
-            .map(|_| NeumaierSum::new())
-            .collect();
+        let mut sums = vec![NeumaierSum::new(); self.rows.len() * tt];
         for (r, row) in self.rows.iter().enumerate() {
             for (i, &p) in period.iter().enumerate() {
                 if p >= 0 && row.q[i] != 0.0 {

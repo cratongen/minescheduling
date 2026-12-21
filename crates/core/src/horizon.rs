@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, invalid};
+use crate::error::{Result, check_len, check_nonneg, check_pos, invalid};
 
 /// Ordered strategic periods with end-of-period discount factors.
 ///
@@ -44,32 +44,17 @@ impl Horizon {
             )));
         }
         for (t, &d) in period_years.iter().enumerate() {
-            if !(d.is_finite() && d > 0.0) {
-                return Err(invalid(format!(
-                    "period_years[{t}] must be finite and > 0; got {d}"
-                )));
-            }
+            check_pos(d, &format!("period_years[{t}]"))?;
         }
         let risk = geological_risk_rate.unwrap_or(discount_rate);
-        for (name, rate) in [
-            ("discount_rate", discount_rate),
-            ("geological_risk_rate", risk),
-        ] {
-            if !(rate.is_finite() && rate >= 0.0) {
-                return Err(invalid(format!(
-                    "{name} must be finite and >= 0; got {rate}"
-                )));
-            }
-        }
+        check_nonneg(discount_rate, "discount_rate")?;
+        check_nonneg(risk, "geological_risk_rate")?;
         let n = period_years.len();
         let labels = match labels {
-            Some(l) if l.len() != n => {
-                return Err(invalid(format!(
-                    "labels has {} entries; the horizon has {n} periods",
-                    l.len()
-                )));
+            Some(l) => {
+                check_len(l.len(), n, "labels")?;
+                l
             }
-            Some(l) => l,
             None => (1..=n).map(|t| format!("P{t}")).collect(),
         };
         let mut cumulative_years = Vec::with_capacity(n);

@@ -8,17 +8,18 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
-from minescheduling._protocol import protocol_dict
+from minescheduling._containers import Table, _RustWrapper, _TableView
+from minescheduling._protocol import table_columns
 from minescheduling._stockpile import StockpileScheduleResult
-from minescheduling._underground import (
-    _cure_periods,
-    _float_array,
-    _int_array,
-    _pairs,
-    _pick,
-    _progression,
-    _table_columns,
+from minescheduling._underground import _load_stope_extras, _pick, _progression
+from minescheduling._validate import (
+    as_arcs,
+    as_floats,
+    as_ints,
+    check_instance,
+    check_int,
+    check_list,
+    check_opt_int,
 )
 from minescheduling.errors import InvalidInput, MissingColumn
 
@@ -41,7 +42,7 @@ _STOPE_COLUMNS = {
 }
 
 
-class UndergroundStrategicScheduleResult:
+class UndergroundStrategicScheduleResult(_TableView, _RustWrapper):
     """A strategic underground schedule: stope mining and fill periods, level openings, and routing.
 
     The object is protocol kind ``table`` with one row per stope: ``stope_id``, ``level``,
@@ -52,14 +53,8 @@ class UndergroundStrategicScheduleResult:
     :class:`StockpileScheduleResult` of the mined stopes with their periods fixed.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._UndergroundStrategicSchedule) -> None:
-        if not isinstance(inner, _ext._UndergroundStrategicSchedule):
-            raise InvalidInput(
-                "UndergroundStrategicScheduleResult wraps a schedule from schedule_underground_strategic"
-            )
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._UndergroundStrategicSchedule
 
     @property
     def num_stopes(self) -> int:
@@ -210,7 +205,23 @@ class UndergroundStrategicScheduleResult:
     def seed(self) -> int:
         return self._inner.seed
 
-    def _columns(self) -> dict[str, np.ndarray]:
+    @property
+    def column_names(self) -> tuple[str, ...]:
+        return (
+            "stope_id",
+            "level",
+            "tonnes",
+            "is_primary",
+            "stope_period",
+            "fill_period",
+            "mining_cost",
+            "backfill_cost",
+            *(f"{name}_fraction" for name in self._inner.routing.sink_names),
+        )
+
+    def table(self) -> Table:
+        """The per-stope columns as a :class:`Table`."""
+        route = self.routing_fractions
         cols = {
             "stope_id": self.stope_id,
             "level": self.stope_level,
@@ -220,31 +231,23 @@ class UndergroundStrategicScheduleResult:
             "fill_period": self.fill_period,
             "mining_cost": self.stope_mining_cost,
             "backfill_cost": self.stope_backfill_cost,
+            **{
+                f"{name}_fraction": np.ascontiguousarray(route[:, s])
+                for s, name in enumerate(self._inner.routing.sink_names)
+            },
         }
-        route = self.routing_fractions
-        for s, name in enumerate(self._inner.routing.sink_names):
-            cols[f"{name}_fraction"] = np.ascontiguousarray(route[:, s])
-        return cols
-
-    @property
-    def column_names(self) -> tuple[str, ...]:
-        return tuple(self._columns())
-
-    def table(self) -> Table:
-        """The per-stope columns as a :class:`Table`."""
-        return Table(self._columns(), units={"tonnes": "t"})
+        return Table(cols, units={"tonnes": "t"})
 
     def level_table(self) -> Table:
         """One row per level: ``level_id``, ``open_period``, ``capital_cost``, ``access_metres``,
         and ``num_stopes_mined``."""
-        spec = self.levels
         lvl, mined = self.stope_level, self.stope_period >= 0
         return Table(
             {
                 "level_id": self.level_id,
                 "open_period": self.level_open_period,
-                "capital_cost": np.array(spec.capital_cost),
-                "access_metres": np.array(spec.access_metres),
+                "capital_cost": np.array(self.levels.capital_cost),
+                "access_metres": np.array(self.levels.access_metres),
                 "num_stopes_mined": np.array(
                     [int(np.count_nonzero(mined & (lvl == i))) for i in self.level_id]
                 ),
@@ -256,22 +259,20 @@ class UndergroundStrategicScheduleResult:
         """Per-period levels opened, active levels and stopes, development, hoisting, backfill,
         underground costs, the routing columns of :meth:`StockpileScheduleResult.table`, and the
         total cash flow."""
-        summary = self._inner.summary()
-        rt = self.routing.table()
-        routing = {k: rt[k] for k in rt.column_names}
-        cols: dict[str, Any] = {"period": np.array(self.horizon.labels)}
-        cols.update(summary)
-        for k, v in routing.items():
-            if k not in ("period", "cash_flow", "discounted_cash_flow"):
-                cols[k] = v
-        cols["routing_cash_flow"] = routing["cash_flow"]
-        cash = (
-            routing["cash_flow"] - summary["level_capital"] - summary["stope_cost"] - summary["backfill_cost"]
-        )
+        summary, rt = self._inner.summary(), self.routing.table()
+        cols: dict[str, Any] = {
+            "period": np.array(self.horizon.labels),
+            **summary,
+            **{k: rt[k] for k in rt.column_names if k not in ("period", "cash_flow", "discounted_cash_flow")},
+        }
+        cols["routing_cash_flow"] = rt["cash_flow"]
+        cash = rt["cash_flow"] - summary["level_capital"] - summary["stope_cost"] - summary["backfill_cost"]
         cols["cash_flow"] = cash
         cols["discounted_cash_flow"] = cash * np.asarray(self.horizon.discount_factors)
-        units = {c: "t" for c in cols if c.endswith("_tonnes")}
-        units.update({"development_metres": "m", "backfill_m3": "m3"})
+        units = {c: "t" for c in cols if c.endswith("_tonnes")} | {
+            "development_metres": "m",
+            "backfill_m3": "m3",
+        }
         return Table(cols, units=units)
 
     def verify(self) -> float:
@@ -295,12 +296,6 @@ class UndergroundStrategicScheduleResult:
         """
         return self._inner.verify()
 
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
-
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
 
@@ -317,14 +312,6 @@ class UndergroundStrategicScheduleResult:
     def from_json(data: str) -> UndergroundStrategicScheduleResult:
         return UndergroundStrategicScheduleResult(_ext._UndergroundStrategicSchedule.from_json(data))
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (UndergroundStrategicScheduleResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, UndergroundStrategicScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         mined = int(np.count_nonzero(self.stope_period >= 0))
         opened = int(np.count_nonzero(self.level_open_period >= 0))
@@ -333,20 +320,6 @@ class UndergroundStrategicScheduleResult:
             f"{self.num_levels} levels over {self.num_periods} periods, npv={self.npv:.6g}, "
             f"lp_upper_bound={self.lp_upper_bound:.6g}, method={self.method!r})"
         )
-
-
-def _check_list(values: Sequence[Any], cls: type, what: str) -> list[Any]:
-    out = list(values)
-    for v in out:
-        if not isinstance(v, cls):
-            raise InvalidInput(f"{what} must hold {cls.__name__} objects; got {type(v).__name__}")
-    return out
-
-
-def _count(name: str, v: Any, minimum: int = 0) -> int:
-    if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < minimum:
-        raise InvalidInput(f"{name} must be an integer >= {minimum}; got {v!r}")
-    return int(v)
 
 
 def schedule_underground_strategic(
@@ -518,119 +491,79 @@ def schedule_underground_strategic(
     >>> res.stope_period.tolist(), res.level_open_period.tolist()
     ([0, -1], [0])
     """
-    if not isinstance(horizon, _ext.Horizon):
-        raise InvalidInput(f"horizon must be a Horizon; got {type(horizon).__name__}")
-    if not isinstance(levels, _ext.LevelOpeningSpec):
-        raise InvalidInput(f"levels must be a LevelOpeningSpec; got {type(levels).__name__}")
-    if not isinstance(capacities, _ext.UndergroundCapacity):
-        raise InvalidInput(f"capacities must be an UndergroundCapacity; got {type(capacities).__name__}")
-    destinations = _check_list(destinations, _ext.DestinationRule, "destinations")
-    if not destinations:
+    check_instance(horizon, _ext.Horizon, "horizon")
+    check_instance(levels, _ext.LevelOpeningSpec, "levels")
+    check_instance(capacities, _ext.UndergroundCapacity, "capacities")
+    dests = check_list(destinations, _ext.DestinationRule, "destinations")
+    if not dests:
         raise InvalidInput("give at least one destination")
-    stockpiles = _check_list(stockpiles, _ext.StockpileSpec, "stockpiles")
-    blending = _check_list(blending, _ext.BlendingConstraint, "blending")
-    destination_limits = _check_list(destination_limits, _ext.CapacityLimit, "destination_limits")
+    piles = check_list(stockpiles, _ext.StockpileSpec, "stockpiles")
+    blends = check_list(blending, _ext.BlendingConstraint, "blending")
+    dlimits = check_list(destination_limits, _ext.CapacityLimit, "destination_limits")
 
-    scols: dict[str, Any] = {}
-    if stope_table is not None:
-        scols, _ = _table_columns(stope_table, "stope_table", ("table",))
+    scols = table_columns(stope_table, "stope_table")[0] if stope_table is not None else {}
     s_level = stope_level if stope_level is not None else scols.get("level")
     s_tonnes = stope_tonnes if stope_tonnes is not None else _pick(scols, ("tonnes", "diluted_tonnes"))
     for name, v in (("level", s_level), ("tonnes", s_tonnes)):
         if v is None:
             raise MissingColumn(f"stopes need stope_{name} or a stope_table column {name!r}")
-    s_level = _int_array(s_level, "stope_level")
+    s_level = as_ints(s_level, "stope_level")
     m = len(s_level)
     if m == 0:
         raise InvalidInput("nothing to schedule: give at least one stope")
 
-    def column(value: Any, names: Sequence[str], what: str, default: float = 0.0) -> np.ndarray:
-        if value is None:
-            value = _pick(scols, names)
-        if value is None:
-            return np.full(m, default)
-        return _float_array(value, what)
+    def col(value: Any, names: Sequence[str], what: str) -> np.ndarray:
+        raw = _pick(scols, names) if value is None else value
+        return np.zeros(m) if raw is None else as_floats(raw, what, ndim=1)
 
-    s_id = stope_id if stope_id is not None else scols.get("stope_id", np.arange(m))
     if stope_coords is None and all(c in scols for c in ("x", "y", "z")):
         stope_coords = np.column_stack([np.asarray(scols[c], dtype=np.float64) for c in ("x", "y", "z")])
-    coords = np.zeros((m, 3)) if stope_coords is None else np.asarray(stope_coords, dtype=np.float64)
-    if coords.shape != (m, 3):
-        raise InvalidInput(f"stope_coords must have shape ({m}, 3); got {coords.shape}")
-
-    if stope_cure_lag_periods is not None and stope_cure_lag_days is not None:
-        raise InvalidInput("pass stope_cure_lag_periods or stope_cure_lag_days, not both")
-    if stope_cure_lag_periods is None and stope_cure_lag_days is None:
-        stope_cure_lag_periods = scols.get("cure_lag_periods")
-        if stope_cure_lag_periods is None and "cure_lag_days" in scols:
-            stope_cure_lag_days = scols["cure_lag_days"]
-    if stope_cure_lag_days is not None:
-        cure = _cure_periods(horizon, stope_cure_lag_days)
-    elif stope_cure_lag_periods is not None:
-        cure = _int_array(stope_cure_lag_periods, "stope_cure_lag_periods")
-    else:
-        cure = np.zeros(m, dtype=np.int64)
-    if primary_flags is None and "is_primary" in scols:
-        primary_flags = scols["is_primary"]
-    if primary_flags is not None:
-        primary_flags = np.ascontiguousarray(np.asarray(primary_flags, dtype=bool))
-        if primary_flags.ndim != 1:
-            raise InvalidInput("primary_flags must be 1D")
-
-    if stope_attributes is None:
-        src = {
-            k: v for k, v in scols.items() if k not in _STOPE_COLUMNS and np.asarray(v).dtype.kind in "iuf"
-        }
-    else:
-        d = protocol_dict(stope_attributes)
-        if d is not None:
-            if d.get("kind") != "table":
-                raise InvalidInput(f"stope_attributes of kind {d.get('kind')!r} are not a table")
-            src = {k: v for k, v in (d.get("columns") or {}).items() if np.asarray(v).dtype.kind in "iuf"}
-        elif isinstance(stope_attributes, Mapping):
-            src = dict(stope_attributes)
-        else:
-            raise InvalidInput("stope_attributes must be a mapping of arrays or a kind 'table' object")
-    attrs = {str(k): _float_array(v, f"stope attribute {k!r}") for k, v in src.items()}
-
-    progression = _progression(level_progression)
-    drive_cost = float(drive_cost_per_m)
-    if max_active_levels_per_period is not None:
-        max_active_levels_per_period = _count("max_active_levels_per_period", max_active_levels_per_period, 1)
-    if max_memory_bytes is not None:
-        max_memory_bytes = _count("max_memory_bytes", max_memory_bytes)
-
-    inner = _ext._schedule_underground_strategic(
-        horizon,
-        levels,
-        capacities,
-        destinations,
-        stockpiles,
-        destination_limits,
-        blending,
-        _int_array(s_id, "stope_id"),
-        np.ascontiguousarray(coords),
-        s_level,
-        _float_array(s_tonnes, "stope_tonnes"),
-        attrs,
-        column(stope_mining_cost_per_t, ("mining_cost_per_t",), "stope_mining_cost_per_t"),
-        column(stope_backfill_m3, ("backfill_m3", "backfill_volume_m3"), "stope_backfill_m3"),
-        column(stope_backfill_cost_per_m3, ("backfill_cost_per_m3",), "stope_backfill_cost_per_m3"),
-        column(stope_drive_metres, ("drive_metres",), "stope_drive_metres"),
-        cure,
-        _pairs(shared_stope_faces, "shared_stope_faces"),
-        _pairs(vertical_stope_arcs, "vertical_stope_arcs"),
-        primary_flags,
-        progression,
-        max_active_levels_per_period,
-        drive_cost,
-        bool(run_mixing_pass),
-        _count("exact_threshold_stope_periods", exact_threshold_stope_periods),
-        _count("window_periods", window_periods, 1),
-        _count("max_window_free_vars", max_window_free_vars),
-        [float(a) for a in alpha_points],
-        _count("node_limit", node_limit),
-        max_memory_bytes,
-        _count("seed", seed),
+    coords = (
+        np.zeros((m, 3)) if stope_coords is None else as_floats(stope_coords, "stope_coords", shape=(m, 3))
     )
-    return UndergroundStrategicScheduleResult(inner)
+    s_id, cure, primary_flags, attrs = _load_stope_extras(
+        horizon,
+        scols,
+        m,
+        stope_id,
+        stope_cure_lag_periods,
+        stope_cure_lag_days,
+        primary_flags,
+        stope_attributes,
+        fallback_exclude=_STOPE_COLUMNS,
+    )
+    return UndergroundStrategicScheduleResult(
+        _ext._schedule_underground_strategic(
+            horizon,
+            levels,
+            capacities,
+            dests,
+            piles,
+            dlimits,
+            blends,
+            s_id,
+            coords,
+            s_level,
+            as_floats(s_tonnes, "stope_tonnes", ndim=1),
+            attrs,
+            col(stope_mining_cost_per_t, ("mining_cost_per_t",), "stope_mining_cost_per_t"),
+            col(stope_backfill_m3, ("backfill_m3", "backfill_volume_m3"), "stope_backfill_m3"),
+            col(stope_backfill_cost_per_m3, ("backfill_cost_per_m3",), "stope_backfill_cost_per_m3"),
+            col(stope_drive_metres, ("drive_metres",), "stope_drive_metres"),
+            cure,
+            as_arcs(shared_stope_faces, "shared_stope_faces"),
+            as_arcs(vertical_stope_arcs, "vertical_stope_arcs"),
+            primary_flags,
+            _progression(level_progression),
+            check_opt_int(max_active_levels_per_period, "max_active_levels_per_period", minimum=1),
+            float(drive_cost_per_m),
+            bool(run_mixing_pass),
+            check_int(exact_threshold_stope_periods, "exact_threshold_stope_periods"),
+            check_int(window_periods, "window_periods", minimum=1),
+            check_int(max_window_free_vars, "max_window_free_vars"),
+            [float(a) for a in alpha_points],
+            check_int(node_limit, "node_limit"),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            check_int(seed, "seed"),
+        )
+    )

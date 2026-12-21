@@ -3,130 +3,28 @@
 use minescheduling_openpit::{
     DumpInputs, DumpObjective, DumpSchedule, DumpSettings, schedule_waste_dumps,
 };
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::prelude::*;
 
-use crate::{frozen, invalid, to_py};
+use crate::convert::{read_arcs, wrap};
+use crate::invalid;
 
-#[pyclass(module = "minescheduling", name = "_DumpSchedule", frozen)]
-pub struct PyDumpSchedule {
-    inner: DumpSchedule,
-}
-
-#[pymethods]
-impl PyDumpSchedule {
-    #[getter]
-    fn num_sources(&self) -> usize {
-        self.inner.inputs.num_sources
+py_class!(PyDumpSchedule, "_DumpSchedule", DumpSchedule, {
+    getters {
+        copy num_sources (inputs.num_sources) -> usize;
+        copy num_dumps (inputs.num_dumps) -> usize;
+        copy num_periods (inputs.num_periods) -> usize;
+        str_ref { objective, status }
+        copy f64 { objective_value, bound }
+        copy u64 { nodes }
+        arr1 f64 { flow, rehandle, work }
+        arr1_call f64 { placed, rehandled, content }
+        arr1 i64 { open_period }
+        call f64 { total_work, total_deviation, productivity }
     }
-
-    #[getter]
-    fn num_dumps(&self) -> usize {
-        self.inner.inputs.num_dumps
-    }
-
-    #[getter]
-    fn num_periods(&self) -> usize {
-        self.inner.inputs.num_periods
-    }
-
-    #[getter]
-    fn objective(&self) -> &'static str {
-        self.inner.objective.as_str()
-    }
-
-    #[getter]
-    fn objective_value(&self) -> f64 {
-        self.inner.objective_value
-    }
-
-    #[getter]
-    fn bound(&self) -> f64 {
-        self.inner.bound
-    }
-
-    #[getter]
-    fn status(&self) -> &'static str {
-        self.inner.status.as_str()
-    }
-
-    #[getter]
-    fn nodes(&self) -> u64 {
-        self.inner.nodes
-    }
-
-    #[getter]
-    fn flow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.flow.clone())
-    }
-
-    #[getter]
-    fn rehandle<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.rehandle.clone())
-    }
-
-    #[getter]
-    fn placed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.placed())
-    }
-
-    #[getter]
-    fn rehandled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.rehandled())
-    }
-
-    #[getter]
-    fn content<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.content())
-    }
-
-    #[getter]
-    fn open_period<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        frozen(py, self.inner.open_period.clone())
-    }
-
-    #[getter]
-    fn work<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.work.clone())
-    }
-
-    #[getter]
-    fn total_work(&self) -> f64 {
-        self.inner.total_work()
-    }
-
-    #[getter]
-    fn total_deviation(&self) -> f64 {
-        self.inner.total_deviation()
-    }
-
-    #[getter]
-    fn productivity(&self) -> f64 {
-        self.inner.productivity()
-    }
-
-    fn verify(&self) -> PyResult<f64> {
-        self.inner.verify().map_err(to_py)
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(data: &str) -> PyResult<Self> {
-        DumpSchedule::from_json(data)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        // JSON keeps NaN distances equal to themselves, which derived equality would not.
-        other.cast::<Self>().is_ok_and(
-            |o| matches!((o.get().inner.to_json(), self.inner.to_json()), (Ok(a), Ok(b)) if a == b),
-        )
-    }
-}
+    verify(verify);
+    std(inner, json);
+});
 
 #[pyfunction]
 #[pyo3(signature = (volume, capacity, distance, lifts, full_by, stockpile, rehandle_distance, objective, balance_weight, node_limit, max_memory_bytes, seed))]
@@ -157,18 +55,6 @@ fn _schedule_waste_dumps(
         }
     };
     let (ns, nt) = volume.as_array().dim();
-    let mut arcs = Vec::with_capacity(lifts.as_array().nrows());
-    for row in lifts.as_array().rows() {
-        match (u32::try_from(row[0]), u32::try_from(row[1])) {
-            (Ok(l), Ok(u)) => arcs.push((l, u)),
-            _ => {
-                return Err(invalid(format!(
-                    "lift arc ({}, {}) has a negative index",
-                    row[0], row[1]
-                )));
-            }
-        }
-    }
     let inputs = DumpInputs {
         num_sources: ns,
         num_dumps: capacity.as_array().len(),
@@ -176,7 +62,7 @@ fn _schedule_waste_dumps(
         volume: volume.as_array().iter().copied().collect(),
         capacity: capacity.as_array().to_vec(),
         distance: distance.as_array().iter().copied().collect(),
-        lifts: arcs,
+        lifts: read_arcs(&lifts, "lift", None)?,
         full_by: full_by.as_array().to_vec(),
         stockpile: stockpile.as_array().to_vec(),
         rehandle_distance: rehandle_distance
@@ -188,14 +74,7 @@ fn _schedule_waste_dumps(
         max_memory_bytes,
         seed,
     };
-    let inner = py
-        .detach(|| schedule_waste_dumps(inputs, objective, &settings))
-        .map_err(to_py)?;
-    Ok(PyDumpSchedule { inner })
+    wrap(py.detach(|| schedule_waste_dumps(inputs, objective, &settings)))
 }
 
-pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_class::<PyDumpSchedule>()?;
-    m.add_function(wrap_pyfunction!(_schedule_waste_dumps, m)?)?;
-    Ok(())
-}
+register_module!(classes: [PyDumpSchedule], fns: [_schedule_waste_dumps]);

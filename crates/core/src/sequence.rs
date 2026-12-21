@@ -6,12 +6,33 @@
 //! digs, again and again, the valuable unit whose remaining predecessor cone is worth most
 //! per period of capacity it uses.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 use mineplanning_core::rng::Xoshiro256PlusPlus;
 
 use crate::problem::{CAP_TOL, Problem, UNMINED};
+
+/// `f64` ordered by [`f64::total_cmp`] for priority queues and tuple keys.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TotalF64(pub f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+impl Eq for TotalF64 {}
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
 
 /// Units a cone order walks per unit of the slab, up to a constant factor.
 const CONE_WORK: u64 = 10;
@@ -34,34 +55,8 @@ pub(crate) struct Slab<'a> {
     nr: usize,
 }
 
-struct Entry {
-    score: f64,
-    unit: u32,
-    version: u32,
-}
-
-impl Ord for Entry {
-    fn cmp(&self, o: &Self) -> Ordering {
-        self.score
-            .total_cmp(&o.score)
-            .then(o.unit.cmp(&self.unit))
-            .then(self.version.cmp(&o.version))
-    }
-}
-
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp(o).is_eq()
-    }
-}
-
-impl Eq for Entry {}
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Entry(TotalF64, Reverse<u32>, u32);
 
 /// Scratch of the cone walks of one `cone_order` call.
 struct Cones<'s, 'a> {
@@ -233,6 +228,10 @@ impl<'a> Slab<'a> {
         let mut refresh_cost = c.work * targets.len() as u64 / sample.max(1) as u64;
         let stride = (4 * refresh_cost).div_ceil(budget.max(1)).max(1) as usize;
 
+        let push = |heap: &mut BinaryHeap<Entry>, version: &mut [u32], u: u32, score: f64| {
+            version[u as usize] += 1;
+            heap.push(Entry(TotalF64(score), Reverse(u), version[u as usize]));
+        };
         let mut phase = 0;
         let mut dug = 0.0;
         let mut refresh = !targets.is_empty();
@@ -246,18 +245,13 @@ impl<'a> Slab<'a> {
                     if !c.done[j as usize]
                         && let Some((score, _)) = c.eval(j, cap)
                     {
-                        version[j as usize] += 1;
-                        heap.push(Entry {
-                            score: score * jitter(j),
-                            unit: j,
-                            version: version[j as usize],
-                        });
+                        push(&mut heap, &mut version, j, score * jitter(j));
                     }
                 }
                 phase += 1;
                 refresh_cost = c.work - before;
             }
-            let Some(top) = heap.pop() else {
+            let Some(Entry(TotalF64(top_score), Reverse(top_unit), top_ver)) = heap.pop() else {
                 if targets.is_empty() || order.len() == n {
                     break;
                 }
@@ -270,22 +264,17 @@ impl<'a> Slab<'a> {
                 refresh = true;
                 continue;
             };
-            let j = top.unit as usize;
-            if c.done[j] || version[j] != top.version {
+            let j = top_unit as usize;
+            if c.done[j] || version[j] != top_ver {
                 continue;
             }
             // Scores go stale as cones are dug, so the best one is walked again.
-            let Some((score, periods)) = c.eval(top.unit, cap) else {
+            let Some((score, periods)) = c.eval(top_unit, cap) else {
                 continue;
             };
-            let score = score * jitter(top.unit);
-            if score < top.score && heap.peek().is_some_and(|next| next.score > score) {
-                version[j] += 1;
-                heap.push(Entry {
-                    score,
-                    unit: top.unit,
-                    version: version[j],
-                });
+            let score = score * jitter(top_unit);
+            if score < top_score && heap.peek().is_some_and(|next| next.0.0 > score) {
+                push(&mut heap, &mut version, top_unit, score);
                 continue;
             }
             let mut cone = std::mem::take(&mut c.cone);
@@ -310,12 +299,7 @@ impl<'a> Slab<'a> {
                 front.dedup();
                 for s in front {
                     if let Some((score, _)) = c.eval(s, cap) {
-                        version[s as usize] += 1;
-                        heap.push(Entry {
-                            score: score * jitter(s),
-                            unit: s,
-                            version: version[s as usize],
-                        });
+                        push(&mut heap, &mut version, s, score * jitter(s));
                     }
                 }
             }
@@ -450,6 +434,15 @@ impl<'a> Slab<'a> {
             .map(|a| p.row_violation(a / k, t0 + a % k, used[a]))
             .sum();
         (violation, npv)
+    }
+
+    /// Scatters a slab schedule back to global periods (`UNMINED` outside the slab).
+    pub fn scatter(&self, part: &[i32]) -> Vec<i32> {
+        let mut period = vec![UNMINED; self.p.n()];
+        for (&u, &t) in self.units.iter().zip(part) {
+            period[u as usize] = t;
+        }
+        period
     }
 }
 

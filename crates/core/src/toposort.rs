@@ -1,7 +1,7 @@
 //! Expected extraction times, TopoSort threshold rounding, and list scheduling
 //! (Chicoisne et al. 2012).
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use rayon::prelude::*;
@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::error::{Result, invalid};
 use crate::problem::{CAP_TOL, Problem, UNMINED};
 use crate::search::RESTARTS;
-use crate::sequence::{Slab, rank_of};
+use crate::sequence::{Slab, TotalF64, rank_of};
 
 /// Projects cumulative fractions onto `[0, 1]`, makes them non-decreasing in time, zeroes them
 /// before each unit's earliest period, and enforces `y_{i,t} <= y_{j,t-offset}` on every arc. The LP
@@ -68,6 +68,13 @@ pub fn reverse_topological(p: &Problem, tbar: &[f64]) -> Vec<u32> {
     order
 }
 
+/// Topological rank of every unit by ascending `(t_bar, depth, id)`.
+pub(crate) fn tbar_rank(p: &Problem, tbar: &[f64]) -> Vec<u32> {
+    let mut order = reverse_topological(p, tbar);
+    order.reverse();
+    rank_of(&order)
+}
+
 /// Earliest period with `y_{i,t} >= beta`, or unmined.
 pub fn threshold_round(p: &Problem, y: &[f64], beta: f64) -> Vec<i32> {
     let tt = p.t();
@@ -85,14 +92,13 @@ pub fn threshold_round(p: &Problem, y: &[f64], beta: f64) -> Vec<i32> {
 /// out of the schedule after the last) together with every dependent mined in the same
 /// period, so precedence holds throughout.
 pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
-    let tt = p.t();
-    let nr = p.rows.len();
+    let (tt, nr) = (p.t(), p.rows.len());
     let mut stamp = vec![0u32; p.n()];
     let mut mark = 0u32;
-    let mut stack = Vec::new();
-    let mut cone = Vec::new();
+    let (mut stack, mut cone) = (Vec::new(), Vec::new());
+    let mut used = vec![0.0; nr];
     for t in 0..tt {
-        let mut used = vec![0.0; nr];
+        used.fill(0.0);
         for (i, &pi) in period.iter().enumerate() {
             if pi == t as i32 {
                 for r in 0..nr {
@@ -100,21 +106,18 @@ pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
                 }
             }
         }
-        let over = |used: &[f64]| -> Vec<bool> {
-            (0..nr)
-                .map(|r| {
-                    let u = p.rows[r].upper[t];
-                    u.is_finite() && used[r] > u + crate::problem::CAP_TOL * u.max(1.0)
-                })
-                .collect()
+        let is_over = |used: &[f64], r: usize| {
+            let u = p.rows[r].upper[t];
+            u.is_finite() && used[r] > u + CAP_TOL * u.max(1.0)
         };
-        let mut violated = over(&used);
+        let to = if t + 1 < tt { t as i32 + 1 } else { UNMINED };
         for &i in reverse {
-            if !violated.iter().any(|&v| v) {
+            if !(0..nr).any(|r| is_over(&used, r)) {
                 break;
             }
             let i = i as usize;
-            if period[i] != t as i32 || !(0..nr).any(|r| violated[r] && p.rows[r].q[i] > 0.0) {
+            if period[i] != t as i32 || !(0..nr).any(|r| is_over(&used, r) && p.rows[r].q[i] > 0.0)
+            {
                 continue;
             }
             cone.clear();
@@ -131,14 +134,12 @@ pub fn repair_upper(p: &Problem, period: &mut [i32], reverse: &[u32]) {
                     }
                 }
             }
-            let to = if t + 1 < tt { t as i32 + 1 } else { UNMINED };
             for &u in &cone {
                 period[u] = to;
                 for r in 0..nr {
                     used[r] -= p.rows[r].q[u];
                 }
             }
-            violated = over(&used);
         }
     }
 }
@@ -226,9 +227,7 @@ pub fn cone_orders(
     noisy: usize,
     seed: u64,
 ) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
-    let mut order = reverse_topological(p, tbar);
-    order.reverse();
-    let rank = rank_of(&order);
+    let rank = tbar_rank(p, tbar);
     let slab = whole_slab(p, y);
     let units = |order: Vec<u32>| order.iter().map(|&u| slab.units[u as usize]).collect();
     let fixed = slab_orders(&slab, tbar, &rank);
@@ -258,13 +257,7 @@ fn list_schedules(p: &Problem, y: &[f64], tbar: &[f64], rank: &[u32]) -> Vec<Vec
         .par_iter()
         .flat_map(|order| fills.par_iter().map(move |&fill| (order, fill)))
         .filter_map(|(order, fill)| slab.schedule(order, fill))
-        .map(|part| {
-            let mut period = vec![UNMINED; p.n()];
-            for (&u, t) in slab.units.iter().zip(part) {
-                period[u as usize] = t;
-            }
-            period
-        })
+        .map(|part| slab.scatter(&part))
         .collect()
 }
 
@@ -433,30 +426,8 @@ impl TopoSortVariant {
 }
 
 /// Heap key, ascending by `(0, 1, unit)`.
-struct Key(f64, f64, u32);
-
-impl Ord for Key {
-    fn cmp(&self, o: &Self) -> Ordering {
-        self.0
-            .total_cmp(&o.0)
-            .then(self.1.total_cmp(&o.1))
-            .then(self.2.cmp(&o.2))
-    }
-}
-
-impl PartialOrd for Key {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp(o).is_eq()
-    }
-}
-
-impl Eq for Key {}
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Key(TotalF64, TotalF64, u32);
 
 /// Mining rank of the units in `mined` by the Ore First rule (same source, p. 487): from the
 /// bottom of the pit, the unit of least value that no remaining unit needs leaves, again and
@@ -471,7 +442,7 @@ pub fn ore_first_rank(p: &Problem, mined: &[bool]) -> Vec<u32> {
         .collect();
     let mut heap: BinaryHeap<Reverse<Key>> = (0..p.n())
         .filter(|&i| mined[i] && left[i] == 0)
-        .map(|i| Reverse(Key(p.value[i], 0.0, i as u32)))
+        .map(|i| Reverse(Key(TotalF64(p.value[i]), TotalF64(0.0), i as u32)))
         .collect();
     let mut rank = vec![0; p.n()];
     let mut next = mined.iter().filter(|&&m| m).count() as u32;
@@ -482,7 +453,7 @@ pub fn ore_first_rank(p: &Problem, mined: &[bool]) -> Vec<u32> {
             let j = j as usize;
             left[j] -= 1;
             if left[j] == 0 && mined[j] {
-                heap.push(Reverse(Key(p.value[j], 0.0, j as u32)));
+                heap.push(Reverse(Key(TotalF64(p.value[j]), TotalF64(0.0), j as u32)));
             }
         }
     }
@@ -597,7 +568,7 @@ impl LpShares {
             } else {
                 0.0 - p.value[i]
             };
-            Reverse(Key(weight[i], tie, i as u32))
+            Reverse(Key(TotalF64(weight[i]), TotalF64(tie), i as u32))
         };
         let mut pending: Vec<u32> = (0..n as u32)
             .map(|i| p.graph.predecessors(i).len() as u32)

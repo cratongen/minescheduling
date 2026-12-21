@@ -1,4 +1,4 @@
-"""Result containers: a protocol kind ``table`` and the open-pit schedule wrapper."""
+"""Result containers: a protocol kind ``table``, shared wrapper bases, and the open-pit schedule."""
 
 from __future__ import annotations
 
@@ -10,6 +10,61 @@ import numpy as np
 from minescheduling import _minescheduling as _ext
 from minescheduling._protocol import PROTOCOL, read_model
 from minescheduling.errors import InvalidInput
+
+
+class _RustWrapper:
+    """Base for Python wrappers around a Rust extension object stored in ``_inner``."""
+
+    __slots__ = ("_inner",)
+    _inner_type: type[Any]
+
+    def __init__(self, inner: Any) -> None:
+        if not isinstance(inner, self._inner_type):
+            raise InvalidInput(f"{type(self).__name__} wraps an internal {self._inner_type.__name__}")
+        self._inner = inner
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self).from_json, (self.to_json(),))
+
+    def __eq__(self, other: object) -> bool:
+        return type(self) is type(other) and self._inner == other._inner
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _TableView:
+    """Protocol kind ``table`` and Arrow/DataFrame exports through :meth:`table`."""
+
+    __slots__ = ()
+
+    def table(self) -> Table:
+        raise NotImplementedError
+
+    def __minetypes__(self) -> dict[str, Any]:
+        return self.table().__minetypes__()
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        return self.table().__arrow_c_stream__(requested_schema)
+
+    def to_pandas(self) -> Any:
+        return self.table().to_pandas()
+
+    def to_polars(self) -> Any:
+        return self.table().to_polars()
+
+    def to_pyarrow(self) -> Any:
+        return self.table().to_pyarrow()
+
+
+class _ForwardingTableView(_TableView, _RustWrapper):
+    """Wrapper that forwards public attributes straight to ``_inner``."""
+
+    __slots__ = ()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "_inner"), name)
 
 
 class Table:
@@ -92,7 +147,10 @@ class Table:
         return self.to_pyarrow().__arrow_c_stream__(requested_schema)
 
 
-class OpenPitScheduleResult:
+_OPENPIT_COLS = ("x", "y", "z", "tonnes", "value", "period", "destination", "expected_extraction_time")
+
+
+class OpenPitScheduleResult(_TableView, _RustWrapper):
     """A block or panel schedule, its LP relaxation bound, and per-block report columns.
 
     The object is protocol kind ``table`` with one row per block: ``x``, ``y``, ``z``,
@@ -100,12 +158,8 @@ class OpenPitScheduleResult:
     ``expected_extraction_time``, and the attribute columns.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._OpenPitSchedule) -> None:
-        if not isinstance(inner, _ext._OpenPitSchedule):
-            raise InvalidInput("OpenPitScheduleResult wraps a schedule from schedule_openpit_dbs")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._OpenPitSchedule
 
     @property
     def num_blocks(self) -> int:
@@ -218,34 +272,20 @@ class OpenPitScheduleResult:
     def seed(self) -> int:
         return self._inner.seed
 
-    def _columns(self) -> dict[str, np.ndarray]:
-        cols = {
-            "x": self.x,
-            "y": self.y,
-            "z": self.z,
-            "tonnes": self.tonnes,
-            "value": self.value,
-            "period": self.period,
-            "destination": self.destination,
-            "expected_extraction_time": self.expected_extraction_time,
-        }
-        for name in self.attribute_names:
-            cols.setdefault(name, self.attribute(name))
-        return cols
-
     @property
     def column_names(self) -> tuple[str, ...]:
-        return tuple(self._columns())
+        return tuple(dict.fromkeys((*_OPENPIT_COLS, *self.attribute_names)))
 
     def table(self) -> Table:
         """The per-block columns as a :class:`Table`."""
-        return Table(self._columns(), units={"x": "m", "y": "m", "z": "m", "tonnes": "t"})
+        cols = {k: getattr(self, k) for k in _OPENPIT_COLS}
+        for name in self.attribute_names:
+            cols.setdefault(name, self.attribute(name))
+        return Table(cols, units={"x": "m", "y": "m", "z": "m", "tonnes": "t"})
 
     def period_table(self) -> Table:
         """Per-period tonnes and metal by destination, cash flow, and discounted cash flow."""
-        cols: dict[str, Any] = {"period": np.array(self.horizon.labels)}
-        cols.update(self._inner.summary())
-        return Table(cols)
+        return Table({"period": np.array(self.horizon.labels), **self._inner.summary()})
 
     def verify_balance(self) -> float:
         """Check mass and metal balance across periods and destinations; returns the worst relative error.
@@ -257,12 +297,6 @@ class OpenPitScheduleResult:
             1e-9 relative.
         """
         return self._inner.verify_balance()
-
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
@@ -291,17 +325,15 @@ class OpenPitScheduleResult:
         m = read_model(base)
         if m.n != self.num_blocks:
             raise InvalidInput(f"base has {m.n} blocks; the schedule has {self.num_blocks}")
-        out = dict(m.raw)
-        out.setdefault("protocol", PROTOCOL)
-        out["kind"] = "block_model"
-        out.setdefault("layout", "regular" if m.index is None else "masked")
+        out = {
+            **m.raw,
+            "protocol": m.raw.get("protocol", PROTOCOL),
+            "kind": "block_model",
+            "layout": m.raw.get("layout", "regular" if m.index is None else "masked"),
+        }
         cols = dict(m.columns)
-        for name, values in (
-            ("period", self.period),
-            ("destination", self.destination),
-            ("expected_extraction_time", self.expected_extraction_time),
-        ):
-            arr = np.array(values)
+        for name in ("period", "destination", "expected_extraction_time"):
+            arr = np.array(getattr(self, name))
             cols[name] = arr.reshape(m.shape) if m.shape is not None else arr
         out["columns"] = cols
         return out
@@ -312,14 +344,6 @@ class OpenPitScheduleResult:
     @staticmethod
     def from_json(data: str) -> OpenPitScheduleResult:
         return OpenPitScheduleResult(_ext._OpenPitSchedule.from_json(data))
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (OpenPitScheduleResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, OpenPitScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         mined = int(np.count_nonzero(self.period >= 0))

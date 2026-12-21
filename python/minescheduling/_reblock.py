@@ -9,14 +9,23 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import OpenPitScheduleResult
-from minescheduling._openpit import _check_inputs, _optional_count
-from minescheduling._protocol import floats, needed_attributes, read_blocks
+from minescheduling._containers import OpenPitScheduleResult, _RustWrapper
+from minescheduling._openpit import _check_inputs
+from minescheduling._protocol import needed_attributes, read_blocks
 from minescheduling._stochastic import StochasticScheduleResult
+from minescheduling._validate import (
+    as_arcs,
+    as_floats,
+    as_ints,
+    as_mask,
+    check_instance,
+    check_list,
+    check_opt_int,
+)
 from minescheduling.errors import InvalidInput
 
 
-class ReblockedUnits:
+class ReblockedUnits(_RustWrapper):
     """Scheduling units summed from the SMUs of a pit.
 
     :func:`reblock_smus` returns it. N SMUs, U units, D destinations. A unit is one cell of the
@@ -26,12 +35,8 @@ class ReblockedUnits:
     ``ix + nx * (iy + ny * iz)``.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._ReblockedUnits) -> None:
-        if not isinstance(inner, _ext._ReblockedUnits):
-            raise InvalidInput("ReblockedUnits wraps the units from reblock_smus")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._ReblockedUnits
 
     @property
     def num_smus(self) -> int:
@@ -132,8 +137,9 @@ class ReblockedUnits:
     def attribute(self, name: str) -> np.ndarray:
         """Tonnes-weighted mean of an attribute over the SMUs of each unit, shape (U,)."""
         t = self.tonnes
-        mass = self._inner.destination_metal(name).sum(axis=1)
-        return np.divide(mass, t, out=np.zeros_like(t), where=t > 0)
+        return np.divide(
+            self._inner.destination_metal(name).sum(axis=1), t, out=np.zeros_like(t), where=t > 0
+        )
 
     def unit_model(self) -> dict[str, Any]:
         """The unit lattice as a block model mapping, to build slope precedence on.
@@ -158,7 +164,7 @@ class ReblockedUnits:
 
         An arc through a cell without a unit carries on to the units that cell needs.
         """
-        return self._inner.unit_arcs(_lattice_arcs(precedence_arcs))
+        return self._inner.unit_arcs(as_arcs(precedence_arcs))
 
     def to_smus(self, per_unit: Any) -> np.ndarray:
         """Give each SMU the value of its unit: ``per_unit[smu_unit]`` along the first axis."""
@@ -185,28 +191,19 @@ class ReblockedUnits:
     def from_json(data: str) -> ReblockedUnits:
         return ReblockedUnits(_ext._ReblockedUnits.from_json(data))
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, ReblockedUnits) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         fx, fy, fz = self.factor
         return f"ReblockedUnits({self.num_smus} SMUs, {self.num_units} units of {fx} x {fy} x {fz})"
 
 
-class UnitRealizations:
+class UnitRealizations(_RustWrapper):
     """Unit sums of the routed SMUs in each realization.
 
     :func:`aggregate_smu_realizations` returns it. U units, S realizations, D destinations.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._UnitRealizations) -> None:
-        if not isinstance(inner, _ext._UnitRealizations):
-            raise InvalidInput("UnitRealizations wraps the sums from aggregate_smu_realizations")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._UnitRealizations
 
     @property
     def num_units(self) -> int:
@@ -259,11 +256,6 @@ class UnitRealizations:
     def from_json(data: str) -> UnitRealizations:
         return UnitRealizations(_ext._UnitRealizations.from_json(data))
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, UnitRealizations) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         return (
             f"UnitRealizations({self.num_units} units, {self.num_scenarios} realizations, "
@@ -271,21 +263,8 @@ class UnitRealizations:
         )
 
 
-def _lattice_arcs(arcs: Any) -> np.ndarray:
-    arr = np.asarray(arcs)
-    if arr.size == 0:
-        return np.zeros((0, 2), dtype=np.int64)
-    if arr.ndim != 2 or arr.shape[1] != 2 or arr.dtype.kind not in "iu":
-        raise InvalidInput(
-            f"precedence_arcs must be an integer array of shape (E, 2); got {arr.shape} {arr.dtype}"
-        )
-    return np.ascontiguousarray(arr, dtype=np.int64)
-
-
 def _units(units: Any) -> _ext._ReblockedUnits:
-    if not isinstance(units, ReblockedUnits):
-        raise InvalidInput(f"units must be the ReblockedUnits of reblock_smus; got {type(units).__name__}")
-    return units._inner
+    return check_instance(units, ReblockedUnits, "units", label="the ReblockedUnits of reblock_smus")._inner
 
 
 def reblock_smus(
@@ -364,38 +343,26 @@ def reblock_smus(
     >>> bool(np.isclose(units.tonnes.sum(), units.smu_tonnes.sum()))
     True
     """
-    for d in destinations:
-        if not isinstance(d, _ext.DestinationRule):
-            raise InvalidInput(f"destinations must hold DestinationRule objects; got {type(d).__name__}")
+    dests = check_list(destinations, _ext.DestinationRule, "destinations")
     blocks = read_blocks(
         block_model=block_model,
         density_column=density_column,
         coords=None,
         tonnes=tonnes,
         attributes=attributes,
-        needed=needed_attributes(destinations, ()),
+        needed=needed_attributes(dests),
     )
     m = blocks.model
     if m is None:
         raise InvalidInput("reblock_smus needs the SMU block model")
     keep = blocks.tonnes > 0
     if in_pit is not None:
-        mask = np.asarray(in_pit)
-        if m.shape is not None and mask.shape == m.shape:
-            mask = mask.reshape(-1)
-        if mask.dtype.kind != "b" or mask.shape != (m.n,):
-            raise InvalidInput(
-                f"in_pit must be a boolean array over the {m.n} rows of the model; got {mask.shape} {mask.dtype}"
-            )
-        keep &= mask
-    vals = None
-    if values is not None:
-        vals = floats(values, "values")
-        if vals.shape != (m.n, len(destinations)):
-            raise InvalidInput(
-                f"values has shape {vals.shape}; expected ({m.n}, {len(destinations)}), one column per destination"
-            )
-        vals = np.ascontiguousarray(vals[keep])
+        keep &= as_mask(in_pit, "in_pit", (m.n,), reshape_from=m.shape)
+    vals = (
+        None
+        if values is None
+        else np.ascontiguousarray(as_floats(values, "values", shape=(m.n, len(dests)))[keep])
+    )
     try:
         fx, fy, fz = (int(f) for f in factor)
     except (TypeError, ValueError) as err:
@@ -403,18 +370,19 @@ def reblock_smus(
     if (fx, fy, fz) != tuple(factor):
         raise InvalidInput(f"factor must be three whole numbers; got {factor!r}")
     cell = np.arange(m.n, dtype=np.int64) if m.index is None else m.index.astype(np.int64)
-    inner = _ext._reblock_smus(
-        tuple(m.origin.tolist()),
-        tuple(m.size.tolist()),
-        m.count,
-        np.ascontiguousarray(cell[keep]),
-        np.ascontiguousarray(blocks.tonnes[keep]),
-        {name: np.ascontiguousarray(col[keep]) for name, col in blocks.attributes.items()},
-        vals,
-        (fx, fy, fz),
-        list(destinations),
+    return ReblockedUnits(
+        _ext._reblock_smus(
+            tuple(m.origin.tolist()),
+            tuple(m.size.tolist()),
+            m.count,
+            np.ascontiguousarray(cell[keep]),
+            np.ascontiguousarray(blocks.tonnes[keep]),
+            {name: np.ascontiguousarray(col[keep]) for name, col in blocks.attributes.items()},
+            vals,
+            (fx, fy, fz),
+            dests,
+        )
     )
-    return ReblockedUnits(inner)
 
 
 def schedule_reblocked_units(
@@ -503,23 +471,24 @@ def schedule_reblocked_units(
     >>> res.npv <= res.lp_upper_bound + 1e-6
     True
     """
-    _check_inputs(horizon, (), capacities)
-    inner = _ext._schedule_reblocked_units(
-        _units(units),
-        _lattice_arcs(precedence_arcs),
-        horizon,
-        list(capacities),
-        _optional_count(sinking_rate_benches_per_period, "sinking_rate_benches_per_period"),
-        float(bz_rel_tol),
-        int(bz_max_iters),
-        [float(a) for a in alpha_points],
-        int(window_periods),
-        int(max_window_free_vars),
-        int(exact_threshold_block_periods),
-        _optional_count(max_memory_bytes, "max_memory_bytes"),
-        int(seed),
+    _, caps = _check_inputs(horizon, (), capacities)
+    return OpenPitScheduleResult(
+        _ext._schedule_reblocked_units(
+            _units(units),
+            as_arcs(precedence_arcs),
+            horizon,
+            caps,
+            check_opt_int(sinking_rate_benches_per_period, "sinking_rate_benches_per_period"),
+            float(bz_rel_tol),
+            int(bz_max_iters),
+            [float(a) for a in alpha_points],
+            int(window_periods),
+            int(max_window_free_vars),
+            int(exact_threshold_block_periods),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+        )
     )
-    return OpenPitScheduleResult(inner)
 
 
 def aggregate_smu_realizations(
@@ -592,15 +561,13 @@ def aggregate_smu_realizations(
         for k, chunk in enumerate(chunks):
             if not isinstance(chunk, Sequence) or len(chunk) not in (2, 3):
                 raise InvalidInput(f"chunk {k} must be (smu, attributes) or (smu, attributes, values)")
-            smu = np.asarray(chunk[0])
-            if smu.ndim != 1 or (smu.size and smu.dtype.kind not in "iu"):
-                raise InvalidInput(f"chunk {k}: smu must be a 1D integer array; got {smu.shape} {smu.dtype}")
+            smu = as_ints(chunk[0], f"chunk {k}: smu")
             if not isinstance(chunk[1], Mapping):
                 raise InvalidInput(f"chunk {k}: attributes must map names to (K, S) arrays")
-            cols = {str(name): floats(a, f"chunk {k} attribute {name!r}") for name, a in chunk[1].items()}
-            vals = None
-            if len(chunk) == 3 and chunk[2] is not None:
-                vals = floats(chunk[2], f"chunk {k} values")
+            cols = {str(name): as_floats(a, f"chunk {k} attribute {name!r}") for name, a in chunk[1].items()}
+            vals = (
+                as_floats(chunk[2], f"chunk {k} values") if len(chunk) == 3 and chunk[2] is not None else None
+            )
             if k == 0:
                 names = list(cols)
                 if cols and next(iter(cols.values())).ndim == 2:
@@ -620,7 +587,7 @@ def aggregate_smu_realizations(
                 raise InvalidInput(
                     f"chunk {k} values have shape {vals.shape}; expected ({smu.size}, {num_scenarios}, D)"
                 )
-            yield np.ascontiguousarray(smu, dtype=np.int64), list(cols.values()), vals
+            yield smu, list(cols.values()), vals
 
     # The first chunk names the attributes and the number of realizations.
     stream = iter(rows())
@@ -633,7 +600,7 @@ def aggregate_smu_realizations(
             itertools.chain([head], stream),
             names,
             int(num_scenarios),
-            _optional_count(max_memory_bytes, "max_memory_bytes"),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
         )
     )
 
@@ -729,40 +696,38 @@ def schedule_reblocked_stochastic(
     >>> units.to_smus(res.period).shape
     (32,)
     """
-    if not isinstance(unit_realizations, UnitRealizations):
-        raise InvalidInput(
-            "unit_realizations must be the UnitRealizations of aggregate_smu_realizations; "
-            f"got {type(unit_realizations).__name__}"
-        )
-    if not isinstance(horizon, _ext.Horizon):
-        raise InvalidInput(f"horizon must be a Horizon; got {type(horizon).__name__}")
-    for r in target_rows:
-        if not isinstance(r, _ext.TargetDeviationRow):
-            raise InvalidInput(f"target_rows must hold TargetDeviationRow objects; got {type(r).__name__}")
-    probs = None
-    if scenario_probabilities is not None:
-        probs = floats(scenario_probabilities, "scenario_probabilities")
-        if probs.shape != (unit_realizations.num_scenarios,):
-            raise InvalidInput(
-                f"scenario_probabilities has shape {probs.shape}; expected ({unit_realizations.num_scenarios},)"
-            )
-        probs = probs.tolist()
-    inner = _ext._schedule_reblocked_stochastic(
-        _units(units),
-        unit_realizations._inner,
-        _lattice_arcs(precedence_arcs),
-        horizon,
-        list(target_rows),
-        probs,
-        period_cvar,
-        int(chunk_blocks),
-        float(bz_rel_tol),
-        int(bz_max_iters),
-        [float(a) for a in alpha_points],
-        int(exact_threshold_unit_periods),
-        int(node_limit),
-        int(perturbations),
-        _optional_count(max_memory_bytes, "max_memory_bytes"),
-        int(seed),
+    check_instance(
+        unit_realizations,
+        UnitRealizations,
+        "unit_realizations",
+        label="the UnitRealizations of aggregate_smu_realizations",
     )
-    return StochasticScheduleResult(inner)
+    check_instance(horizon, _ext.Horizon, "horizon")
+    rows = check_list(target_rows, _ext.TargetDeviationRow, "target_rows")
+    probs = (
+        None
+        if scenario_probabilities is None
+        else as_floats(
+            scenario_probabilities, "scenario_probabilities", shape=(unit_realizations.num_scenarios,)
+        ).tolist()
+    )
+    return StochasticScheduleResult(
+        _ext._schedule_reblocked_stochastic(
+            _units(units),
+            unit_realizations._inner,
+            as_arcs(precedence_arcs),
+            horizon,
+            rows,
+            probs,
+            period_cvar,
+            int(chunk_blocks),
+            float(bz_rel_tol),
+            int(bz_max_iters),
+            [float(a) for a in alpha_points],
+            int(exact_threshold_unit_periods),
+            int(node_limit),
+            int(perturbations),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+        )
+    )

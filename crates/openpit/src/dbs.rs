@@ -5,10 +5,11 @@ use minescheduling_core::balance::{
     PeriodSummary, summarize_periods, verify_mass_and_metal_balance,
 };
 use minescheduling_core::economics::{CapacityTarget, check_blocks, check_destinations};
+use minescheduling_core::error::{check_len, invalid};
 use minescheduling_core::{
     BlockEconomics, CapacityLimit, DestinationRule, Horizon, PrecedenceGraph, Problem, Result,
     SchedulingError, SideRow, UNMINED, UnitSchedule, UnitSettings, capacity_rows, evaluate_blocks,
-    schedule_units,
+    impl_json, schedule_units,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,31 +99,24 @@ impl OpenPitSchedule {
         )
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| SchedulingError::InvalidInput(format!("schedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self = serde_json::from_str(text)
-            .map_err(|e| SchedulingError::InvalidInput(format!("schedule from_json: {e}")))?;
-        let (n, t) = (s.num_blocks(), s.num_periods());
+    fn check_json(&self) -> Result<()> {
+        let (n, t) = (self.num_blocks(), self.num_periods());
         let lens = [
-            s.coords.len(),
-            s.value.len(),
-            s.period.len(),
-            s.destination.len(),
-            s.expected_extraction_time.len(),
+            self.coords.len(),
+            self.value.len(),
+            self.period.len(),
+            self.destination.len(),
+            self.expected_extraction_time.len(),
         ];
-        if lens.iter().any(|&l| l != n) || s.lp_fractions.len() != n * t {
-            return Err(SchedulingError::InvalidInput(
-                "schedule from_json: array lengths disagree".into(),
-            ));
+        if lens.iter().any(|&l| l != n) || self.lp_fractions.len() != n * t {
+            return Err(invalid("schedule from_json: array lengths disagree"));
         }
-        s.verify_balance()?;
-        Ok(s)
+        self.verify_balance()?;
+        Ok(())
     }
 }
+
+impl_json!(OpenPitSchedule, "schedule", OpenPitSchedule::check_json);
 
 /// Validated inputs shared by block and panel scheduling.
 pub(crate) struct Prepared {
@@ -140,14 +134,9 @@ pub(crate) fn prepare(
     caps: &[CapacityLimit],
 ) -> Result<Prepared> {
     let n = blocks.tonnes.len();
-    if blocks.coords.len() != n {
-        return Err(SchedulingError::InvalidInput(format!(
-            "coords has {} rows; tonnes has {n}",
-            blocks.coords.len()
-        )));
-    }
+    check_len(blocks.coords.len(), n, "coords")?;
     if n > u32::MAX as usize {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "{n} blocks exceed the u32 node ids of a precedence graph"
         )));
     }
@@ -156,9 +145,7 @@ pub(crate) fn prepare(
         .iter()
         .position(|c| c.iter().any(|v| !v.is_finite()))
     {
-        return Err(SchedulingError::InvalidInput(format!(
-            "coords[{i}] is not finite"
-        )));
+        return Err(invalid(format!("coords[{i}] is not finite")));
     }
     check_destinations(dests)?;
     let mut needed: Vec<String> = dests
@@ -202,11 +189,98 @@ pub(crate) fn bench_ranks(coords: &[[f64; 3]]) -> Vec<i64> {
 pub(crate) fn earliest_from_bench(bench: &[i64], rate: Option<u32>) -> Result<Vec<usize>> {
     match rate {
         None => Ok(vec![0; bench.len()]),
-        Some(0) => Err(SchedulingError::InvalidInput(
-            "sinking_rate_benches_per_period must be at least 1".into(),
+        Some(0) => Err(invalid(
+            "sinking_rate_benches_per_period must be at least 1",
         )),
         Some(k) => Ok(bench.iter().map(|&b| b as usize / k as usize).collect()),
     }
+}
+
+pub(crate) fn inherited_settings(sched: &OpenPitSchedule) -> DbsSettings {
+    DbsSettings {
+        engine: UnitSettings {
+            max_memory_bytes: sched.max_memory_bytes,
+            seed: sched.seed,
+            ..UnitSettings::default()
+        },
+        sinking_rate_benches_per_period: sched.sinking_rate_benches_per_period,
+    }
+}
+
+/// `None` for an infeasible schedule, the error for anything else.
+pub(crate) fn feasible_only<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(SchedulingError::InfeasibleSchedule { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Aggregates block-level side rows onto units (`unit_of[i] == u32::MAX` is skipped).
+pub(crate) fn aggregate_rows(rows: &[SideRow], unit_of: &[u32], nu: usize) -> Vec<SideRow> {
+    rows.iter()
+        .map(|row| {
+            let mut q = vec![0.0; nu];
+            for (i, &u) in unit_of.iter().enumerate() {
+                if u != u32::MAX {
+                    q[u as usize] += row.q[i];
+                }
+            }
+            SideRow {
+                name: row.name.clone(),
+                q,
+                upper: row.upper.clone(),
+                lower: row.lower.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Expands a unit-level schedule back to blocks (`unit_of[i] == u32::MAX` stays unmined).
+pub(crate) fn expand_schedule(
+    unit: &UnitSchedule,
+    unit_of: &[u32],
+    tt: usize,
+) -> (Vec<i32>, Vec<f64>, Vec<f64>) {
+    let n = unit_of.len();
+    let mut period = vec![UNMINED; n];
+    let mut lp = vec![0.0; n * tt];
+    let mut tbar = vec![tt as f64 + 1.0; n];
+    for (i, &u) in unit_of.iter().enumerate() {
+        if u != u32::MAX {
+            let u = u as usize;
+            period[i] = unit.period[u];
+            lp[i * tt..(i + 1) * tt].copy_from_slice(&unit.y_lp[u * tt..(u + 1) * tt]);
+            tbar[i] = unit.tbar[u];
+        }
+    }
+    (period, lp, tbar)
+}
+
+/// Builds a unit-level `Problem`, restricts to the ultimate pit, and schedules it.
+pub(crate) fn solve_unit_problem(
+    graph: PrecedenceGraph,
+    value: Vec<f64>,
+    horizon: &Horizon,
+    rows: Vec<SideRow>,
+    bench: Vec<i64>,
+    extraction: Option<Vec<bool>>,
+    settings: &DbsSettings,
+) -> Result<UnitSchedule> {
+    let earliest = earliest_from_bench(&bench, settings.sinking_rate_benches_per_period)?;
+    let mut problem = Problem::new(
+        graph,
+        value,
+        horizon.economic_df.clone(),
+        rows,
+        earliest,
+        bench,
+    )?
+    .restrict_to_ultimate_pit()?;
+    if let Some(flags) = extraction {
+        problem = problem.with_extraction_rows(flags)?;
+    }
+    schedule_units(&problem, &settings.engine)
 }
 
 /// Builds the result from per-block periods and LP fractions, and runs the balance check.
@@ -284,18 +358,15 @@ pub fn schedule_openpit_dbs(
     settings: &DbsSettings,
 ) -> Result<OpenPitSchedule> {
     let prep = prepare(&mut blocks, arcs, horizon, dests, caps)?;
-    let earliest = earliest_from_bench(&prep.bench, settings.sinking_rate_benches_per_period)?;
-    let problem = Problem::new(
+    let unit = solve_unit_problem(
         prep.graph,
         prep.econ.value.clone(),
-        horizon.economic_df.clone(),
+        horizon,
         prep.rows,
-        earliest,
         prep.bench,
-    )?
-    .restrict_to_ultimate_pit()?
-    .with_extraction_rows(extraction_rows(caps))?;
-    let unit = schedule_units(&problem, &settings.engine)?;
+        Some(extraction_rows(caps)),
+        settings,
+    )?;
     assemble(
         blocks,
         horizon,

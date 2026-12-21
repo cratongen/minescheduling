@@ -8,47 +8,41 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
-from minescheduling._protocol import floats, protocol_dict
+from minescheduling._containers import Table, _RustWrapper, _TableView
+from minescheduling._protocol import attribute_source, table_columns
+from minescheduling._validate import (
+    as_arcs,
+    as_floats,
+    as_ints,
+    check_instance,
+    check_int,
+    check_list,
+    check_opt_int,
+)
 from minescheduling.errors import InvalidInput, MissingColumn
 
 KIND_NAMES = ("decline", "access", "drive", "stope", "backfill")
 _DEV_CODES = {"decline": 0, "access": 1, "level_access": 1, "drive": 2, "ore_drive": 2}
-_NO_ARCS = np.zeros((0, 2), dtype=np.int64)
-
-
-def _int_array(value: Any, what: str) -> np.ndarray:
-    arr = np.asarray(value)
-    if arr.ndim != 1:
-        raise InvalidInput(f"{what} must be 1D; got shape {arr.shape}")
-    if arr.size and arr.dtype.kind not in "iu":
-        raise InvalidInput(f"{what} must be integers; got dtype {arr.dtype}")
-    return np.ascontiguousarray(arr, dtype=np.int64)
-
-
-def _float_array(value: Any, what: str) -> np.ndarray:
-    arr = floats(value, what)
-    if arr.ndim != 1:
-        raise InvalidInput(f"{what} must be 1D; got shape {arr.shape}")
-    return arr
-
-
-def _pairs(value: Any, what: str) -> np.ndarray:
-    if value is None:
-        return _NO_ARCS
-    arr = np.asarray(value)
-    if arr.size == 0:
-        return _NO_ARCS
-    if arr.ndim != 2 or arr.shape[1] != 2 or arr.dtype.kind not in "iu":
-        raise InvalidInput(f"{what} must be an integer array of shape (E, 2); got {arr.shape} {arr.dtype}")
-    return np.ascontiguousarray(arr, dtype=np.int64)
+_ACTIVITY_COLS = (
+    "activity_id",
+    "external_id",
+    "activity_kind",
+    "level",
+    "quantity",
+    "net_value",
+    "is_primary_stope",
+    "start_period",
+    "finish_period",
+    "early_start",
+    "late_start",
+    "total_float",
+)
 
 
 def _progression(value: Any) -> list[str]:
     """``level_progression`` as a list: one mine-wide string, or one string per vertical pair."""
-    items = [value] if isinstance(value, str) else value
     try:
-        items = list(items)
+        items = [value] if isinstance(value, str) else list(value)
     except TypeError:
         items = None
     if items is None or not all(isinstance(v, str) for v in items):
@@ -58,21 +52,8 @@ def _progression(value: Any) -> list[str]:
     return items
 
 
-def _table_columns(obj: Any, what: str, kinds: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Columns and the protocol dict of a protocol object of one of ``kinds``."""
-    d = protocol_dict(obj)
-    if d is None:
-        raise InvalidInput(f"{what} must carry __minetypes__ (kind {' or '.join(map(repr, kinds))})")
-    if d.get("kind") not in kinds:
-        raise InvalidInput(f"{what} has kind {d.get('kind')!r}; expected {' or '.join(map(repr, kinds))}")
-    return dict(d.get("columns") or {}), d
-
-
 def _pick(cols: Mapping[str, Any], names: Sequence[str]) -> Any:
-    for n in names:
-        if n in cols:
-            return cols[n]
-    return None
+    return next((cols[n] for n in names if n in cols), None)
 
 
 def _dev_kind_codes(values: Any, categories: Mapping[str, Any] | None) -> np.ndarray:
@@ -83,7 +64,7 @@ def _dev_kind_codes(values: Any, categories: Mapping[str, Any] | None) -> np.nda
         cat = list(categories["kind"]["names"])
         names = [cat[int(c)] if 0 <= int(c) < len(cat) else "" for c in arr]
     else:
-        return _int_array(arr, "dev_kind")
+        return as_ints(arr, "dev_kind")
     unknown = sorted({n for n in names if n not in _DEV_CODES})
     if unknown:
         raise InvalidInput(f"dev kind names {unknown} are not decline, access, or drive")
@@ -105,15 +86,59 @@ def _polyline_lengths(d: Mapping[str, Any]) -> np.ndarray:
 
 
 def _cure_periods(horizon: _ext.Horizon, days: Any) -> np.ndarray:
-    days = _float_array(days, "stope_cure_lag_days")
-    if np.any(~np.isfinite(days)) or np.any(days < 0):
-        raise InvalidInput("stope_cure_lag_days must be finite and >= 0")
+    arr = as_floats(days, "stope_cure_lag_days", ndim=1, finite=True, non_neg=True)
     # The shortest period converts days conservatively: the lag never undercounts the cure.
-    shortest = 365.25 * min(horizon.period_years)
-    return np.ceil(days / shortest - 1e-9).clip(min=0).astype(np.int64)
+    return np.ceil(arr / (365.25 * min(horizon.period_years)) - 1e-9).clip(min=0).astype(np.int64)
 
 
-class UndergroundActivityScheduleResult:
+def _load_stope_extras(
+    horizon: _ext.Horizon,
+    scols: Mapping[str, Any],
+    m: int,
+    stope_id: Any,
+    cure_periods: Any,
+    cure_days: Any,
+    primary_flags: Any,
+    stope_attributes: Any,
+    *,
+    fallback_exclude: set[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
+    s_id = as_ints(stope_id if stope_id is not None else scols.get("stope_id", np.arange(m)), "stope_id")
+    if cure_periods is not None and cure_days is not None:
+        raise InvalidInput("pass stope_cure_lag_periods or stope_cure_lag_days, not both")
+    if cure_periods is None and cure_days is None:
+        cure_periods = scols.get("cure_lag_periods")
+        if cure_periods is None and "cure_lag_days" in scols:
+            cure_days = scols["cure_lag_days"]
+    if cure_days is not None:
+        cure = _cure_periods(horizon, cure_days)
+    elif cure_periods is not None:
+        cure = as_ints(cure_periods, "stope_cure_lag_periods")
+    else:
+        cure = np.zeros(m, dtype=np.int64)
+    if primary_flags is None and "is_primary" in scols:
+        primary_flags = scols["is_primary"]
+    if primary_flags is not None:
+        primary_flags = np.ascontiguousarray(np.asarray(primary_flags, dtype=bool))
+        if primary_flags.ndim != 1:
+            raise InvalidInput("primary_flags must be 1D")
+    if stope_attributes is None:
+        src = (
+            {
+                k: v
+                for k, v in scols.items()
+                if k not in fallback_exclude and np.asarray(v).dtype.kind in "iuf"
+            }
+            if fallback_exclude is not None
+            else {}
+        )
+    else:
+        src = attribute_source(stope_attributes, what="stope_attributes")
+    attrs = {str(k): as_floats(v, f"stope attribute {k!r}", ndim=1) for k, v in src.items()}
+    return s_id, cure, primary_flags, attrs
+
+
+class UndergroundActivityScheduleResult(_TableView, _RustWrapper):
     """An underground activity schedule, its LP bound, and the critical-path times.
 
     The object is protocol kind ``table`` with one row per activity: ``activity_id``,
@@ -125,14 +150,8 @@ class UndergroundActivityScheduleResult:
     ``m``, and ``D + M + m`` its backfill.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._UndergroundSchedule) -> None:
-        if not isinstance(inner, _ext._UndergroundSchedule):
-            raise InvalidInput(
-                "UndergroundActivityScheduleResult wraps a schedule from schedule_underground_activities"
-            )
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._UndergroundSchedule
 
     @property
     def num_activities(self) -> int:
@@ -241,8 +260,8 @@ class UndergroundActivityScheduleResult:
     @property
     def stope_is_primary(self) -> np.ndarray:
         """Primary flag of each stope, shape (M,)."""
-        d, m = self.num_dev, self.num_stopes
-        return self.is_primary_stope[d : d + m]
+        d = self.num_dev
+        return self.is_primary_stope[d : d + self.num_stopes]
 
     @property
     def attribute_names(self) -> list[str]:
@@ -281,35 +300,20 @@ class UndergroundActivityScheduleResult:
     def seed(self) -> int:
         return self._inner.seed
 
-    def _columns(self) -> dict[str, np.ndarray]:
-        return {
-            "activity_id": self.activity_id,
-            "external_id": self.external_id,
-            "activity_kind": self.activity_kind,
-            "level": self.level,
-            "quantity": self.quantity,
-            "net_value": self.net_value,
-            "is_primary_stope": self.is_primary_stope,
-            "start_period": self.start_period,
-            "finish_period": self.finish_period,
-            "early_start": self.early_start,
-            "late_start": self.late_start,
-            "total_float": self.total_float,
-        }
-
     @property
     def column_names(self) -> tuple[str, ...]:
-        return tuple(self._columns())
+        return _ACTIVITY_COLS
 
     def table(self) -> Table:
         """The per-activity columns as a :class:`Table`."""
-        return Table(self._columns())
+        return Table({k: getattr(self, k) for k in _ACTIVITY_COLS})
 
     def period_table(self) -> Table:
         """Per-period development metres, hoisted tonnes, metal, backfill, active stopes, and cash flow."""
-        cols: dict[str, Any] = {"period": np.array(self.horizon.labels)}
-        cols.update(self._inner.summary())
-        return Table(cols, units={"development_metres": "m", "hoisting_tonnes": "t", "backfill_m3": "m3"})
+        return Table(
+            {"period": np.array(self.horizon.labels), **self._inner.summary()},
+            units={"development_metres": "m", "hoisting_tonnes": "t", "backfill_m3": "m3"},
+        )
 
     def verify(self) -> float:
         """Recheck precedence, lags, rates, capacities, backfill, and NPV; return the worst balance error.
@@ -326,12 +330,6 @@ class UndergroundActivityScheduleResult:
         """
         return self._inner.verify()
 
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
-
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
 
@@ -347,14 +345,6 @@ class UndergroundActivityScheduleResult:
     @staticmethod
     def from_json(data: str) -> UndergroundActivityScheduleResult:
         return UndergroundActivityScheduleResult(_ext._UndergroundSchedule.from_json(data))
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (UndergroundActivityScheduleResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, UndergroundActivityScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         done = int(np.count_nonzero(self.finish_period >= 0))
@@ -403,10 +393,11 @@ def colour_primary_secondary_stopes(
     >>> ms.colour_primary_secondary_stopes(4, [[0, 1], [1, 2], [2, 3]]).tolist()
     [True, False, True, False]
     """
-    if isinstance(num_stopes, bool) or not isinstance(num_stopes, (int, np.integer)) or num_stopes < 0:
-        raise InvalidInput(f"num_stopes must be a non-negative integer; got {num_stopes!r}")
-    order = None if strike_order is None else _float_array(strike_order, "strike_order")
-    return _ext._colour_primary_secondary_stopes(int(num_stopes), _pairs(shared_faces, "shared_faces"), order)
+    return _ext._colour_primary_secondary_stopes(
+        check_int(num_stopes, "num_stopes"),
+        as_arcs(shared_faces, "shared_faces"),
+        None if strike_order is None else as_floats(strike_order, "strike_order", ndim=1),
+    )
 
 
 def schedule_underground_activities(
@@ -556,20 +547,14 @@ def schedule_underground_activities(
     >>> res.start_period.tolist()
     [0, 2, 3]
     """
-    if not isinstance(horizon, _ext.Horizon):
-        raise InvalidInput(f"horizon must be a Horizon; got {type(horizon).__name__}")
-    rate_table = list(rate_table)
-    for r in rate_table:
-        if not isinstance(r, _ext.RateEntry):
-            raise InvalidInput(f"rate_table must hold RateEntry objects; got {type(r).__name__}")
-    if not isinstance(capacities, _ext.UndergroundCapacity):
-        raise InvalidInput(f"capacities must be an UndergroundCapacity; got {type(capacities).__name__}")
+    check_instance(horizon, _ext.Horizon, "horizon")
+    rates = check_list(rate_table, _ext.RateEntry, "rate_table")
+    check_instance(capacities, _ext.UndergroundCapacity, "capacities")
 
     dcols: dict[str, Any] = {}
-    dcats = None
-    dlen_default = None
+    dcats, dlen_default = None, None
     if dev_table is not None:
-        dcols, d = _table_columns(dev_table, "dev_table", ("table", "polylines"))
+        dcols, d = table_columns(dev_table, "dev_table", ("table", "polylines"))
         dcats = d.get("categories")
         if d["kind"] == "polylines" and "length_m" not in dcols:
             dlen_default = _polyline_lengths(d)
@@ -586,9 +571,7 @@ def schedule_underground_activities(
     seg_id = dev_segment_id if dev_segment_id is not None else dcols.get("segment_id", np.arange(nd))
     cost = dev_cost_per_m if dev_cost_per_m is not None else dcols.get("cost_per_m", np.zeros(nd))
 
-    scols: dict[str, Any] = {}
-    if stope_table is not None:
-        scols, _ = _table_columns(stope_table, "stope_table", ("table",))
+    scols = table_columns(stope_table, "stope_table")[0] if stope_table is not None else {}
     s_level = stope_level if stope_level is not None else scols.get("level")
     s_tonnes = stope_tonnes if stope_tonnes is not None else _pick(scols, ("tonnes", "diluted_tonnes"))
     s_value = stope_net_value if stope_net_value is not None else _pick(scols, ("net_value", "value"))
@@ -597,54 +580,31 @@ def schedule_underground_activities(
     for name, v in (("level", s_level), ("tonnes", s_tonnes), ("net_value", s_value)):
         if v is None:
             raise MissingColumn(f"stopes need stope_{name} or a stope_table column {name!r}")
-    s_level = _int_array(s_level, "stope_level")
+    s_level = as_ints(s_level, "stope_level")
     ns = len(s_level)
-    s_id = stope_id if stope_id is not None else scols.get("stope_id", np.arange(ns))
+    if nd + ns == 0:
+        raise InvalidInput("nothing to schedule: give development segments or stopes")
+    s_id, cure, primary_flags, attrs = _load_stope_extras(
+        horizon,
+        scols,
+        ns,
+        stope_id,
+        stope_cure_lag_periods,
+        stope_cure_lag_days,
+        primary_flags,
+        stope_attributes,
+    )
     s_fill = (
         stope_backfill_m3
         if stope_backfill_m3 is not None
         else _pick(scols, ("backfill_m3", "backfill_volume_m3"))
     )
     s_fill_cost = stope_backfill_cost if stope_backfill_cost is not None else scols.get("backfill_cost")
-    if stope_cure_lag_periods is not None and stope_cure_lag_days is not None:
-        raise InvalidInput("pass stope_cure_lag_periods or stope_cure_lag_days, not both")
-    if stope_cure_lag_periods is None and stope_cure_lag_days is None:
-        stope_cure_lag_periods = scols.get("cure_lag_periods")
-        if stope_cure_lag_periods is None and "cure_lag_days" in scols:
-            stope_cure_lag_days = scols["cure_lag_days"]
-    if stope_cure_lag_days is not None:
-        cure = _cure_periods(horizon, stope_cure_lag_days)
-    elif stope_cure_lag_periods is not None:
-        cure = _int_array(stope_cure_lag_periods, "stope_cure_lag_periods")
-    else:
-        cure = np.zeros(ns, dtype=np.int64)
-    if primary_flags is None and "is_primary" in scols:
-        primary_flags = scols["is_primary"]
-    if primary_flags is not None:
-        primary_flags = np.ascontiguousarray(np.asarray(primary_flags, dtype=bool))
-        if primary_flags.ndim != 1:
-            raise InvalidInput("primary_flags must be 1D")
 
-    attrs: dict[str, np.ndarray] = {}
-    if stope_attributes is not None:
-        d = protocol_dict(stope_attributes)
-        if d is not None:
-            if d.get("kind") != "table":
-                raise InvalidInput(f"stope_attributes of kind {d.get('kind')!r} are not a table")
-            src = {k: v for k, v in (d.get("columns") or {}).items() if np.asarray(v).dtype.kind in "iuf"}
-        elif isinstance(stope_attributes, Mapping):
-            src = dict(stope_attributes)
-        else:
-            raise InvalidInput("stope_attributes must be a mapping of arrays or a kind 'table' object")
-        attrs = {str(k): _float_array(v, f"stope attribute {k!r}") for k, v in src.items()}
-
-    if nd + ns == 0:
-        raise InvalidInput("nothing to schedule: give development segments or stopes")
-    progression = _progression(level_progression)
     if precedence_arcs is not None:
         if dev_precedence_arcs is not None or dev_to_stope_arcs is not None:
             raise InvalidInput("pass precedence_arcs or dev_precedence_arcs and dev_to_stope_arcs, not both")
-        combined = _pairs(precedence_arcs, "precedence_arcs")
+        combined = as_arcs(precedence_arcs, "precedence_arcs")
         if combined.size and (combined.min() < 0 or combined.max() >= nd + ns):
             raise InvalidInput(
                 f"precedence_arcs name nodes outside [0, {nd + ns}) ({nd} segments, {ns} stopes)"
@@ -658,49 +618,35 @@ def schedule_underground_activities(
         on_stope = combined[:, 0] >= nd
         dev_precedence_arcs = combined[~on_stope]
         dev_to_stope_arcs = np.column_stack([combined[on_stope, 0] - nd, combined[on_stope, 1]])
-    for name, v in (
-        ("max_window_free_vars", max_window_free_vars),
-        ("node_limit", node_limit),
-        ("seed", seed),
-    ):
-        if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 0:
-            raise InvalidInput(f"{name} must be a non-negative integer; got {v!r}")
-    if max_memory_bytes is not None and (
-        isinstance(max_memory_bytes, bool)
-        or not isinstance(max_memory_bytes, (int, np.integer))
-        or max_memory_bytes < 0
-    ):
-        raise InvalidInput(
-            f"max_memory_bytes must be a non-negative integer or None; got {max_memory_bytes!r}"
-        )
 
-    inner = _ext._schedule_underground_activities(
-        horizon,
-        rate_table,
-        capacities,
-        _int_array(seg_id, "dev_segment_id"),
-        kind,
-        _int_array(level, "dev_level"),
-        _float_array(length, "dev_length_m"),
-        _float_array(cost, "dev_cost_per_m"),
-        _pairs(dev_precedence_arcs, "dev_precedence_arcs"),
-        _int_array(s_id, "stope_id"),
-        s_level,
-        _float_array(s_tonnes, "stope_tonnes"),
-        _float_array(s_value, "stope_net_value"),
-        _float_array(s_fill if s_fill is not None else np.zeros(ns), "stope_backfill_m3"),
-        _float_array(s_fill_cost if s_fill_cost is not None else np.zeros(ns), "stope_backfill_cost"),
-        cure,
-        attrs,
-        _pairs(dev_to_stope_arcs, "dev_to_stope_arcs"),
-        _pairs(shared_stope_faces, "shared_stope_faces"),
-        _pairs(vertical_stope_arcs, "vertical_stope_arcs"),
-        primary_flags,
-        progression,
-        [float(a) for a in alpha_points],
-        int(max_window_free_vars),
-        int(node_limit),
-        None if max_memory_bytes is None else int(max_memory_bytes),
-        int(seed),
+    return UndergroundActivityScheduleResult(
+        _ext._schedule_underground_activities(
+            horizon,
+            rates,
+            capacities,
+            as_ints(seg_id, "dev_segment_id"),
+            kind,
+            as_ints(level, "dev_level"),
+            as_floats(length, "dev_length_m", ndim=1),
+            as_floats(cost, "dev_cost_per_m", ndim=1),
+            as_arcs(dev_precedence_arcs, "dev_precedence_arcs"),
+            s_id,
+            s_level,
+            as_floats(s_tonnes, "stope_tonnes", ndim=1),
+            as_floats(s_value, "stope_net_value", ndim=1),
+            as_floats(np.zeros(ns) if s_fill is None else s_fill, "stope_backfill_m3", ndim=1),
+            as_floats(np.zeros(ns) if s_fill_cost is None else s_fill_cost, "stope_backfill_cost", ndim=1),
+            cure,
+            attrs,
+            as_arcs(dev_to_stope_arcs, "dev_to_stope_arcs"),
+            as_arcs(shared_stope_faces, "shared_stope_faces"),
+            as_arcs(vertical_stope_arcs, "vertical_stope_arcs"),
+            primary_flags,
+            _progression(level_progression),
+            [float(a) for a in alpha_points],
+            check_int(max_window_free_vars, "max_window_free_vars"),
+            check_int(node_limit, "node_limit"),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            check_int(seed, "seed"),
+        )
     )
-    return UndergroundActivityScheduleResult(inner)

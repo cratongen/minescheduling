@@ -2,6 +2,7 @@
 //! perfect mixing inside each bin, accepting a step only when the exact forward simulation
 //! confirms a higher true value and no worse hard-row feasibility.
 
+use minescheduling_core::error::{check_nonneg, check_pos};
 use minescheduling_core::{Result, SchedulingError};
 
 use crate::routing::{
@@ -30,19 +31,8 @@ impl Default for SlpSettings {
 
 impl SlpSettings {
     pub fn validate(&self) -> Result<()> {
-        if !(self.initial_trust_radius.is_finite() && self.initial_trust_radius > 0.0) {
-            return Err(SchedulingError::InvalidInput(format!(
-                "slp_initial_trust_radius must be finite and > 0; got {}",
-                self.initial_trust_radius
-            )));
-        }
-        if !(self.rel_tol.is_finite() && self.rel_tol >= 0.0) {
-            return Err(SchedulingError::InvalidInput(format!(
-                "slp_rel_tol must be finite and >= 0; got {}",
-                self.rel_tol
-            )));
-        }
-        Ok(())
+        check_pos(self.initial_trust_radius, "slp_initial_trust_radius")?;
+        check_nonneg(self.rel_tol, "slp_rel_tol")
     }
 }
 

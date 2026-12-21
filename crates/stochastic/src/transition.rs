@@ -13,11 +13,13 @@
 
 use std::collections::BTreeMap;
 
+use minescheduling_core::balance::rel_err;
+use minescheduling_core::error::{check_all_nonneg, check_len, check_nonneg, invalid};
 use minescheduling_core::memory::ensure_budget;
-use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError, UNMINED};
+use minescheduling_core::{DestinationRule, Horizon, Result, SchedulingError, UNMINED, impl_json};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{DestinationStage, TargetRow, invalid};
+use crate::model::{DestinationStage, TargetRow};
 use crate::schedule::{StochasticSchedule, StochasticSettings, UnitTerms, schedule_with};
 use crate::store::{ChunkedRealizationSource, DenseRealizations, stream};
 
@@ -105,19 +107,9 @@ pub struct TransitionStudy {
     pub ug_mined_metal: Vec<f64>,
 }
 
-fn residual(a: f64, b: f64) -> f64 {
-    (a - b).abs() / a.abs().max(b.abs()).max(1.0)
-}
+impl_json!(TransitionStudy, "transition study");
 
 impl TransitionStudy {
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("transition study to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text).map_err(|e| invalid(format!("transition study from_json: {e}")))
-    }
-
     /// Rechecks the study: per candidate and scenario, the pit, crown pillar, stope, and other
     /// sets add up to every block in tonnes and in each attribute's metal; the open-pit schedule
     /// mines the whole pit before the transition period; the underground schedule mines no
@@ -133,63 +125,70 @@ impl TransitionStudy {
         let fail = |m: String| SchedulingError::SolverError(format!("transition study: {m}"));
         let mut worst: f64 = 0.0;
         let mut sched_worst: f64 = 0.0;
-        let mut check = |what: String, a: f64, b: f64| -> Result<()> {
-            let r = residual(a, b);
-            worst = worst.max(r);
+        let check = |worst: &mut f64, what: String, a: f64, b: f64| -> Result<()> {
+            let r = rel_err(a, b);
+            *worst = worst.max(r);
             if r > 1e-9 {
                 return Err(fail(format!("{what}: {a} against {b}")));
+            }
+            Ok(())
+        };
+        let check_sets = |worst: &mut f64,
+                          label: &str,
+                          z: usize,
+                          total: f64,
+                          sets: [f64; 4],
+                          op: f64,
+                          ug: f64|
+         -> Result<()> {
+            let [pit, pillar, stope, other] = sets;
+            check(
+                worst,
+                format!("{label} of the sets of candidate {z}"),
+                pit + pillar + stope + other,
+                total,
+            )?;
+            check(worst, format!("open-pit {label} of candidate {z}"), op, pit)?;
+            if ug - stope > 1e-9 * stope.abs().max(1.0) {
+                return Err(fail(format!(
+                    "candidate {z} mines {ug} underground {label} from stopes of {stope}"
+                )));
             }
             Ok(())
         };
         for z in 0..w {
             for sc in 0..s {
                 let k = z * s + sc;
-                let parts = self.pit_tonnes[k]
-                    + self.pillar_tonnes[k]
-                    + self.stope_tonnes[k]
-                    + self.other_tonnes[k];
-                check(
-                    format!("tonnes of the sets of candidate {z}"),
-                    parts,
+                check_sets(
+                    &mut worst,
+                    "tonnes",
+                    z,
                     self.total_tonnes[k],
-                )?;
-                check(
-                    format!("open-pit tonnes of candidate {z}"),
+                    [
+                        self.pit_tonnes[k],
+                        self.pillar_tonnes[k],
+                        self.stope_tonnes[k],
+                        self.other_tonnes[k],
+                    ],
                     self.op_mined_tonnes[k],
-                    self.pit_tonnes[k],
+                    self.ug_mined_tonnes[k],
                 )?;
-                if self.ug_mined_tonnes[k] - self.stope_tonnes[k]
-                    > 1e-9 * self.stope_tonnes[k].abs().max(1.0)
-                {
-                    return Err(fail(format!(
-                        "candidate {z} mines {} underground tonnes from stopes of {}",
-                        self.ug_mined_tonnes[k], self.stope_tonnes[k]
-                    )));
-                }
                 for a in 0..q {
                     let j = (z * q + a) * s + sc;
-                    let name = &self.attribute_names[a];
-                    let parts = self.pit_metal[j]
-                        + self.pillar_metal[j]
-                        + self.stope_metal[j]
-                        + self.other_metal[j];
-                    check(
-                        format!("{name:?} metal of the sets of candidate {z}"),
-                        parts,
+                    check_sets(
+                        &mut worst,
+                        &format!("{:?} metal", self.attribute_names[a]),
+                        z,
                         self.total_metal[j],
-                    )?;
-                    check(
-                        format!("open-pit {name:?} metal of candidate {z}"),
+                        [
+                            self.pit_metal[j],
+                            self.pillar_metal[j],
+                            self.stope_metal[j],
+                            self.other_metal[j],
+                        ],
                         self.op_mined_metal[j],
-                        self.pit_metal[j],
+                        self.ug_mined_metal[j],
                     )?;
-                    if self.ug_mined_metal[j] - self.stope_metal[j]
-                        > 1e-9 * self.stope_metal[j].abs().max(1.0)
-                    {
-                        return Err(fail(format!(
-                            "candidate {z} mines more underground {name:?} metal than its stopes hold"
-                        )));
-                    }
                 }
             }
             let u = self.transition_period[z];
@@ -215,6 +214,7 @@ impl TransitionStudy {
                 }
             }
             check(
+                &mut worst,
                 format!("expected NPV of candidate {z}"),
                 self.expected_npv[z],
                 self.op_value[z] + self.ug_value[z] - self.transition_capital[z],
@@ -225,6 +225,7 @@ impl TransitionStudy {
                     .map(|t| op.period_cash_flow[t * s + sc])
                     .sum();
                 check(
+                    &mut worst,
                     format!("NPV of candidate {z} in scenario {sc}"),
                     self.npv_by_scenario[z * s + sc],
                     op_cash + ug_cash[sc] - self.transition_capital[z],
@@ -232,6 +233,7 @@ impl TransitionStudy {
                 mean += self.probabilities[sc] * self.npv_by_scenario[z * s + sc];
             }
             check(
+                &mut worst,
                 format!("expected and scenario NPVs of candidate {z}"),
                 mean,
                 self.expected_npv[z],
@@ -325,55 +327,27 @@ fn masked_row(row: &TargetRow, len: usize, keep: impl Fn(usize) -> bool) -> Resu
 }
 
 fn validate(inputs: &TransitionInputs, n: usize, tt: usize) -> Result<(usize, usize)> {
-    if inputs.shell_of_block.len() != n {
-        return Err(invalid(format!(
-            "shell_of_block has {} values; there are {n} blocks",
-            inputs.shell_of_block.len()
-        )));
-    }
-    if let Some(b) = inputs.shell_of_block.iter().position(|&x| x < -1) {
-        return Err(invalid(format!(
-            "shell_of_block[{b}] = {} must be a shell index or -1",
-            inputs.shell_of_block[b]
-        )));
-    }
-    let w = inputs
-        .shell_of_block
-        .iter()
-        .max()
-        .map_or(0, |&m| (m + 1) as usize);
+    let check_ids = |ids: &[i32], name: &str, what: &str| -> Result<usize> {
+        check_len(ids.len(), n, name)?;
+        if let Some(b) = ids.iter().position(|&x| x < -1) {
+            return Err(invalid(format!(
+                "{name}[{b}] = {} must be a {what} index or -1",
+                ids[b]
+            )));
+        }
+        Ok(ids.iter().max().map_or(0, |&m| (m + 1).max(0) as usize))
+    };
+    let w = check_ids(inputs.shell_of_block, "shell_of_block", "shell")?;
     if w == 0 {
         return Err(invalid("no block lies in a candidate shell"));
     }
     if !inputs.shell_of_block.contains(&0) {
         return Err(invalid("shell 0 holds no block, so candidate 0 has no pit"));
     }
-    if inputs.crown_pillar.len() != w * n {
-        return Err(invalid(format!(
-            "crown_pillars has {} values; expected {w} candidates x {n} blocks",
-            inputs.crown_pillar.len()
-        )));
-    }
-    for (what, len) in [
-        ("transition_capital", inputs.transition_capital.len()),
-        ("transition_periods", inputs.transition_period.len()),
-    ] {
-        if len != w {
-            return Err(invalid(format!(
-                "{what} has {len} values; there are {w} candidate shells"
-            )));
-        }
-    }
-    if let Some(z) = inputs
-        .transition_capital
-        .iter()
-        .position(|c| !(c.is_finite() && *c >= 0.0))
-    {
-        return Err(invalid(format!(
-            "transition_capital[{z}] must be finite and >= 0; got {}",
-            inputs.transition_capital[z]
-        )));
-    }
+    check_len(inputs.crown_pillar.len(), w * n, "crown_pillars")?;
+    check_len(inputs.transition_capital.len(), w, "transition_capital")?;
+    check_len(inputs.transition_period.len(), w, "transition_periods")?;
+    check_all_nonneg(inputs.transition_capital, "transition_capital")?;
     if let Some(z) = inputs
         .transition_period
         .iter()
@@ -410,31 +384,10 @@ fn validate(inputs: &TransitionInputs, n: usize, tt: usize) -> Result<(usize, us
             )));
         }
     }
-    if let Some(c) = inputs.block_cost
-        && c.len() != n
-    {
-        return Err(invalid(format!(
-            "block_cost has {} values; there are {n} blocks",
-            c.len()
-        )));
+    if let Some(c) = inputs.block_cost {
+        check_len(c.len(), n, "block_cost")?;
     }
-    if inputs.stope_of_block.len() != n {
-        return Err(invalid(format!(
-            "stope_of_block has {} values; there are {n} blocks",
-            inputs.stope_of_block.len()
-        )));
-    }
-    if let Some(b) = inputs.stope_of_block.iter().position(|&x| x < -1) {
-        return Err(invalid(format!(
-            "stope_of_block[{b}] = {} must be a stope index or -1",
-            inputs.stope_of_block[b]
-        )));
-    }
-    let v = inputs
-        .stope_of_block
-        .iter()
-        .max()
-        .map_or(0, |&m| (m + 1).max(0) as usize);
+    let v = check_ids(inputs.stope_of_block, "stope_of_block", "stope")?;
     let mut size = vec![0usize; v];
     for &sv in inputs.stope_of_block {
         if sv >= 0 {
@@ -453,30 +406,14 @@ fn validate(inputs: &TransitionInputs, n: usize, tt: usize) -> Result<(usize, us
             )));
         }
     }
-    if let Some(l) = inputs.stope_lags
-        && l.len() != inputs.stope_arcs.len()
-    {
-        return Err(invalid(format!(
-            "stope_arc_lag_periods has {} entries; there are {} stope arcs",
-            l.len(),
-            inputs.stope_arcs.len()
-        )));
+    if let Some(l) = inputs.stope_lags {
+        check_len(l.len(), inputs.stope_arcs.len(), "stope_arc_lag_periods")?;
     }
-    if let Some(c) = inputs.stope_cost
-        && c.len() != v
-    {
-        return Err(invalid(format!(
-            "stope_cost has {} values; there are {v} stopes",
-            c.len()
-        )));
+    if let Some(c) = inputs.stope_cost {
+        check_len(c.len(), v, "stope_cost")?;
     }
-    if let Some(l) = inputs.stope_layout
-        && l.len() != w * v
-    {
-        return Err(invalid(format!(
-            "stope_layouts has {} values; expected {w} candidates x {v} stopes",
-            l.len()
-        )));
+    if let Some(l) = inputs.stope_layout {
+        check_len(l.len(), w * v, "stope_layouts")?;
     }
     Ok((w, v))
 }
@@ -517,10 +454,14 @@ pub fn optimize_transition_depth(
     )?;
 
     // One pass: the blocks of the deepest shell, the stope sums, and the set sums.
-    let mut local = vec![u32::MAX; n];
-    for (k, &b) in in_shell.iter().enumerate() {
-        local[b as usize] = k as u32;
-    }
+    let index_map = |cap: usize, ids: &[u32]| {
+        let mut map = vec![u32::MAX; cap];
+        for (k, &id) in ids.iter().enumerate() {
+            map[id as usize] = k as u32;
+        }
+        map
+    };
+    let local = index_map(n, &in_shell);
     let mut sh_t = vec![0.0; ns * s];
     let mut sh_g = vec![0.0; q * ns * s];
     let mut st_t = vec![0.0; v * s];
@@ -534,18 +475,12 @@ pub fn optimize_transition_depth(
             let sv = inputs.stope_of_block[b];
             for sc in 0..s {
                 let t = view.tonnes(u, sc);
-                if !(t.is_finite() && t >= 0.0) {
-                    return Err(invalid(format!(
-                        "tonnes of block {b} in scenario {sc} must be finite and >= 0; got {t}"
-                    )));
-                }
+                check_nonneg(t, &format!("tonnes of block {b} in scenario {sc}"))?;
                 for (a, name) in names.iter().enumerate() {
-                    let g = view.attributes[a][u * s + sc];
-                    if !(g.is_finite() && g >= 0.0) {
-                        return Err(invalid(format!(
-                            "attribute {name:?} of block {b} in scenario {sc} must be finite and >= 0; got {g}"
-                        )));
-                    }
+                    check_nonneg(
+                        view.attributes[a][u * s + sc],
+                        &format!("attribute {name:?} of block {b} in scenario {sc}"),
+                    )?;
                 }
                 let k = local[b];
                 if k != u32::MAX {
@@ -585,7 +520,6 @@ pub fn optimize_transition_depth(
         Ok(())
     })?;
 
-    let rec = DestinationStage::Recourse;
     let no_domains = BTreeMap::new();
     let mut out = TransitionStudy {
         num_candidates: w,
@@ -620,6 +554,44 @@ pub fn optimize_transition_depth(
         op_mined_metal: vec![0.0; w * q * s],
         ug_mined_metal: vec![0.0; w * q * s],
     };
+    let run_sub = |m: usize,
+                   t_sub: &[f64],
+                   g_sub: &[Vec<f64>],
+                   arcs: &[(u32, u32)],
+                   lags: Option<&[u32]>,
+                   h: &Horizon,
+                   rows: &[TargetRow],
+                   terms: &UnitTerms,
+                   z: usize,
+                   out_t: &mut [f64],
+                   out_m: &mut [f64]|
+     -> Result<StochasticSchedule> {
+        let attrs: Vec<(String, &[f64])> = names
+            .iter()
+            .cloned()
+            .zip(g_sub.iter().map(Vec::as_slice))
+            .collect();
+        let src = DenseRealizations::new(m, s, t_sub, attrs, None)?;
+        let sched = schedule_with(
+            &src,
+            scenario_probabilities,
+            arcs,
+            lags,
+            h,
+            dests,
+            rows,
+            &[],
+            None,
+            DestinationStage::Recourse,
+            &no_domains,
+            None,
+            &[],
+            settings,
+            terms,
+        )?;
+        mined(&sched.period, t_sub, g_sub, s, z, q, out_t, out_m);
+        Ok(sched)
+    };
     for z in 0..w {
         let u = inputs.transition_period[z];
 
@@ -630,10 +602,7 @@ pub fn optimize_transition_depth(
             .filter(|&b| shell[b as usize] as usize <= z)
             .collect();
         let m = units.len();
-        let mut pos = vec![u32::MAX; n];
-        for (k, &b) in units.iter().enumerate() {
-            pos[b as usize] = k as u32;
-        }
+        let pos = index_map(n, &units);
         let mut t_z = Vec::with_capacity(m * s);
         let mut g_z = vec![Vec::with_capacity(m * s); q];
         for &b in &units {
@@ -662,43 +631,23 @@ pub fn optimize_transition_depth(
             .iter()
             .map(|r| masked_row(r, u, |_| true))
             .collect::<Result<Vec<_>>>()?;
-        let attrs: Vec<(String, &[f64])> = names
-            .iter()
-            .cloned()
-            .zip(g_z.iter().map(Vec::as_slice))
-            .collect();
-        let src = DenseRealizations::new(m, s, &t_z, attrs, None)?;
-        let op = schedule_with(
-            &src,
-            scenario_probabilities,
+        let op = run_sub(
+            m,
+            &t_z,
+            &g_z,
             &arcs,
             None,
             &h_op,
-            dests,
             &rows_op,
-            &[],
-            None,
-            rec,
-            &no_domains,
-            None,
-            &[],
-            settings,
             &UnitTerms {
                 cost: cost.as_deref(),
                 earliest: None,
                 mine_all: true,
             },
-        )?;
-        mined(
-            &op.period,
-            &t_z,
-            &g_z,
-            s,
             z,
-            q,
             &mut out.op_mined_tonnes,
             &mut out.op_mined_metal,
-        );
+        )?;
 
         // Underground: the scheduled stopes, from period u on.
         let stopes: Vec<u32> = (0..v as u32)
@@ -708,10 +657,7 @@ pub fn optimize_transition_depth(
             None
         } else {
             let m = stopes.len();
-            let mut pos = vec![u32::MAX; v];
-            for (k, &j) in stopes.iter().enumerate() {
-                pos[j as usize] = k as u32;
-            }
+            let pos = index_map(v, &stopes);
             let mut t_u = Vec::with_capacity(m * s);
             let mut g_u = vec![Vec::with_capacity(m * s); q];
             for &j in &stopes {
@@ -725,8 +671,7 @@ pub fn optimize_transition_depth(
                     }
                 }
             }
-            let mut arcs = Vec::new();
-            let mut lags = Vec::new();
+            let (mut arcs, mut lags) = (Vec::new(), Vec::new());
             for (e, &(i, j)) in inputs.stope_arcs.iter().enumerate() {
                 if pos[i as usize] != u32::MAX {
                     // A scheduled stope needs only scheduled stopes (see stope_status).
@@ -744,44 +689,23 @@ pub fn optimize_transition_depth(
                 .map(|r| masked_row(r, tt, |t| t >= u))
                 .collect::<Result<Vec<_>>>()?;
             let earliest = vec![u; m];
-            let attrs: Vec<(String, &[f64])> = names
-                .iter()
-                .cloned()
-                .zip(g_u.iter().map(Vec::as_slice))
-                .collect();
-            let src = DenseRealizations::new(m, s, &t_u, attrs, None)?;
-            let ug = schedule_with(
-                &src,
-                scenario_probabilities,
+            Some(run_sub(
+                m,
+                &t_u,
+                &g_u,
                 &arcs,
                 inputs.stope_lags.map(|_| lags.as_slice()),
                 horizon,
-                dests,
                 &rows_ug,
-                &[],
-                None,
-                rec,
-                &no_domains,
-                None,
-                &[],
-                settings,
                 &UnitTerms {
                     cost: cost.as_deref(),
                     earliest: Some(&earliest),
                     mine_all: false,
                 },
-            )?;
-            mined(
-                &ug.period,
-                &t_u,
-                &g_u,
-                s,
                 z,
-                q,
                 &mut out.ug_mined_tonnes,
                 &mut out.ug_mined_metal,
-            );
-            Some(ug)
+            )?)
         };
 
         let capital = inputs.transition_capital[z];

@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use mineplanning_core::NeumaierSum;
 
 use crate::cpm::DONE_TOL;
-use crate::order::{closure, search};
+use crate::order::{closure, positions, search, sort_by_score};
 
 /// Resource rows: development metres, hoisted stope tonnes, backfill cubic metres.
 pub(crate) const RESOURCES: usize = 3;
@@ -80,9 +80,8 @@ impl Plan {
     pub fn remove(&mut self, inst: &Instance, a: usize) {
         let tt = inst.t;
         for t in 0..tt {
-            let w = self.dw[a * tt + t];
+            let w = std::mem::take(&mut self.dw[a * tt + t]);
             if w != 0.0 {
-                self.dw[a * tt + t] = 0.0;
                 self.load[inst.resource[a] * tt + t] -= inst.quantity[a] * w;
                 if inst.level_slot[a] != usize::MAX {
                     self.active[inst.level_slot[a] * tt + t] -= 1;
@@ -96,8 +95,7 @@ impl Plan {
     /// Writes a complete profile for an activity that is not scheduled.
     pub fn apply(&mut self, inst: &Instance, a: usize, profile: &[f64]) {
         let tt = inst.t;
-        for t in 0..tt {
-            let w = profile[t];
+        for (t, &w) in profile.iter().enumerate() {
             if w != 0.0 {
                 self.dw[a * tt + t] = w;
                 self.load[inst.resource[a] * tt + t] += inst.quantity[a] * w;
@@ -110,6 +108,34 @@ impl Plan {
                 self.finish[a] = t as i32;
             }
         }
+    }
+
+    /// Remaining progress capacity of activity `a` in period `t`, and whether a resource cap binds.
+    fn avail(&self, inst: &Instance, a: usize, t: usize) -> (f64, bool) {
+        let (tt, q, r, l) = (
+            inst.t,
+            inst.quantity[a],
+            inst.resource[a],
+            inst.level_slot[a],
+        );
+        if l != usize::MAX
+            && inst
+                .max_active
+                .is_some_and(|n| self.active[l * tt + t] >= n)
+        {
+            return (0.0, false);
+        }
+        let mut avail = inst.rho[a * tt + t];
+        let mut cap_bound = false;
+        let cap = inst.caps[r * tt + t];
+        if q > 0.0 && cap.is_finite() {
+            let room = ((cap - self.load[r * tt + t]) / q).max(0.0);
+            if room < avail {
+                avail = room;
+                cap_bound = true;
+            }
+        }
+        (avail, cap_bound)
     }
 
     /// Completes activity `a` within periods `[s, deadline]` at its rate and the remaining
@@ -127,32 +153,11 @@ impl Plan {
         if !inst.schedulable[a] || s > deadline || deadline >= tt {
             return false;
         }
-        let q = inst.quantity[a];
-        let r = inst.resource[a];
         let mut take = vec![0.0; tt];
         let mut rem = 1.0;
-        let periods: Vec<usize> = if backward {
-            (s..=deadline).rev().collect()
-        } else {
-            (s..=deadline).collect()
-        };
-        for t in periods {
-            let mut avail = inst.rho[a * tt + t];
-            let mut cap_bound = false;
-            let cap = inst.caps[r * tt + t];
-            if q > 0.0 && cap.is_finite() {
-                let room = ((cap - self.load[r * tt + t]) / q).max(0.0);
-                if room < avail {
-                    avail = room;
-                    cap_bound = true;
-                }
-            }
-            if let (Some(limit), l) = (inst.max_active, inst.level_slot[a])
-                && l != usize::MAX
-                && self.active[l * tt + t] >= limit
-            {
-                avail = 0.0;
-            }
+        for k in 0..=deadline - s {
+            let t = if backward { deadline - k } else { s + k };
+            let (avail, cap_bound) = self.avail(inst, a, t);
             if avail <= 0.0 {
                 continue;
             }
@@ -181,22 +186,15 @@ impl Plan {
         if !inst.schedulable[a] {
             return false;
         }
-        let (q, r, l) = (inst.quantity[a], inst.resource[a], inst.level_slot[a]);
-        let most = |t: usize| {
-            let cap = inst.caps[r * tt + t];
-            let full = l != usize::MAX
-                && inst
-                    .max_active
-                    .is_some_and(|n| self.active[l * tt + t] >= n);
-            if profile[t] <= 0.0 || full {
-                0.0
-            } else if q > 0.0 && cap.is_finite() {
-                inst.rho[a * tt + t].min((cap - self.load[r * tt + t]) / q)
-            } else {
-                inst.rho[a * tt + t]
-            }
-        };
-        let most: Vec<f64> = (0..tt).map(|t| most(t).max(0.0)).collect();
+        let most: Vec<f64> = (0..tt)
+            .map(|t| {
+                if profile[t] <= 0.0 {
+                    0.0
+                } else {
+                    self.avail(inst, a, t).0
+                }
+            })
+            .collect();
         let mut take: Vec<f64> = (0..tt).map(|t| profile[t].min(most[t])).collect();
         let mut rem = 1.0 - take.iter().sum::<f64>();
         for t in 0..tt {
@@ -210,6 +208,37 @@ impl Plan {
         }
         self.apply(inst, a, &take);
         true
+    }
+
+    /// Removes any scheduled stope whose backfill is not scheduled.
+    pub fn drop_unfilled(&mut self, inst: &Instance) {
+        for a in 0..inst.n {
+            if let Some(b) = inst.fill[a]
+                && self.scheduled(a)
+                && !self.scheduled(b)
+            {
+                self.remove(inst, a);
+            }
+        }
+    }
+
+    /// Places every activity in `group` in order, rolling back if any fails.
+    fn place_group(&mut self, inst: &Instance, group: &[usize]) -> bool {
+        let placed = group
+            .iter()
+            .take_while(|&&a| {
+                self.earliest_start(inst, a)
+                    .is_some_and(|s| self.place(inst, a, s, inst.t - 1, false))
+            })
+            .count();
+        if placed == group.len() {
+            true
+        } else {
+            for &a in group[..placed].iter().rev() {
+                self.remove(inst, a);
+            }
+            false
+        }
     }
 
     /// First period `a` may start: its early start and every predecessor's finish plus one
@@ -238,19 +267,16 @@ impl Plan {
 
     pub fn value_of(&self, inst: &Instance, a: usize) -> f64 {
         let tt = inst.t;
-        let mut s = 0.0;
-        for t in 0..tt {
-            s += inst.df[t] * self.dw[a * tt + t];
-        }
-        s * inst.value[a]
+        (0..tt)
+            .map(|t| inst.df[t] * self.dw[a * tt + t])
+            .sum::<f64>()
+            * inst.value[a]
     }
 
     pub fn npv(&self, inst: &Instance) -> f64 {
         let mut s = NeumaierSum::new();
-        for a in 0..inst.n {
-            if self.scheduled(a) {
-                s.add(self.value_of(inst, a));
-            }
+        for a in (0..inst.n).filter(|&a| self.scheduled(a)) {
+            s.add(self.value_of(inst, a));
         }
         s.total()
     }
@@ -258,6 +284,12 @@ impl Plan {
 
 fn better(new: f64, old: f64) -> bool {
     new > old + 1e-9 * old.abs().max(1.0)
+}
+
+/// Total order of finite floats as integers.
+fn ordered_bits(x: f64) -> i64 {
+    let b = x.to_bits() as i64;
+    if b < 0 { b ^ i64::MAX } else { b }
 }
 
 /// Places the selected activities in a precedence-feasible priority order (smallest `key`
@@ -272,14 +304,11 @@ pub(crate) fn construct(
 ) -> Plan {
     let n = inst.n;
     let mut plan = Plan::empty(inst);
-    let mut pos = vec![0usize; n];
-    for (k, &a) in inst.order.iter().enumerate() {
-        pos[a] = k;
-    }
+    let pos = positions(&inst.order);
     let mut waiting: Vec<usize> = (0..n)
         .map(|a| inst.preds[a].iter().filter(|&&(i, _)| selected[i]).count())
         .collect();
-    let rank = |a: usize| (key[a].to_bits_ordered(), pos[a]);
+    let rank = |a: usize| (ordered_bits(key[a]), pos[a]);
     let mut heap: BinaryHeap<Reverse<((i64, usize), usize)>> = (0..n)
         .filter(|&a| selected[a] && waiting[a] == 0)
         .map(|a| Reverse((rank(a), a)))
@@ -300,35 +329,16 @@ pub(crate) fn construct(
             }
         }
     }
-    for a in 0..n {
-        if let Some(b) = inst.fill[a]
-            && plan.scheduled(a)
-            && !plan.scheduled(b)
-        {
-            plan.remove(inst, a);
-        }
-    }
+    plan.drop_unfilled(inst);
     plan
-}
-
-trait OrderedBits {
-    fn to_bits_ordered(self) -> i64;
-}
-
-impl OrderedBits for f64 {
-    /// Total order of finite floats as integers.
-    fn to_bits_ordered(self) -> i64 {
-        let b = self.to_bits() as i64;
-        if b < 0 { b ^ i64::MAX } else { b }
-    }
 }
 
 /// Removes scheduled activities that lose value and unlock nothing: a costly activity with
 /// no scheduled successor, or a stope whose production and backfill together lose value.
 fn prune(inst: &Instance, plan: &mut Plan) -> bool {
     let mut owner = vec![None; inst.n];
-    for p in 0..inst.n {
-        if let Some(b) = inst.fill[p] {
+    for (p, &f) in inst.fill.iter().enumerate() {
+        if let Some(b) = f {
             owner[b] = Some(p);
         }
     }
@@ -367,10 +377,8 @@ fn try_move(inst: &Instance, plan: &mut Plan, a: usize, backward: bool) -> bool 
     let old_value = plan.value_of(inst, a);
     plan.remove(inst, a);
     if plan.place(inst, a, s, d, backward) {
-        let new_value = plan.value_of(inst, a);
-        let same = plan.profile(inst, a) == old;
-        if new_value >= old_value - 1e-12 * old_value.abs().max(1.0) {
-            return !same;
+        if plan.value_of(inst, a) >= old_value - 1e-12 * old_value.abs().max(1.0) {
+            return plan.profile(inst, a) != old;
         }
         plan.remove(inst, a);
     }
@@ -395,64 +403,69 @@ fn justify(inst: &Instance, plan: &mut Plan) -> bool {
     changed
 }
 
+/// Collects the unscheduled predecessor/backfill cone of `seeds` in topological order, or `None`
+/// if any activity in the cone is unschedulable.
+fn collect_cone(
+    inst: &Instance,
+    plan: &Plan,
+    pos: &[usize],
+    seeds: &[usize],
+    seen: &mut [u32],
+    stamp: u32,
+    group: &mut Vec<usize>,
+) -> bool {
+    group.clear();
+    for &s in seeds {
+        if !plan.scheduled(s) && seen[s] != stamp {
+            if !inst.schedulable[s] {
+                return false;
+            }
+            seen[s] = stamp;
+            group.push(s);
+        }
+    }
+    let mut head = 0;
+    while head < group.len() {
+        let a = group[head];
+        head += 1;
+        for i in inst.preds[a].iter().map(|&(i, _)| i).chain(inst.fill[a]) {
+            if seen[i] != stamp && !plan.scheduled(i) {
+                if !inst.schedulable[i] {
+                    return false;
+                }
+                seen[i] = stamp;
+                group.push(i);
+            }
+        }
+    }
+    group.sort_unstable_by_key(|&a| pos[a]);
+    true
+}
+
 /// Tries to add each unscheduled stope with its unscheduled predecessors and its backfill,
 /// best undiscounted value first, and keeps an addition that raises the NPV.
 fn insert_stopes(inst: &Instance, plan: &mut Plan) -> bool {
-    let mut pos = vec![0usize; inst.n];
-    for (k, &a) in inst.order.iter().enumerate() {
-        pos[a] = k;
-    }
+    let pos = positions(&inst.order);
     let mut stopes: Vec<usize> = (0..inst.n)
         .filter(|&p| inst.fill[p].is_some() && inst.value[p] > 0.0)
         .collect();
     stopes.sort_by(|&a, &b| inst.value[b].total_cmp(&inst.value[a]).then(a.cmp(&b)));
-    let mut changed = false;
-    for p in stopes {
+    let (mut seen, mut group, mut changed) = (vec![u32::MAX; inst.n], Vec::new(), false);
+    for (k, p) in stopes.into_iter().enumerate() {
         let b = inst.fill[p].unwrap_or(p);
-        if plan.scheduled(p) || !inst.schedulable[p] || !inst.schedulable[b] {
+        if plan.scheduled(p)
+            || !collect_cone(inst, plan, &pos, &[p, b], &mut seen, k as u32, &mut group)
+        {
             continue;
         }
-        let mut chain = vec![false; inst.n];
-        let mut stack = vec![p, b];
-        let mut ok = true;
-        while let Some(x) = stack.pop() {
-            if chain[x] || plan.scheduled(x) {
-                continue;
-            }
-            if !inst.schedulable[x] {
-                ok = false;
-                break;
-            }
-            chain[x] = true;
-            for &(i, _) in &inst.preds[x] {
-                stack.push(i);
-            }
-            if let Some(f) = inst.fill[x] {
-                stack.push(f);
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let mut members: Vec<usize> = (0..inst.n).filter(|&x| chain[x]).collect();
-        members.sort_by_key(|&x| pos[x]);
         let before = plan.npv(inst);
-        let mut placed = Vec::new();
-        for &x in &members {
-            let fits = plan
-                .earliest_start(inst, x)
-                .is_some_and(|s| plan.place(inst, x, s, inst.t - 1, false));
-            if !fits {
-                break;
-            }
-            placed.push(x);
-        }
-        let complete = placed.len() == members.len();
-        if complete && better(plan.npv(inst), before) {
-            changed = true;
-        } else {
-            for &x in placed.iter().rev() {
-                plan.remove(inst, x);
+        if plan.place_group(inst, &group) {
+            if better(plan.npv(inst), before) {
+                changed = true;
+            } else {
+                for &x in group.iter().rev() {
+                    plan.remove(inst, x);
+                }
             }
         }
     }
@@ -476,9 +489,7 @@ fn targets(inst: &Instance) -> Vec<u32> {
 fn cone_density(inst: &Instance, a: usize) -> f64 {
     let mut seen = vec![false; inst.n];
     seen[a] = true;
-    let mut cone = vec![a];
-    let mut value = 0.0;
-    let mut used = [0.0; RESOURCES];
+    let (mut cone, mut value, mut used) = (vec![a], 0.0, [0.0; RESOURCES]);
     while let Some(a) = cone.pop() {
         value += inst.value[a];
         used[inst.resource[a]] += inst.quantity[a];
@@ -503,39 +514,13 @@ fn cone_density(inst: &Instance, a: usize) -> f64 {
 /// allow.
 fn list_schedule(inst: &Instance, pos: &[usize], order: &[u32]) -> Plan {
     let mut plan = Plan::empty(inst);
-    let mut seen = vec![u32::MAX; inst.n];
-    let mut group = Vec::new();
+    let (mut seen, mut group) = (vec![u32::MAX; inst.n], Vec::new());
     for (k, &target) in order.iter().enumerate() {
         let target = target as usize;
-        if plan.scheduled(target) {
-            continue;
-        }
-        group.clear();
-        group.push(target);
-        seen[target] = k as u32;
-        let mut head = 0;
-        while head < group.len() {
-            let a = group[head];
-            head += 1;
-            for i in inst.preds[a].iter().map(|&(i, _)| i).chain(inst.fill[a]) {
-                if seen[i] != k as u32 && !plan.scheduled(i) {
-                    seen[i] = k as u32;
-                    group.push(i);
-                }
-            }
-        }
-        group.sort_unstable_by_key(|&a| pos[a]);
-        let placed = group
-            .iter()
-            .take_while(|&&a| {
-                plan.earliest_start(inst, a)
-                    .is_some_and(|s| plan.place(inst, a, s, inst.t - 1, false))
-            })
-            .count();
-        if placed < group.len() {
-            for &a in &group[..placed] {
-                plan.remove(inst, a);
-            }
+        if !plan.scheduled(target)
+            && collect_cone(inst, &plan, pos, &[target], &mut seen, k as u32, &mut group)
+        {
+            plan.place_group(inst, &group);
         }
     }
     keep_closure(inst, &mut plan);
@@ -547,7 +532,7 @@ fn list_schedule(inst: &Instance, pos: &[usize], order: &[u32]) -> Plan {
 /// scheduled activities under their predecessors, a stope and its backfill as one.
 fn keep_closure(inst: &Instance, plan: &mut Plan) {
     let mut node = vec![u32::MAX; inst.n];
-    let mut weight: Vec<f64> = Vec::new();
+    let mut weight = Vec::new();
     for a in 0..inst.n {
         if plan.scheduled(a) && node[a] == u32::MAX {
             node[a] = weight.len() as u32;
@@ -559,24 +544,21 @@ fn keep_closure(inst: &Instance, plan: &mut Plan) {
             weight.push(v);
         }
     }
-    let mut arcs = Vec::new();
-    for a in 0..inst.n {
-        if node[a] != u32::MAX {
-            for &(i, _) in &inst.preds[a] {
-                if node[i] != node[a] {
-                    arcs.push((node[a], node[i]));
-                }
-            }
-        }
-    }
     if weight.is_empty() {
         return;
     }
+    let mut arcs = Vec::new();
+    for a in (0..inst.n).filter(|&a| node[a] != u32::MAX) {
+        arcs.extend(
+            inst.preds[a]
+                .iter()
+                .filter(|&&(i, _)| node[i] != node[a])
+                .map(|&(i, _)| (node[a], node[i])),
+        );
+    }
     let keep = closure(weight, arcs);
-    for a in 0..inst.n {
-        if node[a] != u32::MAX && !keep[node[a] as usize] {
-            plan.remove(inst, a);
-        }
+    for a in (0..inst.n).filter(|&a| node[a] != u32::MAX && !keep[node[a] as usize]) {
+        plan.remove(inst, a);
     }
 }
 
@@ -596,19 +578,18 @@ pub(crate) fn improve(inst: &Instance, plan: &mut Plan) {
 
 /// Precedence-closed selection: drops activities with an unselected predecessor and stopes
 /// whose backfill is unselected, to a fixed point.
-pub(crate) fn close_selection(inst: &Instance, selected: &mut [bool]) {
+pub(crate) fn close_selection(
+    order: &[usize],
+    preds: &[Vec<(usize, u16)>],
+    fill: &[Option<usize>],
+    selected: &mut [bool],
+) {
     loop {
         let mut changed = false;
-        for &a in &inst.order {
-            if selected[a] && inst.preds[a].iter().any(|&(i, _)| !selected[i]) {
-                selected[a] = false;
-                changed = true;
-            }
-        }
-        for a in 0..inst.n {
-            if let Some(b) = inst.fill[a]
-                && selected[a]
-                && !selected[b]
+        for &a in order {
+            if selected[a]
+                && (preds[a].iter().any(|&(i, _)| !selected[i])
+                    || fill[a].is_some_and(|b| !selected[b]))
             {
                 selected[a] = false;
                 changed = true;
@@ -632,29 +613,23 @@ pub(crate) fn best_constructive(
     alphas: &[f64],
     seed: u64,
 ) -> Plan {
-    let mut pos = vec![0usize; inst.n];
-    for (k, &a) in inst.order.iter().enumerate() {
-        pos[a] = k;
-    }
+    let pos = positions(&inst.order);
     let all = targets(inst);
     if all.is_empty() {
         return Plan::empty(inst);
     }
     let mut best = rounded(inst, w_lp, alphas);
     let tt = inst.t;
-    let by = |key: &dyn Fn(usize) -> f64| {
-        let mut order = all.clone();
-        order.sort_by(|&a, &b| key(a as usize).total_cmp(&key(b as usize)).then(a.cmp(&b)));
-        order
-    };
-    let mut starts = vec![by(&|a| match best.start[a] {
+    let mut starts = vec![sort_by_score(&all, |a| match best.start[a] {
         -1 => tt as f64,
         s => f64::from(s),
     })];
     if let Some(w) = w_lp {
-        starts.push(by(&|a| -w[a * tt..(a + 1) * tt].iter().sum::<f64>()));
+        starts.push(sort_by_score(&all, |a| {
+            -w[a * tt..(a + 1) * tt].iter().sum::<f64>()
+        }));
     }
-    starts.push(by(&|a| -cone_density(inst, a)));
+    starts.push(sort_by_score(&all, |a| -cone_density(inst, a)));
     let (order, _) = search(starts, seed, |order| {
         list_schedule(inst, &pos, order).npv(inst)
     });
@@ -673,7 +648,7 @@ fn rounded(inst: &Instance, w_lp: Option<&[f64]>, alphas: &[f64]) -> Plan {
         .collect();
     let release: Vec<usize> = (0..n).map(|a| inst.es[a].unwrap_or(0)).collect();
     let mut sel = inst.schedulable.clone();
-    close_selection(inst, &mut sel);
+    close_selection(&inst.order, &inst.preds, &inst.fill, &mut sel);
     let mut best = construct(inst, &sel, &release, &es_key);
     improve(inst, &mut best);
     let mut best_npv = best.npv(inst);
@@ -687,7 +662,7 @@ fn rounded(inst: &Instance, w_lp: Option<&[f64]>, alphas: &[f64]) -> Plan {
         let mut sel: Vec<bool> = (0..n)
             .map(|a| inst.schedulable[a] && w[a * tt + tt - 1] >= beta - 1e-9)
             .collect();
-        close_selection(inst, &mut sel);
+        close_selection(&inst.order, &inst.preds, &inst.fill, &mut sel);
         let release: Vec<usize> = (0..n)
             .map(|a| {
                 let first = (0..tt).find(|&t| w[a * tt + t] >= beta - 1e-9).unwrap_or(0);
@@ -700,8 +675,7 @@ fn rounded(inst: &Instance, w_lp: Option<&[f64]>, alphas: &[f64]) -> Plan {
         improve(inst, &mut plan);
         let v = plan.npv(inst);
         if better(v, best_npv) {
-            best = plan;
-            best_npv = v;
+            (best, best_npv) = (plan, v);
         }
     }
     best

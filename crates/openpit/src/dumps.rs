@@ -22,14 +22,11 @@
 //! productivity `sum x / D` of the source's OP model.
 
 use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipStatus, PrecedenceGraph, Sense};
+use minescheduling_core::error::{check_all_nonneg, check_len, check_nonneg, invalid};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::search::mip_settings;
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::{Result, SchedulingError, impl_json};
 use serde::{Deserialize, Serialize};
-
-fn invalid(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
 
 /// What the placement minimizes or maximizes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,28 +147,22 @@ impl DumpInputs {
             ("full_by", self.full_by.len(), nj),
             ("stockpile", self.stockpile.len(), nj),
         ] {
-            if len != want {
-                return Err(invalid(format!("{what} has {len} values; expected {want}")));
-            }
+            check_len(len, want, what)?;
         }
         let any_pile = self.stockpile.iter().any(|&p| p);
-        if self.has_rehandle() && self.rehandle_distance.len() != nj * nj * nt {
-            return Err(invalid(format!(
-                "rehandle_distance has {} values; expected {}",
+        if self.has_rehandle() {
+            check_len(
                 self.rehandle_distance.len(),
-                nj * nj * nt
-            )));
-        }
-        if any_pile && !self.has_rehandle() {
+                nj * nj * nt,
+                "rehandle_distance",
+            )?;
+        } else if any_pile {
             return Err(invalid(
                 "stockpile blocks need rehandle_distance to empty them by the last period",
             ));
         }
-        for (what, values) in [("volume", &self.volume), ("capacity", &self.capacity)] {
-            if let Some(v) = values.iter().find(|v| !(v.is_finite() && **v >= 0.0)) {
-                return Err(invalid(format!("{what} must be finite and >= 0; got {v}")));
-            }
-        }
+        check_all_nonneg(&self.volume, "volume")?;
+        check_all_nonneg(&self.capacity, "capacity")?;
         let positive = matches!(objective, DumpObjective::Productivity);
         let check = |what: &str, d: f64| -> Result<()> {
             if admissible(d) {
@@ -246,12 +237,8 @@ impl DumpInputs {
                 }
             }
         }
-        if let DumpObjective::Weighted { balance_weight } = objective
-            && !(balance_weight.is_finite() && *balance_weight >= 0.0)
-        {
-            return Err(invalid(format!(
-                "balance_weight must be finite and >= 0; got {balance_weight}"
-            )));
+        if let DumpObjective::Weighted { balance_weight } = *objective {
+            check_nonneg(balance_weight, "balance_weight")?;
         }
         Ok(())
     }
@@ -338,20 +325,19 @@ pub fn schedule_waste_dumps(
     let mut open = vec![Vec::new(); nj];
     for j in 0..nj {
         if !lowers[j].is_empty() {
-            for _ in 0..nt {
-                open[j].push(mip.add_row(-inf, 0.0, &[])?);
-            }
+            open[j] = (0..nt)
+                .map(|_| mip.add_row(-inf, 0.0, &[]))
+                .collect::<std::result::Result<_, _>>()?;
         }
     }
     // full[a][t]: lift arc a's lower block is full at the end of t - 1 when z[upper, t] = 1.
-    let mut full = Vec::with_capacity(inputs.lifts.len());
-    for _ in &inputs.lifts {
-        let mut per_t = Vec::with_capacity(nt);
-        for _ in 0..nt {
-            per_t.push(mip.add_row(0.0, inf, &[])?);
-        }
-        full.push(per_t);
-    }
+    let full: Vec<Vec<usize>> = (0..inputs.lifts.len())
+        .map(|_| {
+            (0..nt)
+                .map(|_| mip.add_row(0.0, inf, &[]))
+                .collect::<std::result::Result<_, _>>()
+        })
+        .collect::<std::result::Result<_, _>>()?;
     let dev: Vec<usize> = if balance {
         (1..nt)
             .map(|_| mip.add_row(0.0, 0.0, &[]))
@@ -511,30 +497,18 @@ pub fn schedule_waste_dumps(
     Ok(out)
 }
 
+impl_json!(DumpSchedule, "dump schedule");
+
 impl DumpSchedule {
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("dump schedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text).map_err(|e| invalid(format!("dump schedule from_json: {e}")))
-    }
-
     /// `in[j, t]`: volume placed in block `j` in period `t`, at `j * T + t`.
     pub fn placed(&self) -> Vec<f64> {
-        let p = &self.inputs;
-        let (nj, nt) = (p.num_dumps, p.num_periods);
+        let (nj, nt) = (self.inputs.num_dumps, self.inputs.num_periods);
         let mut out = vec![0.0; nj * nt];
-        for s in 0..p.num_sources {
-            for j in 0..nj {
-                for t in 0..nt {
-                    out[j * nt + t] += self.flow[p.d(s, j, t)];
-                }
-            }
+        for (i, &f) in self.flow.iter().enumerate() {
+            out[((i / nt) % nj) * nt + i % nt] += f;
         }
         for (i, &r) in self.rehandle.iter().enumerate() {
-            let (j, t) = ((i / nt) % nj, i % nt);
-            out[j * nt + t] += r;
+            out[((i / nt) % nj) * nt + i % nt] += r;
         }
         out
     }
@@ -544,8 +518,7 @@ impl DumpSchedule {
         let (nj, nt) = (self.inputs.num_dumps, self.inputs.num_periods);
         let mut out = vec![0.0; nj * nt];
         for (i, &r) in self.rehandle.iter().enumerate() {
-            let (k, t) = (i / (nj * nt), i % nt);
-            out[k * nt + t] += r;
+            out[(i / (nj * nt)) * nt + i % nt] += r;
         }
         out
     }
@@ -599,12 +572,13 @@ impl DumpSchedule {
         let p = &self.inputs;
         let nt = p.num_periods;
         let mut w = vec![0.0; nt];
-        for (i, (&f, &d)) in self.flow.iter().zip(&p.distance).enumerate() {
-            if admissible(d) {
-                w[i % nt] += f * d;
-            }
-        }
-        for (i, (&f, &d)) in self.rehandle.iter().zip(&p.rehandle_distance).enumerate() {
+        for (i, (&f, &d)) in self
+            .flow
+            .iter()
+            .zip(&p.distance)
+            .enumerate()
+            .chain(self.rehandle.iter().zip(&p.rehandle_distance).enumerate())
+        {
             if admissible(d) {
                 w[i % nt] += f * d;
             }

@@ -12,14 +12,11 @@
 
 use std::collections::HashMap;
 
-use mineplanning_solver::pseudoflow::run_workspace;
 use mineplanning_solver::{
-    LpModel, LpStatus, PrecedenceGraph, PseudoflowWorkspace, SelectionRule, Sense, SimplexSolver,
+    LpModel, LpStatus, PrecedenceGraph, PseudoflowWorkspace, Sense, SimplexSolver,
 };
-use minescheduling_core::bz::{BzSettings, cell_pairs, consolidate};
+use minescheduling_core::bz::{BzSettings, cell_pairs, consolidate, run_pricing, split_cells};
 use minescheduling_core::{Result, SchedulingError, probe};
-
-const NONE: u32 = u32::MAX;
 
 /// Violation, in stopes per period, at which a row joins the master.
 const ROW_TOL: f64 = 1e-7;
@@ -207,22 +204,8 @@ impl ClosureLp {
             for (c, &(lo, up)) in cost.iter().zip(&self.range) {
                 value += (c * lo).max(c * up);
             }
-            let tie = 1e-12 * weight.iter().fold(1.0f64, |m, w| m.max(w.abs()));
-            let warm = forest.is_some();
-            let ws = match &mut forest {
-                Some(ws) => {
-                    ws.warm_update_with(&self.graph, &weight, tie)?;
-                    ws
-                }
-                none => none.insert(PseudoflowWorkspace::with_tie_threshold(
-                    &self.graph,
-                    &weight,
-                    tie,
-                )?),
-            };
-            run_workspace(&self.graph, ws, SelectionRule::LowestLabel, warm)?;
-            let inside = ws.closure_mask(&self.graph);
-            bound = bound.min(value + ws.flow_bound(&self.graph));
+            let pr = run_pricing(&self.graph, &weight, &mut forest)?;
+            bound = bound.min(value + pr.flow_bound);
 
             let broken = self.separate(&z, free);
             let closed = (bound - sol.objective) / bound.abs().max(1.0) <= settings.rel_tol;
@@ -243,7 +226,7 @@ impl ClosureLp {
                 sol.objective,
                 &mut merged_at,
             );
-            if !split(&mut cell, &mut cell_t, &inside) && broken == 0 {
+            if !split_cells(&mut cell, &mut cell_t, &pr.mask) && broken == 0 {
                 break;
             }
         }
@@ -329,26 +312,4 @@ impl ClosureLp {
         }
         broken.len()
     }
-}
-
-/// Splits every cell the closure cuts. Returns whether any was.
-fn split(cell: &mut [u32], cell_t: &mut Vec<usize>, inside: &[bool]) -> bool {
-    let ncells = cell_t.len();
-    let mut seen = vec![[false; 2]; ncells];
-    for (&c, &k) in cell.iter().zip(inside) {
-        seen[c as usize][usize::from(k)] = true;
-    }
-    let mut other = vec![NONE; ncells];
-    for c in 0..ncells {
-        if seen[c] == [true, true] {
-            other[c] = cell_t.len() as u32;
-            cell_t.push(cell_t[c]);
-        }
-    }
-    for (c, &k) in cell.iter_mut().zip(inside) {
-        if !k && other[*c as usize] != NONE {
-            *c = other[*c as usize];
-        }
-    }
-    cell_t.len() > ncells
 }

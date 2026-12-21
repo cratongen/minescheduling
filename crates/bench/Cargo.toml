@@ -17,6 +17,7 @@ minescheduling-openpit.workspace = true
 minescheduling-underground.workspace = true
 minescheduling-stochastic.workspace = true
 minescheduling-shortterm.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

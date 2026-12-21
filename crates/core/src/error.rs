@@ -48,6 +48,76 @@ impl From<MineplanningError> for SchedulingError {
     }
 }
 
-pub(crate) fn invalid(message: impl Into<String>) -> SchedulingError {
+pub fn invalid(message: impl Into<String>) -> SchedulingError {
     SchedulingError::InvalidInput(message.into())
+}
+
+pub fn check_finite(val: f64, what: &str) -> Result<()> {
+    val.is_finite()
+        .then_some(())
+        .ok_or_else(|| invalid(format!("{what} must be finite; got {val}")))
+}
+
+pub fn check_nonneg(val: f64, what: &str) -> Result<()> {
+    (val.is_finite() && val >= 0.0)
+        .then_some(())
+        .ok_or_else(|| invalid(format!("{what} must be finite and >= 0; got {val}")))
+}
+
+pub fn check_pos(val: f64, what: &str) -> Result<()> {
+    (val.is_finite() && val > 0.0)
+        .then_some(())
+        .ok_or_else(|| invalid(format!("{what} must be finite and > 0; got {val}")))
+}
+
+pub fn check_len(actual: usize, expected: usize, what: &str) -> Result<()> {
+    (actual == expected)
+        .then_some(())
+        .ok_or_else(|| invalid(format!("{what} has {actual} entries; expected {expected}")))
+}
+
+pub fn check_all_finite(vals: &[f64], what: &str) -> Result<()> {
+    if let Some((i, &v)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(invalid(format!("{what}[{i}] is not finite; got {v}")));
+    }
+    Ok(())
+}
+
+pub fn check_all_nonneg(vals: &[f64], what: &str) -> Result<()> {
+    if let Some((i, &v)) = vals
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !(v.is_finite() && **v >= 0.0))
+    {
+        return Err(invalid(format!(
+            "{what}[{i}] must be finite and >= 0; got {v}"
+        )));
+    }
+    Ok(())
+}
+
+/// Implements `to_json(&self) -> Result<String>` and `from_json(&str) -> Result<Self>`
+/// with an optional post-deserialize validation function.
+#[macro_export]
+macro_rules! impl_json {
+    ($ty:ty, $label:expr $(, $check:expr)?) => {
+        impl $ty {
+            pub fn to_json(&self) -> $crate::Result<String> {
+                serde_json::to_string(self).map_err(|e| {
+                    $crate::error::invalid(format!(concat!($label, " to_json: {}"), e))
+                })
+            }
+
+            pub fn from_json(text: &str) -> $crate::Result<Self> {
+                let out: Self = serde_json::from_str(text).map_err(|e| {
+                    $crate::error::invalid(format!(concat!($label, " from_json: {}"), e))
+                })?;
+                $({
+                    let check: fn(&Self) -> $crate::Result<()> = $check;
+                    check(&out)?;
+                })?
+                Ok(out)
+            }
+        }
+    };
 }

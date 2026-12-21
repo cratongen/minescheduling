@@ -213,14 +213,12 @@ pub fn tighten(
             }
         }
         earliest[b] = opens;
-        let mut kept = first_cut;
-        for c in first_cut..cuts.len() {
-            if cuts[c].period as usize >= opens {
-                cuts[kept] = cuts[c];
-                kept += 1;
-            }
-        }
-        cuts.truncate(kept);
+        let mut keep_head = first_cut;
+        cuts.retain(|c| {
+            let keep = keep_head > 0 || c.period as usize >= opens;
+            keep_head = keep_head.saturating_sub(1);
+            keep
+        });
     }
     p.earliest = earliest;
     p.cuts = cuts;

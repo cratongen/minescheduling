@@ -37,18 +37,16 @@ pub fn summarize_periods(
     let nd = destination_names.len();
     let na = attributes.len();
     let cols: Vec<&Vec<f64>> = attributes.values().collect();
-    let sums = |k: usize| -> Vec<NeumaierSum> { (0..k).map(|_| NeumaierSum::new()).collect() };
-    let mut mined = sums(tt);
-    let mut dest_t = sums(tt * nd);
-    let mut mined_m = sums(tt * na);
-    let mut dest_m = sums(tt * nd * na);
-    let mut cash = sums(tt);
+    let mut mined = vec![NeumaierSum::new(); tt];
+    let mut dest_t = vec![NeumaierSum::new(); tt * nd];
+    let mut mined_m = vec![NeumaierSum::new(); tt * na];
+    let mut dest_m = vec![NeumaierSum::new(); tt * nd * na];
+    let mut cash = vec![NeumaierSum::new(); tt];
     for i in 0..period.len() {
         if period[i] < 0 {
             continue;
         }
-        let t = period[i] as usize;
-        let d = destination[i] as usize;
+        let (t, d) = (period[i] as usize, destination[i] as usize);
         mined[t].add(tonnes[i]);
         dest_t[t * nd + d].add(tonnes[i]);
         cash[t].add(value[i]);
@@ -58,8 +56,7 @@ pub fn summarize_periods(
             dest_m[(t * nd + d) * na + a].add(m);
         }
     }
-    let total =
-        |v: Vec<NeumaierSum>| -> Vec<f64> { v.into_iter().map(NeumaierSum::total).collect() };
+    let total = |v: Vec<NeumaierSum>| v.into_iter().map(NeumaierSum::total).collect::<Vec<_>>();
     let cash_flow = total(cash);
     let discounted_cash_flow = cash_flow.iter().zip(discount).map(|(c, d)| c * d).collect();
     PeriodSummary {
@@ -75,8 +72,17 @@ pub fn summarize_periods(
     }
 }
 
-fn residual(a: f64, b: f64) -> f64 {
+/// Relative error `|a - b| / max(|a|, |b|, 1)`.
+pub fn rel_err(a: f64, b: f64) -> f64 {
     (a - b).abs() / a.abs().max(b.abs()).max(1.0)
+}
+
+fn sum_neumaier(iter: impl Iterator<Item = f64>) -> f64 {
+    let mut s = NeumaierSum::new();
+    for v in iter {
+        s.add(v);
+    }
+    s.total()
 }
 
 /// Checks that, in every period, mined tonnes and metal equal the sum over destinations, and
@@ -100,77 +106,57 @@ pub fn verify_mass_and_metal_balance(
         }
     }
     let names: Vec<String> = (0..num_destinations).map(|d| d.to_string()).collect();
-    let zero = vec![0.0; tonnes.len()];
-    let ones = vec![1.0; num_periods];
     let s = summarize_periods(
         period,
         destination,
         tonnes,
         attributes,
-        &zero,
+        &vec![0.0; tonnes.len()],
         &names,
-        &ones,
+        &vec![1.0; num_periods],
     );
     let na = attributes.len();
     let mut worst: f64 = 0.0;
     let mut check = |what: String, a: f64, b: f64| -> Result<()> {
-        let r = residual(a, b);
+        let r = rel_err(a, b);
         worst = worst.max(r);
         if r > 1e-9 {
             return Err(fail(format!("{what}: {a} against {b}")));
         }
         Ok(())
     };
-    let mut horizon_tonnes = NeumaierSum::new();
     for t in 0..num_periods {
-        let mut routed = NeumaierSum::new();
-        for d in 0..num_destinations {
-            routed.add(s.destination_tonnes[t * num_destinations + d]);
-        }
-        check(
-            format!("tonnes in period {t}"),
-            s.mined_tonnes[t],
-            routed.total(),
-        )?;
-        horizon_tonnes.add(s.mined_tonnes[t]);
+        let routed = sum_neumaier(
+            (0..num_destinations).map(|d| s.destination_tonnes[t * num_destinations + d]),
+        );
+        check(format!("tonnes in period {t}"), s.mined_tonnes[t], routed)?;
         for a in 0..na {
-            let mut routed = NeumaierSum::new();
-            for d in 0..num_destinations {
-                routed.add(s.destination_metal[(t * num_destinations + d) * na + a]);
-            }
+            let routed = sum_neumaier(
+                (0..num_destinations)
+                    .map(|d| s.destination_metal[(t * num_destinations + d) * na + a]),
+            );
             check(
                 format!("metal {:?} in period {t}", s.attributes[a]),
                 s.mined_metal[t * na + a],
-                routed.total(),
+                routed,
             )?;
         }
     }
-    let mut reserve = NeumaierSum::new();
-    for (i, &p) in period.iter().enumerate() {
-        if p >= 0 {
-            reserve.add(tonnes[i]);
-        }
-    }
+    let mined = |i: usize| period[i] >= 0;
     check(
         "tonnes over the horizon".into(),
-        horizon_tonnes.total(),
-        reserve.total(),
+        sum_neumaier(s.mined_tonnes.iter().copied()),
+        sum_neumaier((0..period.len()).filter(|&i| mined(i)).map(|i| tonnes[i])),
     )?;
     for (a, (name, col)) in attributes.iter().enumerate() {
-        let mut reserve = NeumaierSum::new();
-        let mut mined = NeumaierSum::new();
-        for (i, &p) in period.iter().enumerate() {
-            if p >= 0 {
-                reserve.add(tonnes[i] * col[i]);
-            }
-        }
-        for t in 0..num_periods {
-            mined.add(s.mined_metal[t * na + a]);
-        }
         check(
             format!("metal {name:?} over the horizon"),
-            mined.total(),
-            reserve.total(),
+            sum_neumaier((0..num_periods).map(|t| s.mined_metal[t * na + a])),
+            sum_neumaier(
+                (0..period.len())
+                    .filter(|&i| mined(i))
+                    .map(|i| tonnes[i] * col[i]),
+            ),
         )?;
     }
     Ok(worst)

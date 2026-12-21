@@ -8,11 +8,11 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import OpenPitScheduleResult, Table
+from minescheduling._containers import OpenPitScheduleResult, Table, _RustWrapper, _TableView
 from minescheduling.errors import InvalidInput
 
 
-class PeriodReport:
+class PeriodReport(_TableView, _RustWrapper):
     """Per-period summary of a schedule, protocol kind ``table`` with one row per period.
 
     Columns, in order: ``period`` (label), ``period_index``, ``duration_years``,
@@ -33,12 +33,8 @@ class PeriodReport:
     stockpile inflows``, and ``discounted_cash_flow`` sums to the schedule's NPV.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._PeriodReport) -> None:
-        if not isinstance(inner, _ext._PeriodReport):
-            raise InvalidInput("PeriodReport wraps a result of summarize_period_schedule")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._PeriodReport
 
     @property
     def labels(self) -> list[str]:
@@ -54,9 +50,9 @@ class PeriodReport:
         return dict(self._inner.units)
 
     def table(self) -> Table:
-        cols: dict[str, Any] = {"period": np.array(self._inner.labels)}
-        cols.update(self._inner.columns())
-        return Table(cols, units=self._inner.units)
+        return Table(
+            {"period": np.array(self._inner.labels), **self._inner.columns()}, units=self._inner.units
+        )
 
     @property
     def column_names(self) -> tuple[str, ...]:
@@ -67,12 +63,6 @@ class PeriodReport:
 
     def __len__(self) -> int:
         return len(self._inner.labels)
-
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
@@ -90,189 +80,160 @@ class PeriodReport:
     def from_json(data: str) -> PeriodReport:
         return PeriodReport(_ext._PeriodReport.from_json(data))
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (PeriodReport.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, PeriodReport) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         return f"PeriodReport({len(self)} periods, columns={list(self.column_names)})"
+
+
+def _f64(v: Any) -> np.ndarray:
+    return np.ascontiguousarray(v, dtype=np.float64)
+
+
+def _i64(v: Any) -> np.ndarray:
+    return np.ascontiguousarray(v, dtype=np.int64)
 
 
 class _Flows:
     """Flows of one schedule, gathered before the Rust summary."""
 
     def __init__(self, num_periods: int, attributes: Sequence[str]) -> None:
-        self.t = num_periods
-        self.attributes = list(attributes)
-        self.period: list[np.ndarray] = []
-        self.source: list[np.ndarray] = []
-        self.sink: list[np.ndarray] = []
-        self.tonnes: list[np.ndarray] = []
-        self.metal: list[np.ndarray] = []
+        self.t, self.attributes = num_periods, list(attributes)
+        self.rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
     def add(self, period: Any, source: Any, sink: Any, tonnes: Any, metal: Any) -> None:
-        tonnes = np.asarray(tonnes, dtype=np.float64).reshape(-1)
-        keep = tonnes > 0
-        k = len(tonnes)
-        self.period.append(np.broadcast_to(np.asarray(period, dtype=np.int64), (k,))[keep])
-        self.source.append(np.broadcast_to(np.asarray(source, dtype=np.int64), (k,))[keep])
-        self.sink.append(np.broadcast_to(np.asarray(sink, dtype=np.int64), (k,))[keep])
-        self.tonnes.append(tonnes[keep])
-        self.metal.append(np.asarray(metal, dtype=np.float64).reshape(k, len(self.attributes))[keep])
+        t = np.asarray(tonnes, dtype=np.float64).reshape(-1)
+        keep, k = t > 0, len(t)
+        self.rows.append(
+            (
+                np.broadcast_to(np.asarray(period, dtype=np.int64), (k,))[keep],
+                np.broadcast_to(np.asarray(source, dtype=np.int64), (k,))[keep],
+                np.broadcast_to(np.asarray(sink, dtype=np.int64), (k,))[keep],
+                t[keep],
+                np.asarray(metal, dtype=np.float64).reshape(k, len(self.attributes))[keep],
+            )
+        )
 
     def arrays(self) -> tuple[np.ndarray, ...]:
         na = len(self.attributes)
-        if not self.tonnes:
+        if not self.rows:
             empty = np.zeros(0, dtype=np.int64)
             return empty, empty, empty, np.zeros(0), np.zeros((0, na))
+        p, s, d, t, m = zip(*self.rows, strict=True)
         return (
-            np.ascontiguousarray(np.concatenate(self.period)),
-            np.ascontiguousarray(np.concatenate(self.source)),
-            np.ascontiguousarray(np.concatenate(self.sink)),
-            np.ascontiguousarray(np.concatenate(self.tonnes)),
-            np.ascontiguousarray(np.concatenate(self.metal).reshape(-1, na)),
+            _i64(np.concatenate(p)),
+            _i64(np.concatenate(s)),
+            _i64(np.concatenate(d)),
+            _f64(np.concatenate(t)),
+            _f64(np.concatenate(m).reshape(-1, na)),
         )
 
 
 def _summarize(
     *,
-    labels: Sequence[str],
-    duration_years: Any,
-    discount: Any,
+    time_axis: Any,
     destinations: Sequence[Any],
-    stockpiles: Sequence[str],
     flows: _Flows,
     mined_tonnes: Any,
     mined_metal: Any,
-    bin_closing: Sequence[np.ndarray],
     cash_flow: Any,
     lp_upper_bound: float,
+    stockpiles: Sequence[str] = (),
+    bin_closing: Sequence[np.ndarray] = (),
     extra: Sequence[tuple[str, np.ndarray]] = (),
 ) -> PeriodReport:
     period, source, sink, tonnes, metal = flows.arrays()
-    f64 = lambda v: np.ascontiguousarray(v, dtype=np.float64)
-    inner = _ext._summarize_periods(
-        list(labels),
-        f64(duration_years),
-        f64(discount),
-        [d.name for d in destinations],
-        [d.kind != "waste" for d in destinations],
-        [d.metal_attribute for d in destinations],
-        [float(d.recovery) for d in destinations],
-        list(stockpiles),
-        flows.attributes,
-        period,
-        source,
-        sink,
-        tonnes,
-        metal,
-        f64(mined_tonnes),
-        f64(np.asarray(mined_metal).reshape(flows.t, len(flows.attributes))),
-        [f64(np.nan_to_num(b)) for b in bin_closing],
-        f64(cash_flow),
-        float(lp_upper_bound),
-        [(name, f64(v)) for name, v in extra],
+    labels = getattr(time_axis, "bucket_labels", None) or time_axis.labels
+    years = getattr(time_axis, "bucket_years", None)
+    if years is None:
+        years = time_axis.period_years
+    return PeriodReport(
+        _ext._summarize_periods(
+            list(labels),
+            _f64(years),
+            _f64(time_axis.discount_factors),
+            [d.name for d in destinations],
+            [d.kind != "waste" for d in destinations],
+            [d.metal_attribute for d in destinations],
+            [float(d.recovery) for d in destinations],
+            list(stockpiles),
+            flows.attributes,
+            period,
+            source,
+            sink,
+            tonnes,
+            metal,
+            _f64(mined_tonnes),
+            _f64(np.asarray(mined_metal).reshape(flows.t, len(flows.attributes))),
+            [_f64(np.nan_to_num(b)) for b in bin_closing],
+            _f64(cash_flow),
+            float(lp_upper_bound),
+            [(name, _f64(v)) for name, v in extra],
+        )
     )
-    return PeriodReport(inner)
 
 
 def _mined(
     period: np.ndarray, tonnes: np.ndarray, grades: np.ndarray, nt: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    mined_t = np.zeros(nt)
-    mined_m = np.zeros((nt, grades.shape[1]))
-    for t in range(nt):
-        sel = period == t
-        mined_t[t] = tonnes[sel].sum()
-        mined_m[t] = (tonnes[sel, None] * grades[sel]).sum(axis=0)
-    return mined_t, mined_m
+    mined_t = np.array([tonnes[period == t].sum() for t in range(nt)])
+    mined_m = np.array([(tonnes[period == t, None] * grades[period == t]).sum(axis=0) for t in range(nt)])
+    return mined_t, mined_m.reshape(nt, grades.shape[1])
 
 
 def _grades(result: Any, names: Sequence[str], n: int) -> np.ndarray:
-    if not names:
-        return np.zeros((n, 0))
-    return np.column_stack([np.asarray(result.attribute(a), dtype=np.float64) for a in names])
+    return (
+        np.column_stack([np.asarray(result.attribute(a), dtype=np.float64) for a in names])
+        if names
+        else np.zeros((n, 0))
+    )
 
 
 def _shortterm(res: Any) -> PeriodReport:
-    cal = res.calendar
-    names = list(res.attribute_names)
-    tonnes = np.asarray(res.tonnes)
+    cal, names, tonnes = res.calendar, list(res.attribute_names), np.asarray(res.tonnes)
     g = _grades(res, names, len(tonnes))
-    ext = np.asarray(res.extraction_fractions)
-    route = np.asarray(res.routing_fractions)
-    nb, nd = cal.num_buckets, route.shape[1]
-    flows = _Flows(nb, names)
+    ext, route = np.asarray(res.extraction_fractions), np.asarray(res.routing_fractions)
+    flows = _Flows(cal.num_buckets, names)
     p_idx, d_idx, b_idx = np.nonzero(route)
     w = route[p_idx, d_idx, b_idx] * tonnes[p_idx]
     flows.add(b_idx, -1, d_idx, w, w[:, None] * g[p_idx])
-    mined_t = (tonnes[:, None] * ext).sum(axis=0)
-    mined_m = np.einsum("pb,pa->ba", tonnes[:, None] * ext, g)
-    del nd
     return _summarize(
-        labels=cal.bucket_labels,
-        duration_years=cal.bucket_years,
-        discount=cal.discount_factors,
+        time_axis=cal,
         destinations=res.destinations,
-        stockpiles=[],
         flows=flows,
-        mined_tonnes=mined_t,
-        mined_metal=mined_m,
-        bin_closing=[],
+        mined_tonnes=(tonnes[:, None] * ext).sum(axis=0),
+        mined_metal=np.einsum("pb,pa->ba", tonnes[:, None] * ext, g),
         cash_flow=np.asarray(res.cash_flow) - np.asarray(res.penalty),
         lp_upper_bound=res.lp_upper_bound,
     )
 
 
 def _openpit(res: OpenPitScheduleResult) -> PeriodReport:
-    hz = res.horizon
     names = list(res.attribute_names)
-    tonnes = np.asarray(res.tonnes)
-    period = np.asarray(res.period)
-    dest = np.asarray(res.destination)
-    g = _grades(res, names, len(tonnes))
-    nt = res.num_periods
-    flows = _Flows(nt, names)
-    sel = period >= 0
+    tonnes, period, dest = np.asarray(res.tonnes), np.asarray(res.period), np.asarray(res.destination)
+    g, nt = _grades(res, names, len(tonnes)), res.num_periods
+    flows, sel = _Flows(nt, names), period >= 0
     flows.add(period[sel], -1, dest[sel], tonnes[sel], tonnes[sel, None] * g[sel])
     mined_t, mined_m = _mined(period, tonnes, g, nt)
     value = np.asarray(res.value)
-    cash = np.array([value[period == t].sum() for t in range(nt)])
     return _summarize(
-        labels=hz.labels,
-        duration_years=hz.period_years,
-        discount=hz.discount_factors,
+        time_axis=res.horizon,
         destinations=res._inner.destinations,
-        stockpiles=[],
         flows=flows,
         mined_tonnes=mined_t,
         mined_metal=mined_m,
-        bin_closing=[],
-        cash_flow=cash,
+        cash_flow=[value[period == t].sum() for t in range(nt)],
         lp_upper_bound=res.lp_upper_bound,
     )
 
 
 def _stockpile(res: Any, *, cash_flow: Any = None, lp_upper_bound: float | None = None) -> PeriodReport:
     inner = res._inner
-    hz = inner.horizon
-    names = list(inner.attribute_names)
-    tonnes = np.asarray(inner.tonnes)
-    period = np.asarray(inner.period)
-    g = _grades(inner, names, len(tonnes))
-    nt = inner.num_periods
-    route = np.asarray(inner.routing_fractions)
-    flows = _Flows(nt, names)
-    sel = period >= 0
+    names, tonnes, period = list(inner.attribute_names), np.asarray(inner.tonnes), np.asarray(inner.period)
+    g, nt, route = _grades(inner, names, len(tonnes)), inner.num_periods, np.asarray(inner.routing_fractions)
+    flows, sel = _Flows(nt, names), period >= 0
     for s in range(route.shape[1]):
         w = tonnes[sel] * route[sel, s]
         flows.add(period[sel], -1, s, w, w[:, None] * g[sel])
-    reclaim = np.asarray(inner.bin_reclaim_tonnes)
-    mixed = np.nan_to_num(np.asarray(inner.mixed_grade))
+    reclaim, mixed = np.asarray(inner.bin_reclaim_tonnes), np.nan_to_num(np.asarray(inner.mixed_grade))
     nk = len(inner.stockpile_names)
     for k in range(nk):
         for j in range(reclaim.shape[1]):
@@ -282,16 +243,14 @@ def _stockpile(res: Any, *, cash_flow: Any = None, lp_upper_bound: float | None 
     mined_t, mined_m = _mined(period, tonnes, g, nt)
     closing = np.asarray(inner.bin_closing_tonnes)
     return _summarize(
-        labels=hz.labels,
-        duration_years=hz.period_years,
-        discount=hz.discount_factors,
+        time_axis=inner.horizon,
         destinations=inner.destinations,
         stockpiles=inner.stockpile_names,
         flows=flows,
         mined_tonnes=mined_t,
         mined_metal=mined_m,
         bin_closing=[closing[k] for k in range(nk)],
-        cash_flow=np.asarray(inner.cash_flow) if cash_flow is None else cash_flow,
+        cash_flow=inner.cash_flow if cash_flow is None else cash_flow,
         lp_upper_bound=inner.lp_upper_bound if lp_upper_bound is None else lp_upper_bound,
     )
 
@@ -314,42 +273,34 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
         raise InvalidInput(
             f"destinations {[d.name for d in dests]} do not match the schedule's {res.destination_names}"
         )
-    hz = res.horizon
-    nt, nd = res.num_periods, len(dests)
-    p = np.asarray(res.scenario_probabilities)
+    hz, nt, nd, p = res.horizon, res.num_periods, len(dests), np.asarray(res.scenario_probabilities)
     names = sorted({d.metal_attribute for d in dests if d.metal_attribute is not None and d.kind != "waste"})
     piles = list(res.stockpile_names)
-    # Per scenario: what reaches each destination straight from the pit, and per stockpile the
-    # inflow (tonnes and metal), the reclaim to each destination, and the closing inventory.
-    direct_t = np.asarray(res.destination_tonnes).copy()
-    direct_m = np.asarray(res.destination_metal).copy()
-    flows = _Flows(nt, names)
-    pile_cols: list[tuple[str, np.ndarray]] = []
-    closing = []
+    direct_t, direct_m = np.asarray(res.destination_tonnes).copy(), np.asarray(res.destination_metal).copy()
+    flows, pile_cols, closing = _Flows(nt, names), [], []
+    t_idx = np.arange(nt)
     if piles:
         attrs = list(res.attribute_names)
-        reclaim = res.bin_reclaim_tonnes  # (K, J, D, T, S)
+        reclaim, in_m, close_m = res.bin_reclaim_tonnes, res.bin_inflow_metal, res.bin_closing_metal
         out = reclaim.sum(axis=2)
-        in_m, close_m = res.bin_inflow_metal, res.bin_closing_metal  # (K, J, Q, T, S)
         prev_m = np.concatenate([np.zeros_like(close_m[..., :1, :]), close_m[..., :-1, :]], axis=-2)
-        # Perfect mixing gives every tonne reclaimed from a bin in a period the same grade.
         reclaimed_m = prev_m + in_m - close_m
         share = np.divide(reclaim, out[:, :, None], out=np.zeros_like(reclaim), where=out[:, :, None] > 0)
         inflow = res.bin_inflow_tonnes
         for k, name in enumerate(piles):
-            m_in = np.zeros((nt, len(names)))
-            for a, attr in enumerate(names):
-                m_in[:, a] = in_m[k, :, attrs.index(attr)].sum(axis=0) @ p
-            flows.add(np.arange(nt), -1, nd + k, inflow[k].sum(axis=0) @ p, m_in)
+            m_in = (
+                np.column_stack([in_m[k, :, attrs.index(a)].sum(axis=0) @ p for a in names])
+                if names
+                else np.zeros((nt, 0))
+            )
+            flows.add(t_idx, -1, nd + k, inflow[k].sum(axis=0) @ p, m_in)
             for d, rule in enumerate(dests):
-                r_t = reclaim[k, :, d].sum(axis=0)
-                m = np.zeros((nt, len(names)))
+                r_t, m = reclaim[k, :, d].sum(axis=0), np.zeros((nt, len(names)))
                 if rule.metal_attribute in names and rule.kind != "waste":
-                    q = attrs.index(rule.metal_attribute)
-                    r_m = (share[k, :, d] * reclaimed_m[k, :, q]).sum(axis=0)
+                    r_m = (share[k, :, d] * reclaimed_m[k, :, attrs.index(rule.metal_attribute)]).sum(axis=0)
                     m[:, names.index(rule.metal_attribute)] = r_m @ p
                     direct_m[d] -= r_m
-                flows.add(np.arange(nt), k, d, r_t @ p, m)
+                flows.add(t_idx, k, d, r_t @ p, m)
                 direct_t[d] -= r_t
             closing.append(res.bin_closing_tonnes[k] @ p)
             pile_cols += [
@@ -361,38 +312,39 @@ def _stochastic(res: Any, destinations: Sequence[Any] | None) -> PeriodReport:
         m = np.zeros((nt, len(names)))
         if rule.metal_attribute in names and rule.kind != "waste":
             m[:, names.index(rule.metal_attribute)] = direct_m[d] @ p
-        flows.add(np.arange(nt), -1, d, direct_t[d] @ p, m)
+        flows.add(t_idx, -1, d, direct_t[d] @ p, m)
     period, source, _, _, metal = flows.arrays()
     pit = source < 0
-    mined_t = np.asarray(res.mined_tonnes) @ p
-    # The result keeps metal per destination only, so mined metal is what the pit flows carry.
     mined_m = np.array([metal[pit & (period == t)].sum(axis=0) for t in range(nt)]).reshape(nt, len(names))
-    cf = np.asarray(res.period_cash_flow_by_scenario)
-    df = np.asarray(hz.discount_factors)
-    cum = np.cumsum(cf, axis=0)
+    cf, df = np.asarray(res.period_cash_flow_by_scenario), np.asarray(hz.discount_factors)
     processing = [d for d, rule in enumerate(dests) if rule.kind != "waste"]
-    per_scenario = [("ore_mined_tonnes", direct_t[processing].sum(axis=0))]
-    for a in names:
-        rows = [d for d in processing if dests[d].metal_attribute == a]
-        per_scenario.append((f"ore_{a}_metal", direct_m[rows].sum(axis=0)))
-    per_scenario.append(("cumulative_npv", cum))
-    per_scenario += pile_cols
+    per_scenario = [
+        ("ore_mined_tonnes", direct_t[processing].sum(axis=0)),
+        *(
+            (f"ore_{a}_metal", direct_m[[d for d in processing if dests[d].metal_attribute == a]].sum(axis=0))
+            for a in names
+        ),
+        ("cumulative_npv", np.cumsum(cf, axis=0)),
+        *pile_cols,
+    ]
     extra = []
     for name, x in per_scenario:
-        extra += [(f"{name}_min", x.min(axis=1)), (f"{name}_mean", x @ p), (f"{name}_max", x.max(axis=1))]
         extra += [
-            (f"{name}_p{q}", np.array([_weighted_quantile(x[t], p, q / 100) for t in range(nt)]))
-            for q in (10, 50, 90)
+            (f"{name}_min", x.min(axis=1)),
+            (f"{name}_mean", x @ p),
+            (f"{name}_max", x.max(axis=1)),
+            *(
+                (f"{name}_p{q}", np.array([_weighted_quantile(x[t], p, q / 100) for t in range(nt)]))
+                for q in (10, 50, 90)
+            ),
         ]
     extra.append(("period_cvar", np.asarray(res.period_cvar)))
     return _summarize(
-        labels=hz.labels,
-        duration_years=hz.period_years,
-        discount=df,
+        time_axis=hz,
         destinations=dests,
         stockpiles=piles,
         flows=flows,
-        mined_tonnes=mined_t,
+        mined_tonnes=np.asarray(res.mined_tonnes) @ p,
         mined_metal=mined_m,
         bin_closing=closing,
         cash_flow=(cf @ p) / df,
@@ -465,8 +417,11 @@ def summarize_period_schedule(schedule: Any, *, destinations: Sequence[Any] | No
     if isinstance(schedule, StockpileScheduleResult):
         return _stockpile(schedule)
     if isinstance(schedule, UndergroundStrategicScheduleResult):
-        cash = np.asarray(schedule.period_table()["cash_flow"])
-        return _stockpile(schedule.routing, cash_flow=cash, lp_upper_bound=schedule.lp_upper_bound)
+        return _stockpile(
+            schedule.routing,
+            cash_flow=np.asarray(schedule.period_table()["cash_flow"]),
+            lp_upper_bound=schedule.lp_upper_bound,
+        )
     if isinstance(schedule, StochasticScheduleResult):
         return _stochastic(schedule, destinations)
     raise InvalidInput(f"summarize_period_schedule cannot summarize a {type(schedule).__name__}")
@@ -504,43 +459,40 @@ def activity_gantt_table(schedule: Any) -> Table:
     from minescheduling._strategic import UndergroundStrategicScheduleResult
     from minescheduling._underground import UndergroundActivityScheduleResult
 
-    i64 = lambda v: np.ascontiguousarray(v, dtype=np.int64)
     if isinstance(schedule, UndergroundActivityScheduleResult):
-        kinds = [_KINDS[int(k)] for k in schedule.activity_kind]
-        cols = _ext._gantt_rows(
-            i64(schedule.activity_id),
-            kinds,
-            i64(schedule.level),
-            i64(schedule.start_period),
-            i64(schedule.finish_period),
+        args = (
+            _i64(schedule.activity_id),
+            [_KINDS[int(k)] for k in schedule.activity_kind],
+            _i64(schedule.level),
+            _i64(schedule.start_period),
+            _i64(schedule.finish_period),
         )
     elif isinstance(schedule, UndergroundStrategicScheduleResult):
-        sid = i64(schedule.stope_id)
-        lvl = i64(schedule.stope_level)
-        mine, fill = i64(schedule.stope_period), i64(schedule.fill_period)
-        m = len(sid)
-        cols = _ext._gantt_rows(
+        sid, lvl = _i64(schedule.stope_id), _i64(schedule.stope_level)
+        periods = np.concatenate([_i64(schedule.stope_period), _i64(schedule.fill_period)])
+        args = (
             np.concatenate([sid, sid]),
-            ["stope"] * m + ["backfill"] * m,
+            ["stope"] * len(sid) + ["backfill"] * len(sid),
             np.concatenate([lvl, lvl]),
-            np.concatenate([mine, fill]),
-            np.concatenate([mine, fill]),
+            periods,
+            periods,
         )
     elif isinstance(schedule, ShortTermScheduleResult):
         t = schedule.table()
         level = (
-            i64(np.round(schedule.attribute("level")))
+            _i64(np.round(schedule.attribute("level")))
             if "level" in schedule.attribute_names
             else np.zeros(len(t), dtype=np.int64)
         )
-        cols = _ext._gantt_rows(
+        args = (
             np.arange(len(t), dtype=np.int64),
             ["unit"] * len(t),
             level,
-            i64(t["first_bucket"]),
-            i64(t["last_bucket"]),
+            _i64(t["first_bucket"]),
+            _i64(t["last_bucket"]),
         )
     else:
         raise InvalidInput(f"activity_gantt_table cannot read a {type(schedule).__name__}")
+    cols = _ext._gantt_rows(*args)
     cols["kind"] = np.array(cols["kind"], dtype=str)
     return Table(cols)

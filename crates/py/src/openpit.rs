@@ -5,495 +5,106 @@ use std::collections::BTreeMap;
 use minescheduling_core::toposort::{CapacityMode, TopoSortVariant, Weighting};
 use minescheduling_core::{BzSettings, UnitSettings};
 use minescheduling_openpit::{
-    BlockInput, DbsSettings, GridShape, OpenPitSchedule, PhaseBenchmark, PhaseDesign,
-    PhaseSettings, PhaseSource, benchmark_designed_phases, generate_schedule_phases,
-    schedule_openpit_dbs, schedule_phase_benches, schedule_sequenced_phase_benches,
+    DbsSettings, GridShape, OpenPitSchedule, PhaseBenchmark, PhaseDesign, PhaseSettings,
+    PhaseSource, benchmark_designed_phases, generate_schedule_phases, schedule_openpit_dbs,
+    schedule_phase_benches, schedule_sequenced_phase_benches,
 };
-use numpy::{
-    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
-};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::convert::{clone_inners, frozen1, opt_vec, read_arcs, read_blocks, set_frozen, wrap};
 use crate::inputs::{PyCapacityLimit, PyDestinationRule, PyHorizon};
 use crate::stochastic::PyStochasticSchedule;
-use crate::{frozen, invalid, to_py};
+use crate::{invalid, to_py};
 
-fn frozen2<'py>(
-    py: Python<'py>,
-    values: Vec<f64>,
-    cols: usize,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let rows = values.len().checked_div(cols).unwrap_or(0);
-    let array = PyArray1::from_vec(py, values).reshape([rows, cols])?;
-    array.getattr("flags")?.setattr("writeable", false)?;
-    Ok(array)
-}
-
-pub(crate) fn read_arcs(arcs: &PyReadonlyArray2<i64>, n: usize) -> PyResult<Vec<(u32, u32)>> {
-    let shape = arcs.shape();
-    if shape[1] != 2 {
-        return Err(invalid(format!(
-            "precedence_arcs must have shape (E, 2); got ({}, {})",
-            shape[0], shape[1]
-        )));
+py_class!(PySchedule, "_OpenPitSchedule", OpenPitSchedule, {
+    getters {
+        call usize { num_blocks, num_periods }
+        coords coords (coords);
+        arr1 f64 { tonnes, value, expected_extraction_time }
+        arr1 i32 { period, destination }
+        arr2 lp_fractions (|s| s.lp_fractions.clone(), s.num_periods()) -> f64;
+        copy f64 { npv, lp_upper_bound, master_lower_bound, gap_abs, gap_rel, toposort_threshold }
+        copy usize { bz_iterations }
+        clone String { method }
+        clone Option<String> { mip_status }
+        copy u64 { seed }
+        wrap horizon (PyHorizon);
+        call Vec<String> { destination_names }
+        wrap_vec destinations (PyDestinationRule);
+        custom attribute_names (|s| s.attributes.keys().cloned().collect()) -> Vec<String>;
     }
-    let flat = arcs.as_slice()?;
-    let mut out = Vec::with_capacity(shape[0]);
-    for (row, pair) in flat.chunks_exact(2).enumerate() {
-        let (a, b) = (pair[0], pair[1]);
-        if a < 0 || b < 0 || a >= n as i64 || b >= n as i64 {
-            return Err(invalid(format!(
-                "precedence arc {row} = ({a}, {b}) is outside [0, {n})"
-            )));
-        }
-        out.push((a as u32, b as u32));
-    }
-    Ok(out)
-}
-
-pub(crate) fn read_blocks(
-    coords: &PyReadonlyArray2<f64>,
-    tonnes: &PyReadonlyArray1<f64>,
-    attributes: &BTreeMap<String, PyReadonlyArray1<f64>>,
-) -> PyResult<BlockInput> {
-    let shape = coords.shape();
-    if shape[1] != 3 {
-        return Err(invalid(format!(
-            "coords must have shape (N, 3); got ({}, {})",
-            shape[0], shape[1]
-        )));
-    }
-    let coords = coords
-        .as_slice()?
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
-    let mut attrs = BTreeMap::new();
-    for (name, values) in attributes {
-        attrs.insert(name.clone(), values.as_slice()?.to_vec());
-    }
-    Ok(BlockInput {
-        coords,
-        tonnes: tonnes.as_slice()?.to_vec(),
-        attributes: attrs,
-    })
-}
-
-/// Rust-side open-pit schedule. `minescheduling.OpenPitScheduleResult` wraps it.
-#[pyclass(module = "minescheduling", name = "_OpenPitSchedule", frozen)]
-pub struct PySchedule {
-    pub(crate) inner: OpenPitSchedule,
-}
-
-#[pymethods]
-impl PySchedule {
-    #[getter]
-    fn num_blocks(&self) -> usize {
-        self.inner.num_blocks()
-    }
-
-    #[getter]
-    fn num_periods(&self) -> usize {
-        self.inner.num_periods()
-    }
-
-    #[getter]
-    fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        frozen2(py, self.inner.coords.iter().flatten().copied().collect(), 3)
-    }
-
-    #[getter]
-    fn tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.tonnes.clone())
-    }
-
-    #[getter]
-    fn value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.value.clone())
-    }
-
-    #[getter]
-    fn period<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.period.clone())
-    }
-
-    #[getter]
-    fn destination<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.destination.clone())
-    }
-
-    #[getter]
-    fn lp_fractions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        frozen2(
-            py,
-            self.inner.lp_fractions.clone(),
-            self.inner.num_periods(),
-        )
-    }
-
-    #[getter]
-    fn expected_extraction_time<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.expected_extraction_time.clone())
-    }
-
-    #[getter]
-    fn npv(&self) -> f64 {
-        self.inner.npv
-    }
-
-    #[getter]
-    fn lp_upper_bound(&self) -> f64 {
-        self.inner.lp_upper_bound
-    }
-
-    #[getter]
-    fn master_lower_bound(&self) -> f64 {
-        self.inner.master_lower_bound
-    }
-
-    #[getter]
-    fn gap_abs(&self) -> f64 {
-        self.inner.gap_abs
-    }
-
-    #[getter]
-    fn gap_rel(&self) -> f64 {
-        self.inner.gap_rel
-    }
-
-    #[getter]
-    fn bz_iterations(&self) -> usize {
-        self.inner.bz_iterations
-    }
-
-    #[getter]
-    fn method(&self) -> String {
-        self.inner.method.clone()
-    }
-
-    #[getter]
-    fn mip_status(&self) -> Option<String> {
-        self.inner.mip_status.clone()
-    }
-
-    #[getter]
-    fn toposort_threshold(&self) -> f64 {
-        self.inner.toposort_threshold
-    }
-
-    #[getter]
-    fn seed(&self) -> u64 {
-        self.inner.seed
-    }
-
-    #[getter]
-    fn horizon(&self) -> PyHorizon {
-        PyHorizon {
-            inner: self.inner.horizon.clone(),
-        }
-    }
-
-    #[getter]
-    fn destination_names(&self) -> Vec<String> {
-        self.inner.destination_names()
-    }
-
-    #[getter]
-    fn destinations(&self) -> Vec<PyDestinationRule> {
-        self.inner
-            .destinations
-            .iter()
-            .map(|d| PyDestinationRule { inner: d.clone() })
-            .collect()
-    }
-
-    #[getter]
-    fn attribute_names(&self) -> Vec<String> {
-        self.inner.attributes.keys().cloned().collect()
-    }
-
-    fn attribute<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        match self.inner.attributes.get(name) {
-            Some(v) => frozen(py, v.clone()),
-            None => Err(crate::raise(
-                "MissingColumn",
-                format!("the schedule has no attribute {name:?}"),
-            )),
-        }
-    }
-
-    /// Period summary columns: tonnes and metal by destination, cash flow, discounted cash flow.
-    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let s = self.inner.summary();
-        let (tt, nd, na) = (s.num_periods, s.destination_names.len(), s.attributes.len());
-        let out = PyDict::new(py);
-        out.set_item("mined_tonnes", frozen(py, s.mined_tonnes.clone())?)?;
-        for (d, name) in s.destination_names.iter().enumerate() {
-            let col: Vec<f64> = (0..tt).map(|t| s.destination_tonnes[t * nd + d]).collect();
-            out.set_item(format!("{name}_tonnes"), frozen(py, col)?)?;
-        }
-        for (a, attr) in s.attributes.iter().enumerate() {
-            let col: Vec<f64> = (0..tt).map(|t| s.mined_metal[t * na + a]).collect();
-            out.set_item(format!("mined_{attr}_metal"), frozen(py, col)?)?;
+    attr(attributes, "attribute");
+    verify(verify_balance);
+    std(inner, direct);
+    extra {
+        /// Period summary columns: tonnes and metal by destination, cash flow, discounted cash flow.
+        fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let s = self.inner.summary();
+            let (tt, nd, na) = (s.num_periods, s.destination_names.len(), s.attributes.len());
+            let out = PyDict::new(py);
+            out.set_item("mined_tonnes", frozen1(py, s.mined_tonnes.clone())?)?;
             for (d, name) in s.destination_names.iter().enumerate() {
-                let col: Vec<f64> = (0..tt)
-                    .map(|t| s.destination_metal[(t * nd + d) * na + a])
-                    .collect();
-                out.set_item(format!("{name}_{attr}_metal"), frozen(py, col)?)?;
+                out.set_item(format!("{name}_tonnes"), frozen1(py, (0..tt).map(|t| s.destination_tonnes[t * nd + d]).collect())?)?;
             }
+            for (a, attr) in s.attributes.iter().enumerate() {
+                out.set_item(format!("mined_{attr}_metal"), frozen1(py, (0..tt).map(|t| s.mined_metal[t * na + a]).collect())?)?;
+                for (d, name) in s.destination_names.iter().enumerate() {
+                    let col = (0..tt).map(|t| s.destination_metal[(t * nd + d) * na + a]).collect();
+                    out.set_item(format!("{name}_{attr}_metal"), frozen1(py, col)?)?;
+                }
+            }
+            set_frozen(py, &out, [
+                ("cash_flow", s.cash_flow.clone()),
+                ("discounted_cash_flow", s.discounted_cash_flow.clone()),
+            ])?;
+            Ok(out)
         }
-        out.set_item("cash_flow", frozen(py, s.cash_flow.clone())?)?;
-        out.set_item(
-            "discounted_cash_flow",
-            frozen(py, s.discounted_cash_flow.clone())?,
-        )?;
-        Ok(out)
     }
+});
 
-    fn verify_balance(&self) -> PyResult<f64> {
-        self.inner.verify_balance().map_err(to_py)
+py_class!(PyPhaseDesign, "PhaseDesignResult", PhaseDesign, {
+    getters {
+        arr1 i32 { phase_id, parent_phase }
+        arr1 f64 { thresholds, phase_tonnes }
+        copy usize { num_phases }
+        copy f64 { deferred_tonnes, width_loss_tonnes, width_loss_value, clustering_cost, v_lp, v_dbs }
+        arr1_map empty_phases (|s| s.empty_phases.iter().map(|&p| p as i64).collect()) -> i64;
+        copy Option<bool> { width_mip_optimal }
+        opt_nan { v_sd_undesigned }
+        custom v_sd_undesigned_k_pm1 (|s| {
+            let (a, b) = s.v_sd_undesigned_k_pm1;
+            (a.unwrap_or(f64::NAN), b.unwrap_or(f64::NAN))
+        }) -> (f64, f64);
+        arr_vec1 f64 { component_tonnes }
     }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
+    std(inner, direct);
+    extra {
+        fn __repr__(&self) -> String {
+            format!("PhaseDesignResult({} phases, width loss {} t)", self.inner.num_phases, self.inner.width_loss_tonnes)
+        }
     }
+});
 
-    #[staticmethod]
-    fn from_json(data: &str) -> PyResult<Self> {
-        OpenPitSchedule::from_json(data)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
+py_class!(PyPhaseBenchmark, "_PhaseBenchmark", PhaseBenchmark, {
+    getters {
+        copy f64 { v_lp }
+        opt_nan v_lp_design (schedule_driven.v_lp_design);
+        opt_nan_call v_sd (schedule_driven.npv);
+        opt_nan v_lp_design_ns (nested_shell.v_lp_design);
+        opt_nan_call v_ns (nested_shell.npv);
+        opt_nan_call design_effect (design_effect);
+        copy usize { bench_lag }
+        arr1_map design_blocks (|s| s.schedule_driven.blocks.iter().map(|&i| i as i64).collect()) -> i64;
+        arr1_map nested_shell_blocks (|s| s.nested_shell.blocks.iter().map(|&i| i as i64).collect()) -> i64;
+        copy design_tonnes (schedule_driven.tonnes) -> f64;
+        copy nested_shell_tonnes (nested_shell.tonnes) -> f64;
+        wrap_opt design_schedule (PySchedule, schedule_driven.schedule);
+        wrap_opt nested_shell_schedule (PySchedule, nested_shell.schedule);
     }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|o| o.get().inner == self.inner)
-    }
-}
-
-#[pyclass(module = "minescheduling", name = "PhaseDesignResult", frozen)]
-pub struct PyPhaseDesign {
-    inner: PhaseDesign,
-}
-
-#[pymethods]
-impl PyPhaseDesign {
-    #[getter]
-    fn phase_id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.phase_id.clone())
-    }
-
-    #[getter]
-    fn thresholds<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.thresholds.clone())
-    }
-
-    #[getter]
-    fn phase_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.phase_tonnes.clone())
-    }
-
-    #[getter]
-    fn num_phases(&self) -> usize {
-        self.inner.num_phases
-    }
-
-    #[getter]
-    fn deferred_tonnes(&self) -> f64 {
-        self.inner.deferred_tonnes
-    }
-
-    #[getter]
-    fn width_loss_tonnes(&self) -> f64 {
-        self.inner.width_loss_tonnes
-    }
-
-    #[getter]
-    fn width_loss_value(&self) -> f64 {
-        self.inner.width_loss_value
-    }
-
-    #[getter]
-    fn empty_phases<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        frozen(
-            py,
-            self.inner.empty_phases.iter().map(|&p| p as i64).collect(),
-        )
-    }
-
-    #[getter]
-    fn width_mip_optimal(&self) -> Option<bool> {
-        self.inner.width_mip_optimal
-    }
-
-    #[getter]
-    fn clustering_cost(&self) -> f64 {
-        self.inner.clustering_cost
-    }
-
-    #[getter]
-    fn v_lp(&self) -> f64 {
-        self.inner.v_lp
-    }
-
-    #[getter]
-    fn v_dbs(&self) -> f64 {
-        self.inner.v_dbs
-    }
-
-    #[getter]
-    fn v_sd_undesigned(&self) -> f64 {
-        self.inner.v_sd_undesigned.unwrap_or(f64::NAN)
-    }
-
-    #[getter]
-    fn v_sd_undesigned_k_pm1(&self) -> (f64, f64) {
-        let (a, b) = self.inner.v_sd_undesigned_k_pm1;
-        (a.unwrap_or(f64::NAN), b.unwrap_or(f64::NAN))
-    }
-
-    #[getter]
-    fn parent_phase<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.parent_phase.clone())
-    }
-
-    #[getter]
-    fn component_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyArray1<f64>>>> {
-        self.inner
-            .component_tonnes
-            .iter()
-            .map(|c| frozen(py, c.clone()))
-            .collect()
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(data: &str) -> PyResult<Self> {
-        PhaseDesign::from_json(data)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|o| o.get().inner == self.inner)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "PhaseDesignResult({} phases, width loss {} t)",
-            self.inner.num_phases, self.inner.width_loss_tonnes
-        )
-    }
-}
-
-/// Rust-side phase benchmark. `minescheduling.PhaseBenchmarkResult` wraps it.
-#[pyclass(module = "minescheduling", name = "_PhaseBenchmark", frozen)]
-pub struct PyPhaseBenchmark {
-    inner: PhaseBenchmark,
-}
-
-fn nan(v: Option<f64>) -> f64 {
-    v.unwrap_or(f64::NAN)
-}
-
-#[pymethods]
-impl PyPhaseBenchmark {
-    #[getter]
-    fn v_lp(&self) -> f64 {
-        self.inner.v_lp
-    }
-
-    #[getter]
-    fn v_lp_design(&self) -> f64 {
-        nan(self.inner.schedule_driven.v_lp_design)
-    }
-
-    #[getter]
-    fn v_sd(&self) -> f64 {
-        nan(self.inner.schedule_driven.npv())
-    }
-
-    #[getter]
-    fn v_lp_design_ns(&self) -> f64 {
-        nan(self.inner.nested_shell.v_lp_design)
-    }
-
-    #[getter]
-    fn v_ns(&self) -> f64 {
-        nan(self.inner.nested_shell.npv())
-    }
-
-    #[getter]
-    fn design_effect(&self) -> f64 {
-        nan(self.inner.design_effect())
-    }
-
-    #[getter]
-    fn bench_lag(&self) -> usize {
-        self.inner.bench_lag
-    }
-
-    #[getter]
-    fn design_blocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        let b = &self.inner.schedule_driven.blocks;
-        frozen(py, b.iter().map(|&i| i as i64).collect())
-    }
-
-    #[getter]
-    fn nested_shell_blocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        let b = &self.inner.nested_shell.blocks;
-        frozen(py, b.iter().map(|&i| i as i64).collect())
-    }
-
-    #[getter]
-    fn design_tonnes(&self) -> f64 {
-        self.inner.schedule_driven.tonnes
-    }
-
-    #[getter]
-    fn nested_shell_tonnes(&self) -> f64 {
-        self.inner.nested_shell.tonnes
-    }
-
-    #[getter]
-    fn design_schedule(&self) -> Option<PySchedule> {
-        let s = self.inner.schedule_driven.schedule.clone();
-        s.map(|inner| PySchedule { inner })
-    }
-
-    #[getter]
-    fn nested_shell_schedule(&self) -> Option<PySchedule> {
-        let s = self.inner.nested_shell.schedule.clone();
-        s.map(|inner| PySchedule { inner })
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(data: &str) -> PyResult<Self> {
-        PhaseBenchmark::from_json(data)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|o| o.get().inner == self.inner)
-    }
-}
+    std(inner, direct);
+});
 
 #[pyfunction]
 #[pyo3(signature = (schedule, arcs, design_phase, design_fraction, shell_phase, shell_fraction, bench_lag))]
@@ -508,13 +119,10 @@ fn _benchmark_designed_phases(
     bench_lag: usize,
 ) -> PyResult<PyPhaseBenchmark> {
     let sched = &schedule.inner;
-    let arcs = read_arcs(&arcs, sched.num_blocks())?;
+    let arcs = read_arcs(&arcs, "precedence_arcs", Some(sched.num_blocks()))?;
     let (dp, df) = (design_phase.as_slice()?, design_fraction.as_slice()?);
     let (sp, sf) = (shell_phase.as_slice()?, shell_fraction.as_slice()?);
-    let inner = py
-        .detach(|| benchmark_designed_phases(sched, &arcs, (dp, df), (sp, sf), bench_lag))
-        .map_err(to_py)?;
-    Ok(PyPhaseBenchmark { inner })
+    wrap(py.detach(|| benchmark_designed_phases(sched, &arcs, (dp, df), (sp, sf), bench_lag)))
 }
 
 pub(crate) fn engine(
@@ -555,10 +163,10 @@ pub(crate) fn read_variants(args: Vec<VariantArg>) -> PyResult<Vec<TopoSortVaria
     args.into_iter()
         .map(|arg| match arg {
             VariantArg::Row(row) => TopoSortVariant::table3(row),
-            VariantArg::Spec((weighting, capacity, guide, ore_first, allow_waste, rearrange)) => {
+            VariantArg::Spec((w, c, guide, ore_first, allow_waste, rearrange)) => {
                 TopoSortVariant::new(
-                    Weighting::parse(&weighting)?,
-                    CapacityMode::parse(&capacity)?,
+                    Weighting::parse(&w)?,
+                    CapacityMode::parse(&c)?,
                     guide,
                     ore_first,
                     allow_waste,
@@ -595,10 +203,12 @@ fn _schedule_openpit_dbs(
     diamond_cuts: bool,
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
-    let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
-    let horizon = horizon.inner.clone();
-    let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
-    let caps: Vec<_> = capacities.iter().map(|c| c.inner.clone()).collect();
+    let arcs = read_arcs(&arcs, "precedence_arcs", Some(blocks.tonnes.len()))?;
+    let (horizon, dests, caps) = (
+        horizon.inner.clone(),
+        clone_inners(&destinations),
+        clone_inners(&capacities),
+    );
     let settings = DbsSettings {
         engine: UnitSettings {
             toposort_variants: read_variants(toposort_variants)?,
@@ -617,10 +227,7 @@ fn _schedule_openpit_dbs(
         },
         sinking_rate_benches_per_period: sinking_rate,
     };
-    let inner = py
-        .detach(|| schedule_openpit_dbs(blocks, arcs, &horizon, &dests, &caps, &settings))
-        .map_err(to_py)?;
-    Ok(PySchedule { inner })
+    wrap(py.detach(|| schedule_openpit_dbs(blocks, arcs, &horizon, &dests, &caps, &settings)))
 }
 
 #[pyfunction]
@@ -652,10 +259,7 @@ fn _generate_schedule_phases(
                 y_lp: &s.y_lp,
                 num_periods: s.num_periods(),
                 lp_upper_bound: s.lp_upper_bound.ok_or_else(|| {
-                    invalid(
-                        "an evaluated stochastic schedule has no LP fractions; phases need one \
-                         from schedule_stochastic",
-                    )
+                    invalid("an evaluated stochastic schedule has no LP fractions; phases need one from schedule_stochastic")
                 })?,
                 objective: s.objective,
                 value: &s.expected_value,
@@ -668,16 +272,13 @@ fn _generate_schedule_phases(
         PhaseSource::Schedules(r) => r[0].num_blocks(),
         PhaseSource::Stochastic { value, .. } => value.len(),
     };
-    let arcs = read_arcs(&arcs, n)?;
-    let tonnes = match tonnes {
-        Some(t) => Some(t.as_slice()?.to_vec()),
-        None => None,
+    let arcs = read_arcs(&arcs, "precedence_arcs", Some(n))?;
+    let tonnes = opt_vec(tonnes.as_ref())?;
+    let grid = GridShape {
+        count,
+        size,
+        index: opt_vec(index.as_ref())?,
     };
-    let index = match index {
-        Some(i) => Some(i.as_slice()?.to_vec()),
-        None => None,
-    };
-    let grid = GridShape { count, size, index };
     let settings = PhaseSettings {
         min_mining_width_m,
         min_pushback_width_m,
@@ -687,10 +288,7 @@ fn _generate_schedule_phases(
         bench_lag,
         exact_width_mip,
     };
-    let inner = py
-        .detach(|| generate_schedule_phases(&source, arcs, tonnes, &grid, &settings))
-        .map_err(to_py)?;
-    Ok(PyPhaseDesign { inner })
+    wrap(py.detach(|| generate_schedule_phases(&source, arcs, tonnes, &grid, &settings)))
 }
 
 #[pyfunction]
@@ -715,16 +313,16 @@ fn _schedule_phase_benches(
     diamond_cuts: bool,
 ) -> PyResult<PySchedule> {
     let blocks = read_blocks(&coords, &tonnes, &attributes)?;
-    let arcs = read_arcs(&arcs, blocks.tonnes.len())?;
-    let phase_id = phase_id.as_slice()?.to_vec();
-    let bin_sequence = match &bin_sequence {
-        Some(b) => Some(b.as_slice()?.to_vec()),
-        None => None,
-    };
-    let horizon = horizon.inner.clone();
-    let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
-    let caps: Vec<_> = capacities.iter().map(|c| c.inner.clone()).collect();
-    let defaults = UnitSettings::default();
+    let arcs = read_arcs(&arcs, "precedence_arcs", Some(blocks.tonnes.len()))?;
+    let (phase_id, bin_sequence) = (
+        phase_id.as_slice()?.to_vec(),
+        opt_vec(bin_sequence.as_ref())?,
+    );
+    let (horizon, dests, caps) = (
+        horizon.inner.clone(),
+        clone_inners(&destinations),
+        clone_inners(&capacities),
+    );
     let settings = DbsSettings {
         engine: UnitSettings {
             exact_threshold: exact_threshold_block_periods,
@@ -732,21 +330,18 @@ fn _schedule_phase_benches(
             seed,
             capacity_probing,
             diamond_cuts,
-            ..defaults
+            ..UnitSettings::default()
         },
         sinking_rate_benches_per_period: sinking_rate,
     };
-    let inner = py
-        .detach(|| match &bin_sequence {
-            Some(bins) => schedule_sequenced_phase_benches(
-                blocks, &phase_id, bins, arcs, &horizon, &dests, &caps, bench_lag, &settings,
-            ),
-            None => schedule_phase_benches(
-                blocks, &phase_id, arcs, &horizon, &dests, &caps, bench_lag, &settings,
-            ),
-        })
-        .map_err(to_py)?;
-    Ok(PySchedule { inner })
+    wrap(py.detach(|| match &bin_sequence {
+        Some(bins) => schedule_sequenced_phase_benches(
+            blocks, &phase_id, bins, arcs, &horizon, &dests, &caps, bench_lag, &settings,
+        ),
+        None => schedule_phase_benches(
+            blocks, &phase_id, arcs, &horizon, &dests, &caps, bench_lag, &settings,
+        ),
+    }))
 }
 
 /// Exact 1D clustering, exposed for tests: segment ends and cost.
@@ -761,14 +356,7 @@ fn _cluster_1d(
     minescheduling_openpit::cluster_1d(&values, &masses, k, lower, upper).map_err(to_py)
 }
 
-pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(_cluster_1d, m)?)?;
-    m.add_class::<PySchedule>()?;
-    m.add_class::<PyPhaseDesign>()?;
-    m.add_class::<PyPhaseBenchmark>()?;
-    m.add_function(wrap_pyfunction!(_benchmark_designed_phases, m)?)?;
-    m.add_function(wrap_pyfunction!(_schedule_openpit_dbs, m)?)?;
-    m.add_function(wrap_pyfunction!(_generate_schedule_phases, m)?)?;
-    m.add_function(wrap_pyfunction!(_schedule_phase_benches, m)?)?;
-    Ok(())
-}
+register_module!(
+    classes: [PySchedule, PyPhaseDesign, PyPhaseBenchmark],
+    fns: [_cluster_1d, _benchmark_designed_phases, _schedule_openpit_dbs, _generate_schedule_phases, _schedule_phase_benches]
+);

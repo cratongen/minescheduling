@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use mineplanning_core::NeumaierSum;
 use mineplanning_solver::{LpModel, LpSettings, LpStatus, Sense, SimplexSolver};
 use minescheduling_core::economics::{check_blocks, check_destinations};
+use minescheduling_core::error::{check_len, invalid};
 use minescheduling_core::memory::ensure_budget;
 use minescheduling_core::toposort::{
     TopoSortVariant, clean_fractions, expected_extraction_time, repair_upper, reverse_topological,
@@ -26,7 +27,8 @@ use minescheduling_core::toposort::{
 };
 use minescheduling_core::{
     BlockEconomics, CapacityLimit, CapacityTarget, DestinationRule, Horizon, PrecedenceGraph,
-    Problem, Result, SchedulingError, SideRow, UnitSettings, evaluate_blocks, schedule_units,
+    Problem, Result, SchedulingError, SideRow, UnitSettings, capacity_rows, evaluate_blocks,
+    impl_json, schedule_units,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,10 +37,6 @@ use crate::dbs::{BlockInput, bench_ranks};
 use crate::restricted::{RestrictedMilp, solve_restricted};
 use crate::slp_mixing::{SlpSettings, mixing_pass};
 use crate::stockpile::{StockpileSpec, bin_edges, bin_of};
-
-fn bad(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
 
 /// Inventory below this many tonnes has no defined mixed grade.
 pub const EMPTY_TONNES: f64 = 1e-6;
@@ -164,16 +162,6 @@ impl Model {
     }
 }
 
-fn check_period_list(name: &str, upper: &[Option<f64>], tt: usize) -> Result<()> {
-    if upper.len() != tt {
-        return Err(bad(format!(
-            "capacity {name:?} has {} periods; the horizon has {tt}",
-            upper.len()
-        )));
-    }
-    Ok(())
-}
-
 pub fn prepare_model(
     blocks: &mut BlockInput,
     horizon: &Horizon,
@@ -182,8 +170,7 @@ pub fn prepare_model(
     caps: &[CapacityLimit],
     blending: &[BlendingConstraint],
 ) -> Result<Model> {
-    let n = blocks.tonnes.len();
-    let tt = horizon.num_periods();
+    let (n, tt) = (blocks.tonnes.len(), horizon.num_periods());
     check_destinations(dests)?;
     let mut needed: Vec<String> = dests
         .iter()
@@ -207,46 +194,14 @@ pub fn prepare_model(
         spec.validate()?;
         let name = &spec.name;
         if specs[..k].iter().any(|o| &o.name == name) || dests.iter().any(|d| &d.name == name) {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "stockpile name {name:?} repeats another stockpile or destination name"
             )));
         }
-        let mut reclaim = Vec::new();
-        for rd in &spec.reclaim_destinations {
-            let d = dests.iter().position(|d| &d.name == rd).ok_or_else(|| {
-                bad(format!(
-                    "stockpile {name:?} reclaims to {rd:?}, which is not a destination"
-                ))
-            })?;
-            if !dests[d].kind.is_processing() {
-                return Err(bad(format!(
-                    "stockpile {name:?} reclaims to waste destination {rd:?}"
-                )));
-            }
-            if reclaim.contains(&d) {
-                return Err(bad(format!("stockpile {name:?} names {rd:?} twice")));
-            }
-            reclaim.push(d);
-        }
+        let reclaim = spec.resolve_reclaim(dests)?;
         let q = qof(&spec.binning_attribute);
         let g = &attrs[q];
-        // The default floor is the grade at which reclaiming to the best such destination pays.
-        let floor = spec.min_grade.unwrap_or_else(|| {
-            reclaim
-                .iter()
-                .filter(|&&d| dest_metal[d] == Some(q))
-                .map(|&d| {
-                    let pay = dests[d].recovery * dests[d].net_price;
-                    if pay > 0.0 {
-                        (dests[d].processing_cost_per_t + spec.reclaim_cost_per_t) / pay
-                    } else {
-                        f64::INFINITY
-                    }
-                })
-                .fold(f64::NEG_INFINITY, |a, b| {
-                    if a == f64::NEG_INFINITY { b } else { a.min(b) }
-                })
-        });
+        let floor = spec.default_floor(dests, &reclaim, &dest_metal, q);
         let ceiling = spec.max_grade.unwrap_or(f64::INFINITY);
         let eligible: Vec<usize> = (0..n)
             .filter(|&i| tonnes[i] > 0.0 && g[i] >= floor && g[i] <= ceiling)
@@ -311,9 +266,12 @@ pub fn prepare_model(
     let mut out_caps = Vec::with_capacity(caps.len());
     for (r, cap) in caps.iter().enumerate() {
         if caps[..r].iter().any(|c| c.name == cap.name) {
-            return Err(bad(format!("capacity name {:?} appears twice", cap.name)));
+            return Err(invalid(format!(
+                "capacity name {:?} appears twice",
+                cap.name
+            )));
         }
-        check_period_list(&cap.name, &cap.upper, tt)?;
+        check_len(cap.upper.len(), tt, &format!("capacity {:?}", cap.name))?;
         let kind = match cap.parsed_target() {
             CapacityTarget::TotalTonnes => CapKind::Total,
             CapacityTarget::DestinationTonnes(name) => {
@@ -322,7 +280,7 @@ pub fn prepare_model(
                 } else if let Some(k) = specs.iter().position(|s| s.name == name) {
                     CapKind::Pile(k)
                 } else {
-                    return Err(bad(format!(
+                    return Err(invalid(format!(
                         "capacity {:?} names {name:?}, which is neither a destination nor a stockpile",
                         cap.name
                     )));
@@ -351,13 +309,13 @@ pub fn prepare_model(
             .iter()
             .position(|d| d.name == b.destination)
             .ok_or_else(|| {
-                bad(format!(
+                invalid(format!(
                     "blending names destination {:?}, which is not in the list",
                     b.destination
                 ))
             })?;
         if !dests[d].kind.is_processing() {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "blending bound at waste destination {:?}",
                 b.destination
             )));
@@ -626,42 +584,46 @@ pub fn build_lp(
                 let si = m.sidx(k, j, t);
                 let sc = s_col[si].unwrap();
                 cap_row.push((sc, 1.0));
-                let mut e = vec![(sc, 1.0)];
-                if t > 0 {
-                    e.push((s_col[si - 1].unwrap(), -1.0));
-                }
                 let inflow: Vec<(usize, usize)> = by_t[t]
                     .iter()
                     .filter(|&&(i, s, _)| s == nd + k && pile.bin_of[i] == j as i32)
                     .map(|&(i, _, c)| (i, c))
                     .collect();
-                e.extend(inflow.iter().map(|&(i, c)| (c, -m.tonnes[i])));
-                for &d in &pile.reclaim {
-                    e.push((r[m.ridx(k, j, d, t)].unwrap(), 1.0));
-                }
-                lp.add_row(0.0, 0.0, &e)?;
+                let add_balance = |lp: &mut LpModel,
+                                   cur: usize,
+                                   prev: Option<usize>,
+                                   weight: &dyn Fn(usize) -> f64,
+                                   out_col: &dyn Fn(usize) -> usize|
+                 -> Result<()> {
+                    let mut e = vec![(cur, 1.0)];
+                    if let Some(p) = prev {
+                        e.push((p, -1.0));
+                    }
+                    e.extend(inflow.iter().map(|&(i, c)| (c, -weight(i))));
+                    e.extend(pile.reclaim.iter().map(|&d| (out_col(d), 1.0)));
+                    lp.add_row(0.0, 0.0, &e)?;
+                    Ok(())
+                };
+                add_balance(
+                    &mut lp,
+                    sc,
+                    (t > 0).then(|| s_col[si - 1].unwrap()),
+                    &|i| m.tonnes[i],
+                    &|d| r[m.ridx(k, j, d, t)].unwrap(),
+                )?;
                 if let Some(mx) = mix {
                     for &q in &m.mix_attrs {
-                        let cc = c_col[si * nq + q].unwrap();
-                        let mut e = vec![(cc, 1.0)];
-                        if t > 0 {
-                            e.push((c_col[(si - 1) * nq + q].unwrap(), -1.0));
-                        }
-                        e.extend(
-                            inflow
-                                .iter()
-                                .map(|&(i, c)| (c, -m.tonnes[i] * m.attrs[q][i])),
-                        );
-                        for &d in &pile.reclaim {
-                            e.push((f_col[m.ridx(k, j, d, t) * nq + q].unwrap(), 1.0));
-                        }
-                        lp.add_row(0.0, 0.0, &e)?;
-                        let p0 = mx.pre_tonnes[si];
-                        let g0 = mx.grade[si * nq + q];
+                        add_balance(
+                            &mut lp,
+                            c_col[si * nq + q].unwrap(),
+                            (t > 0).then(|| c_col[(si - 1) * nq + q].unwrap()),
+                            &|i| m.tonnes[i] * m.attrs[q][i],
+                            &|d| f_col[m.ridx(k, j, d, t) * nq + q].unwrap(),
+                        )?;
+                        let (p0, g0) = (mx.pre_tonnes[si], mx.grade[si * nq + q]);
                         for &d in &pile.reclaim {
                             let ri = m.ridx(k, j, d, t);
-                            let fc = f_col[ri * nq + q].unwrap();
-                            let rc = r[ri].unwrap();
+                            let (fc, rc) = (f_col[ri * nq + q].unwrap(), r[ri].unwrap());
                             if p0 < EMPTY_TONNES {
                                 lp.add_row(0.0, 0.0, &[(fc, 1.0), (rc, -bin.mean[q])])?;
                                 continue;
@@ -720,26 +682,20 @@ pub fn build_lp(
                         lp.add_row(lo, up, &e)?;
                     }
                 }
-                CapKind::Total => {
-                    let e: Vec<(usize, f64)> =
-                        by_t[t].iter().map(|&(i, _, c)| (c, m.tonnes[i])).collect();
-                    lp.add_row(lo, up, &e)?;
-                }
-                CapKind::Pile(k) => {
-                    let e: Vec<(usize, f64)> = by_t[t]
-                        .iter()
-                        .filter(|&&(_, s, _)| s == nd + k)
-                        .map(|&(i, _, c)| (c, m.tonnes[i]))
-                        .collect();
-                    lp.add_row(lo, up, &e)?;
-                }
-                CapKind::Dest(d) => {
+                CapKind::Total | CapKind::Pile(_) | CapKind::Dest(_) => {
                     let mut e: Vec<(usize, f64)> = by_t[t]
                         .iter()
-                        .filter(|&&(_, s, _)| s == d)
+                        .filter(|&&(_, s, _)| match cap.kind {
+                            CapKind::Total => true,
+                            CapKind::Pile(k) => s == nd + k,
+                            CapKind::Dest(d) => s == d,
+                            CapKind::Metal(_) => unreachable!(),
+                        })
                         .map(|&(i, _, c)| (c, m.tonnes[i]))
                         .collect();
-                    e.extend(reclaim_into(d, t).into_iter().map(|(_, _, c)| (c, 1.0)));
+                    if let CapKind::Dest(d) = cap.kind {
+                        e.extend(reclaim_into(d, t).into_iter().map(|(_, _, c)| (c, 1.0)));
+                    }
                     lp.add_row(lo, up, &e)?;
                 }
             }
@@ -842,8 +798,8 @@ pub fn plan_from(m: &Model, period: &[i32], vars: &LpVars, x: &[f64]) -> Plan {
 pub fn inflows(m: &Model, plan: &Plan) -> (Vec<f64>, Vec<f64>) {
     let (nd, ns, nq) = (m.nd(), m.sinks(), m.attrs.len());
     let len = m.piles.len() * m.jmax * m.tt;
-    let mut tons: Vec<NeumaierSum> = (0..len).map(|_| NeumaierSum::new()).collect();
-    let mut mass: Vec<NeumaierSum> = (0..len * nq).map(|_| NeumaierSum::new()).collect();
+    let mut tons = vec![NeumaierSum::new(); len];
+    let mut mass = vec![NeumaierSum::new(); len * nq];
     for (k, pile) in m.piles.iter().enumerate() {
         for (j, bin) in pile.bins.iter().enumerate() {
             for &i in &bin.members {
@@ -1221,36 +1177,38 @@ impl StockpileSchedule {
         Ok(worst)
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("stockpile schedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let s: Self = serde_json::from_str(text)
-            .map_err(|e| bad(format!("stockpile schedule from_json: {e}")))?;
-        let (n, tt) = (s.num_blocks(), s.num_periods());
+    fn check_json(&self) -> Result<()> {
+        let (n, tt) = (self.num_blocks(), self.num_periods());
         let (nd, nk, jj, nq) = (
-            s.destinations.len(),
-            s.stockpiles.len(),
-            s.max_bins,
-            s.attributes.len(),
+            self.destinations.len(),
+            self.stockpiles.len(),
+            self.max_bins,
+            self.attributes.len(),
         );
-        let ok = s.period.len() == n
-            && s.routing.len() == n * (nd + nk)
-            && s.bin_of.len() == nk * n
-            && s.bin_inflow_tonnes.len() == nk * jj * tt
-            && s.bin_closing_tonnes.len() == nk * jj * tt
-            && s.bin_reclaim_tonnes.len() == nk * jj * nd * tt
-            && s.mixed_grade.len() == nk * jj * tt * nq
-            && s.bin_lower.len() == nk * jj * nq
-            && s.cash_flow.len() == tt;
+        let ok = self.period.len() == n
+            && self.routing.len() == n * (nd + nk)
+            && self.bin_of.len() == nk * n
+            && self.bin_inflow_tonnes.len() == nk * jj * tt
+            && self.bin_closing_tonnes.len() == nk * jj * tt
+            && self.bin_reclaim_tonnes.len() == nk * jj * nd * tt
+            && self.mixed_grade.len() == nk * jj * tt * nq
+            && self.bin_lower.len() == nk * jj * nq
+            && self.cash_flow.len() == tt;
         if !ok {
-            return Err(bad("stockpile schedule from_json: array lengths disagree"));
+            return Err(invalid(
+                "stockpile schedule from_json: array lengths disagree",
+            ));
         }
-        s.verify_balance()?;
-        Ok(s)
+        self.verify_balance()?;
+        Ok(())
     }
 }
+
+impl_json!(
+    StockpileSchedule,
+    "stockpile schedule",
+    StockpileSchedule::check_json
+);
 
 /// Periods of the TopoSort variants for a model whose destinations a routing LP picks
 /// afterwards. The variants see each block at its best destination: `problem` (the mining
@@ -1259,33 +1217,25 @@ impl StockpileSchedule {
 /// the lower limits and the blending rows.
 fn variant_periods(
     m: &Model,
+    caps: &[CapacityLimit],
+    attributes: &BTreeMap<String, Vec<f64>>,
     econ: &BlockEconomics,
     problem: &Problem,
     y: &[f64],
     variants: &[TopoSortVariant],
-) -> Vec<Vec<i32>> {
+) -> Result<Vec<Vec<i32>>> {
     if variants.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let processing = |i: usize| m.dests[econ.destination[i] as usize].kind.is_processing();
-    let mut rows = Vec::new();
-    for (r, cap) in m.caps.iter().enumerate() {
-        let q: Vec<f64> = match cap.kind {
-            CapKind::Total => m.tonnes.clone(),
-            CapKind::Dest(d) => (0..m.n())
-                .map(|i| f64::from(econ.destination[i] as usize == d) * m.tonnes[i])
-                .collect(),
-            CapKind::Metal(a) => (0..m.n())
-                .map(|i| f64::from(processing(i)) * m.tonnes[i] * m.attrs[a][i])
-                .collect(),
-            CapKind::Pile(_) => continue,
-        };
-        rows.push(SideRow {
-            name: format!("capacity {r}"),
-            q,
-            upper: cap.upper.clone(),
-            lower: vec![0.0; m.tt],
-        });
+    let non_pile: Vec<CapacityLimit> = caps
+        .iter()
+        .zip(&m.caps)
+        .filter(|(_, c)| !matches!(c.kind, CapKind::Pile(_)))
+        .map(|(c, _)| c.clone())
+        .collect();
+    let mut rows = capacity_rows(&non_pile, &m.dests, econ, &m.tonnes, attributes, m.tt)?;
+    for row in &mut rows {
+        row.lower.fill(0.0);
     }
     let extraction = m
         .caps
@@ -1298,7 +1248,7 @@ fn variant_periods(
         extraction,
         ..problem.clone()
     };
-    variant_schedules(&routed, y, variants, true)
+    Ok(variant_schedules(&routed, y, variants, true))
 }
 
 /// Routes blocks across destinations and grade-binned stockpiles under capacity and
@@ -1323,12 +1273,7 @@ pub fn schedule_openpit_stockpiles_blending(
     settings: &StockpileSettings,
 ) -> Result<StockpileSchedule> {
     let n = blocks.tonnes.len();
-    if blocks.coords.len() != n {
-        return Err(bad(format!(
-            "coords has {} rows; tonnes has {n}",
-            blocks.coords.len()
-        )));
-    }
+    check_len(blocks.coords.len(), n, "coords")?;
     let variants = &settings.engine.toposort_variants;
     if (settings.alpha_points.is_empty() && variants.is_empty())
         || settings
@@ -1336,13 +1281,13 @@ pub fn schedule_openpit_stockpiles_blending(
             .iter()
             .any(|a| !(*a > 0.0 && *a < 1.0))
     {
-        return Err(bad(
+        return Err(invalid(
             "alpha_points must be values in (0, 1), and non-empty without toposort_variants",
         ));
     }
     settings.slp.validate()?;
     if settings.restricted_milp.is_some() && settings.period.is_some() {
-        return Err(bad(
+        return Err(invalid(
             "restricted_milp schedules the periods; pass it without period",
         ));
     }
@@ -1378,13 +1323,13 @@ pub fn schedule_openpit_stockpiles_blending(
     match &settings.period {
         Some(period) => {
             if period.len() != n || period.iter().any(|&p| p < -1 || p >= tt as i32) {
-                return Err(bad(format!(
+                return Err(invalid(format!(
                     "period needs {n} values in [-1, {tt}); got {} values",
                     period.len()
                 )));
             }
             if !problem.precedence_feasible(period) {
-                return Err(bad("the fixed periods break the precedence arcs"));
+                return Err(invalid("the fixed periods break the precedence arcs"));
             }
             if let Some((r, t, amount)) = problem.worst_violation(&problem.usage(period)) {
                 return Err(SchedulingError::InfeasibleSchedule {
@@ -1436,7 +1381,8 @@ pub fn schedule_openpit_stockpiles_blending(
             // The variants never replace the fallback of thresholds that all fail, so the
             // candidates with variants hold the candidates without them.
             let fallback = candidates.is_empty() && !settings.alpha_points.is_empty();
-            let periods = variant_periods(&m, &econ, &problem, &y, variants);
+            let periods =
+                variant_periods(&m, caps, &blocks.attributes, &econ, &problem, &y, variants)?;
             for (k, period) in periods.into_iter().enumerate() {
                 if problem.violation(&problem.usage(&period)) == 0.0
                     && !candidates.iter().any(|c| c.0 == period)
@@ -1499,46 +1445,45 @@ pub fn schedule_openpit_stockpiles_blending(
     let v_mix_upper_bound = solve_lp(&lp)?.1;
 
     let (plan, ev, v_mix, iters, accepted) = if settings.run_mixing_pass {
-        let out = mixing_pass(&m, &plan0, &ev0, &settings.slp)?;
-        let v = out.1.v_true;
-        (out.0, out.1, Some(v), out.2, out.3)
+        let (p, e, it, acc) = mixing_pass(&m, &plan0, &ev0, &settings.slp)?;
+        let v = e.v_true;
+        (p, e, Some(v), it, acc)
     } else {
-        (plan0.clone(), ev0.clone(), None, 0, 0)
+        (plan0, ev0.clone(), None, 0, 0)
     };
 
     let (nk, jj, nq) = (m.piles.len(), m.jmax, m.attrs.len());
-    let mut bin_lower = vec![f64::NAN; nk * jj * nq];
-    let mut bin_upper = vec![f64::NAN; nk * jj * nq];
+    let (mut bin_lower, mut bin_upper) =
+        (vec![f64::NAN; nk * jj * nq], vec![f64::NAN; nk * jj * nq]);
     let mut bin_of_all = Vec::with_capacity(nk * n);
     for (k, pile) in m.piles.iter().enumerate() {
         bin_of_all.extend_from_slice(&pile.bin_of);
         for (j, bin) in pile.bins.iter().enumerate() {
-            for q in 0..nq {
-                bin_lower[(k * jj + j) * nq + q] = bin.lower[q];
-                bin_upper[(k * jj + j) * nq + q] = bin.upper[q];
-            }
+            let off = (k * jj + j) * nq;
+            bin_lower[off..off + nq].copy_from_slice(&bin.lower);
+            bin_upper[off..off + nq].copy_from_slice(&bin.upper);
         }
     }
     let out = StockpileSchedule {
-        tonnes: m.tonnes.clone(),
+        tonnes: m.tonnes,
         attributes: blocks.attributes,
         horizon: horizon.clone(),
         destinations: dests.to_vec(),
         stockpiles: specs.to_vec(),
         capacities: caps.to_vec(),
         blending: blending.to_vec(),
-        period: plan.period.clone(),
-        routing: plan.route.clone(),
+        period: plan.period,
+        routing: plan.route,
         bin_of: bin_of_all,
-        bin_edges: m.piles.iter().map(|p| p.edges.clone()).collect(),
+        bin_edges: m.piles.into_iter().map(|p| p.edges).collect(),
         max_bins: jj,
         bin_lower,
         bin_upper,
-        bin_inflow_tonnes: ev.inflow.clone(),
-        bin_reclaim_tonnes: plan.reclaim.clone(),
-        bin_closing_tonnes: ev.closing.clone(),
-        mixed_grade: ev.grade.clone(),
-        cash_flow: ev.cash_true.clone(),
+        bin_inflow_tonnes: ev.inflow,
+        bin_reclaim_tonnes: plan.reclaim,
+        bin_closing_tonnes: ev.closing,
+        mixed_grade: ev.grade,
+        cash_flow: ev.cash_true,
         v_bin: ev0.v_bin,
         v_true_of_binned_plan: ev0.v_true,
         delta_v_bound: ev0.delta_v,

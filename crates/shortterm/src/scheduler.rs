@@ -19,9 +19,11 @@ use mineplanning_solver::{
     BranchAndBoundSolver, LpModel, LpStatus, MipModel, MipSettings, MipStatus, PrecedenceGraph,
     Sense, SimplexSolver,
 };
+use minescheduling_core::balance::rel_err;
 use minescheduling_core::economics::check_destinations;
+use minescheduling_core::error::{check_all_nonneg, check_len, invalid};
 use minescheduling_core::memory::ensure_budget;
-use minescheduling_core::{DestinationRule, Result, SchedulingError};
+use minescheduling_core::{DestinationRule, Result, SchedulingError, impl_json};
 use minescheduling_openpit::BlendingConstraint;
 use serde::{Deserialize, Serialize};
 
@@ -34,16 +36,42 @@ pub const ROW_TOL: f64 = 1e-6;
 /// Relative tolerance of the mass, metal, and reconciliation balances.
 pub const BALANCE_TOL: f64 = 1e-9;
 
-fn bad(message: impl Into<String>) -> SchedulingError {
-    SchedulingError::InvalidInput(message.into())
-}
-
 fn solver_error(message: impl Into<String>) -> SchedulingError {
     SchedulingError::SolverError(message.into())
 }
 
-fn rel(a: f64, b: f64) -> f64 {
-    (a - b).abs() / a.abs().max(b.abs()).max(1.0)
+fn sum_neumaier(iter: impl Iterator<Item = f64>) -> f64 {
+    let mut s = NeumaierSum::new();
+    for v in iter {
+        s.add(v);
+    }
+    s.total()
+}
+
+fn dest_index(destinations: &[DestinationRule], name: &str, what: &str) -> Result<usize> {
+    destinations
+        .iter()
+        .position(|d| d.name == name)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{what} names destination {name:?}, which is not passed"
+            ))
+        })
+}
+
+/// Consumption of `lim` per unit fraction of `p` sent to `d`.
+fn limit_consumption(inp: &ShortTermInput, lim: &EquipmentRateLimit, p: usize, d: usize) -> f64 {
+    match &lim.target {
+        RateTarget::TotalTonnes => inp.tonnes[p],
+        RateTarget::DestinationTonnes(name) => {
+            if inp.destinations[d].name == *name {
+                inp.tonnes[p]
+            } else {
+                0.0
+            }
+        }
+        RateTarget::Attribute(a) => inp.attributes[a][p],
+    }
 }
 
 /// Units, precedence, calendar, and limits of one short-term schedule.
@@ -62,6 +90,12 @@ pub struct ShortTermInput {
     pub limits: Vec<EquipmentRateLimit>,
     pub blending: Vec<BlendingConstraint>,
     pub targets: Vec<ParentPeriodTarget>,
+}
+
+impl ShortTermInput {
+    fn lag(&self, a: usize) -> usize {
+        self.arc_lags.get(a).copied().unwrap_or(0) as usize
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,76 +168,62 @@ struct Prepared<'a> {
     partial: bool,
 }
 
+struct LpCtx {
+    lp: LpModel,
+    integer: Vec<bool>,
+    slacks: Vec<(usize, String, usize, f64)>,
+}
+
+impl LpCtx {
+    fn add_col(&mut self, obj: f64, lo: f64, hi: f64, is_int: bool) -> Result<usize> {
+        self.integer.push(is_int);
+        Ok(self.lp.add_col(obj, lo, hi)?)
+    }
+
+    fn add_slack(
+        &mut self,
+        row: usize,
+        sign: f64,
+        name: String,
+        t: usize,
+        scale: f64,
+    ) -> Result<()> {
+        let col = self
+            .lp
+            .add_col_with(-1.0 / scale, 0.0, f64::INFINITY, &[(row, sign)])?;
+        self.integer.push(false);
+        self.slacks.push((col, name, t, scale));
+        Ok(())
+    }
+}
+
 impl Prepared<'_> {
     fn len(&self, p: usize) -> usize {
         self.win.end[p] - self.win.start[p] + 1
     }
 
-    fn dest(&self, name: &str, what: &str) -> Result<usize> {
-        self.inp
-            .destinations
-            .iter()
-            .position(|d| d.name == name)
-            .ok_or_else(|| {
-                bad(format!(
-                    "{what} names destination {name:?}, which is not passed"
-                ))
-            })
-    }
-
-    fn lag(&self, a: usize) -> usize {
-        self.inp.arc_lags.get(a).copied().unwrap_or(0) as usize
-    }
-
-    /// Consumption of limit `l` per unit fraction of `p` sent to `d`.
-    fn consumption(&self, l: usize, p: usize, d: usize) -> f64 {
-        match &self.inp.limits[l].target {
-            RateTarget::TotalTonnes => self.inp.tonnes[p],
-            RateTarget::DestinationTonnes(name) => {
-                if self.inp.destinations[d].name == *name {
-                    self.inp.tonnes[p]
-                } else {
-                    0.0
-                }
-            }
-            RateTarget::Attribute(a) => self.inp.attributes[a][p],
-        }
-    }
-
-    fn blend_bounds(&self, c: &BlendingConstraint) -> Result<(Vec<Option<f64>>, Vec<Option<f64>>)> {
-        Ok((
-            c.per_period(&c.min_grade, self.nb)?,
-            c.per_period(&c.max_grade, self.nb)?,
-        ))
-    }
-
     fn build(&self, elastic: bool) -> Result<Model> {
-        let (n, nb, nd) = (self.n, self.nb, self.nd);
-        let inp = self.inp;
+        let (n, nb, nd, inp) = (self.n, self.nb, self.nd, self.inp);
         let df = &inp.calendar.discount_factors;
-        let mut lp = LpModel::new(Sense::Maximize);
-        let mut integer = Vec::new();
+        let mut ctx = LpCtx {
+            lp: LpModel::new(Sense::Maximize),
+            integer: Vec::new(),
+            slacks: Vec::new(),
+        };
         let (mut ycol, mut wcol) = (vec![0; n], vec![0; n]);
         // y[p, b] = 0 for b < start_q + lag: the predecessor cannot be mined that early.
         let mut blocked = vec![0usize; n];
         for (a, &(p, q)) in inp.arcs.iter().enumerate() {
             let (p, q) = (p as usize, q as usize);
-            let open = (self.win.start[q] + self.lag(a)).saturating_sub(self.win.start[p]);
+            let open = (self.win.start[q] + inp.lag(a)).saturating_sub(self.win.start[p]);
             blocked[p] = blocked[p].max(open);
         }
         for p in 0..n {
-            let s = self.win.start[p];
-            let len = self.len(p);
-            let blocked = blocked[p];
-            ycol[p] = lp.num_cols();
+            let (s, len, blk) = (self.win.start[p], self.len(p), blocked[p]);
+            ycol[p] = ctx.lp.num_cols();
             for k in 0..len {
-                let last = k + 1 == len;
-                let lo = if self.win.strict[p] && last && !elastic {
-                    1.0
-                } else {
-                    0.0
-                };
-                let hi = if k < blocked { 0.0 } else { 1.0 };
+                let lo = f64::from(u8::from(self.win.strict[p] && k + 1 == len && !elastic));
+                let hi = f64::from(u8::from(k >= blk));
                 if lo > hi {
                     return Err(SchedulingError::InfeasibleSchedule {
                         period: inp.targets[self.win.target[p].unwrap_or(0)].parent_period,
@@ -211,28 +231,23 @@ impl Prepared<'_> {
                         violation: inp.tonnes[p],
                     });
                 }
-                lp.add_col(0.0, lo, hi)?;
-                integer.push(!self.partial);
+                ctx.add_col(0.0, lo, hi, !self.partial)?;
             }
-            wcol[p] = lp.num_cols();
+            wcol[p] = ctx.lp.num_cols();
             for k in 0..len {
-                let b = s + k;
                 for d in 0..nd {
                     let obj = if elastic {
                         0.0
                     } else {
-                        df[b] * self.value[p * nd + d]
+                        df[s + k] * self.value[p * nd + d]
                     };
-                    lp.add_col(obj, 0.0, 1.0)?;
-                    integer.push(false);
+                    ctx.add_col(obj, 0.0, 1.0, false)?;
                 }
             }
         }
         let y = |p: usize, b: usize| ycol[p] + (b - self.win.start[p]);
         let w = |p: usize, d: usize, b: usize| wcol[p] + (b - self.win.start[p]) * nd + d;
-        let mut slacks = Vec::new();
-        let mut devs = Vec::new();
-        let mut entries: Vec<(usize, f64)> = Vec::new();
+        let (mut devs, mut entries) = (Vec::new(), Vec::new());
         // Linking rows.
         for p in 0..n {
             for b in self.win.start[p]..=self.win.end[p] {
@@ -242,22 +257,22 @@ impl Prepared<'_> {
                 if b > self.win.start[p] {
                     entries.push((y(p, b - 1), 1.0));
                 }
-                lp.add_row(0.0, 0.0, &entries)?;
+                ctx.lp.add_row(0.0, 0.0, &entries)?;
             }
         }
         // Precedence rows.
         for (a, &(p, q)) in inp.arcs.iter().enumerate() {
-            let (p, q) = (p as usize, q as usize);
-            let lag = self.lag(a);
+            let (p, q, lag) = (p as usize, q as usize, inp.lag(a));
             for b in self.win.start[p]..=self.win.end[p] {
-                if b < lag || b - lag < self.win.start[q] {
+                if b < lag
+                    || b - lag < self.win.start[q]
+                    || (b - lag > self.win.end[q] && self.win.strict[q] && !elastic)
+                {
                     continue;
                 }
                 let bq = (b - lag).min(self.win.end[q]);
-                if b - lag > self.win.end[q] && self.win.strict[q] && !elastic {
-                    continue;
-                }
-                lp.add_row(f64::NEG_INFINITY, 0.0, &[(y(p, b), 1.0), (y(q, bq), -1.0)])?;
+                ctx.lp
+                    .add_row(f64::NEG_INFINITY, 0.0, &[(y(p, b), 1.0), (y(q, bq), -1.0)])?;
             }
         }
         // Equipment and plant limits.
@@ -266,7 +281,7 @@ impl Prepared<'_> {
                 entries.clear();
                 for p in (0..n).filter(|&p| self.win.start[p] <= b && b <= self.win.end[p]) {
                     for d in 0..nd {
-                        let c = self.consumption(l, p, d);
+                        let c = limit_consumption(inp, lim, p, d);
                         if c != 0.0 {
                             entries.push((w(p, d, b), c));
                         }
@@ -276,20 +291,20 @@ impl Prepared<'_> {
                     continue;
                 }
                 let cap = self.caps[l][b];
-                let row = lp.add_row(f64::NEG_INFINITY, cap, &entries)?;
+                let row = ctx.lp.add_row(f64::NEG_INFINITY, cap, &entries)?;
                 if elastic {
-                    let scale = cap.max(1.0);
-                    let col = lp.add_col_with(-1.0 / scale, 0.0, f64::INFINITY, &[(row, -1.0)])?;
-                    integer.push(false);
-                    slacks.push((col, lim.resource_name.clone(), b, scale));
+                    ctx.add_slack(row, -1.0, lim.resource_name.clone(), b, cap.max(1.0))?;
                 }
             }
         }
         // Head-grade bounds.
         for c in &inp.blending {
-            let d = self.dest(&c.destination, "a blending bound")?;
+            let d = dest_index(&inp.destinations, &c.destination, "a blending bound")?;
             let g = &inp.attributes[&c.attribute];
-            let (gmin, gmax) = self.blend_bounds(c)?;
+            let (gmin, gmax) = (
+                c.per_period(&c.min_grade, nb)?,
+                c.per_period(&c.max_grade, nb)?,
+            );
             for b in 0..nb {
                 for (bound, is_min) in [(gmin[b], true), (gmax[b], false)] {
                     let Some(gb) = bound else { continue };
@@ -310,23 +325,18 @@ impl Prepared<'_> {
                     } else {
                         (f64::NEG_INFINITY, 0.0, -1.0)
                     };
-                    let row = lp.add_row(lo, hi, &entries)?;
-                    let name = format!(
-                        "{}_{}_{}_grade",
-                        c.destination,
-                        c.attribute,
-                        if is_min { "min" } else { "max" }
-                    );
+                    let row = ctx.lp.add_row(lo, hi, &entries)?;
                     if let Some(pen) = c.soft_penalty_per_unit {
                         let obj = if elastic { 0.0 } else { -df[b] * pen };
-                        let col = lp.add_col_with(obj, 0.0, f64::INFINITY, &[(row, sign)])?;
-                        integer.push(false);
+                        let col = ctx
+                            .lp
+                            .add_col_with(obj, 0.0, f64::INFINITY, &[(row, sign)])?;
+                        ctx.integer.push(false);
                         devs.push((col, b, pen));
                     } else if elastic {
-                        let col =
-                            lp.add_col_with(-1.0 / scale, 0.0, f64::INFINITY, &[(row, sign)])?;
-                        integer.push(false);
-                        slacks.push((col, name, b, scale));
+                        let tag = if is_min { "min" } else { "max" };
+                        let name = format!("{}_{}_{tag}_grade", c.destination, c.attribute);
+                        ctx.add_slack(row, sign, name, b, scale)?;
                     }
                 }
             }
@@ -337,41 +347,27 @@ impl Prepared<'_> {
                 .calendar
                 .window(tg.parent_period)
                 .expect("checked window");
-            let mut add_target = |lp: &mut LpModel,
-                                  integer: &mut Vec<bool>,
-                                  entries: &[(usize, f64)],
+            let mut add_target = |entries: &[(usize, f64)],
                                   goal: f64,
                                   name: String|
              -> Result<()> {
-                let row = lp.add_row(goal, goal, entries)?;
+                let row = ctx.lp.add_row(goal, goal, entries)?;
                 if elastic {
-                    let scale = goal.max(1.0);
                     for sign in [1.0, -1.0] {
-                        let col =
-                            lp.add_col_with(-1.0 / scale, 0.0, f64::INFINITY, &[(row, sign)])?;
-                        integer.push(false);
-                        slacks.push((col, name.clone(), tg.parent_period, scale));
+                        ctx.add_slack(row, sign, name.clone(), tg.parent_period, goal.max(1.0))?;
                     }
                 }
                 Ok(())
             };
             for (dname, &goal) in &tg.target_ore_tonnes {
-                let d = self.dest(dname, "a parent-period target")?;
+                let d = dest_index(&inp.destinations, dname, "a parent-period target")?;
                 entries.clear();
-                for p in 0..n {
+                for p in (0..n).filter(|&p| inp.tonnes[p] != 0.0) {
                     for b in self.win.start[p].max(s)..=self.win.end[p].min(e) {
-                        if inp.tonnes[p] != 0.0 {
-                            entries.push((w(p, d, b), inp.tonnes[p]));
-                        }
+                        entries.push((w(p, d, b), inp.tonnes[p]));
                     }
                 }
-                add_target(
-                    &mut lp,
-                    &mut integer,
-                    &entries,
-                    goal,
-                    format!("{dname}_ore_tonnes"),
-                )?;
+                add_target(&entries, goal, format!("{dname}_ore_tonnes"))?;
             }
             for (attr, &goal) in &tg.target_metal {
                 let g = &inp.attributes[attr];
@@ -387,33 +383,27 @@ impl Prepared<'_> {
                         }
                     }
                 }
-                add_target(
-                    &mut lp,
-                    &mut integer,
-                    &entries,
-                    goal,
-                    format!("{attr}_processed_metal"),
-                )?;
+                add_target(&entries, goal, format!("{attr}_processed_metal"))?;
             }
         }
         if elastic {
             for p in (0..n).filter(|&p| self.win.strict[p] && inp.tonnes[p] > 0.0) {
                 let m = inp.tonnes[p];
-                let row = lp.add_row(m, f64::INFINITY, &[(y(p, self.win.end[p]), m)])?;
-                let col = lp.add_col_with(-1.0 / m.max(1.0), 0.0, f64::INFINITY, &[(row, 1.0)])?;
-                integer.push(false);
+                let row = ctx
+                    .lp
+                    .add_row(m, f64::INFINITY, &[(y(p, self.win.end[p]), m)])?;
                 let t = inp.targets[self.win.target[p].expect("strict units have a target")]
                     .parent_period;
-                slacks.push((col, "reconciliation".into(), t, m.max(1.0)));
+                ctx.add_slack(row, 1.0, "reconciliation".into(), t, m.max(1.0))?;
             }
         }
         Ok(Model {
-            lp,
-            integer,
+            lp: ctx.lp,
+            integer: ctx.integer,
             ycol,
             wcol,
             devs,
-            slacks,
+            slacks: ctx.slacks,
         })
     }
 
@@ -454,19 +444,17 @@ impl Prepared<'_> {
                  or allow partial units",
                 status.as_str()
             ))),
-            (_, Some(x)) => {
-                let method = if status == MipStatus::Optimal {
+            (_, Some(x)) => Ok(Some((
+                x,
+                sol.report.bound,
+                if status == MipStatus::Optimal {
                     "mip"
                 } else {
                     "mip_node_limit"
-                };
-                Ok(Some((
-                    x,
-                    sol.report.bound,
-                    method.into(),
-                    Some(status.as_str().into()),
-                )))
-            }
+                }
+                .into(),
+                Some(status.as_str().into()),
+            ))),
         }
     }
 
@@ -482,91 +470,69 @@ impl Prepared<'_> {
         }) else {
             return solver_error("the elastic short-term model has no solution");
         };
-        let worst = model
+        model
             .slacks
             .iter()
             .map(|(col, name, t, scale)| (x[*col].max(0.0), name, *t, x[*col] / scale))
             .filter(|s| s.3 > 1e-9)
-            .max_by(|a, b| a.3.total_cmp(&b.3));
-        match worst {
-            Some((amount, name, t, _)) => SchedulingError::InfeasibleSchedule {
-                period: t,
-                row: name.clone(),
-                violation: amount,
-            },
-            None => SchedulingError::InfeasibleSchedule {
-                period: 0,
-                row: "integer_buckets".into(),
-                violation: 0.0,
-            },
-        }
+            .max_by(|a, b| a.3.total_cmp(&b.3))
+            .map_or(
+                SchedulingError::InfeasibleSchedule {
+                    period: 0,
+                    row: "integer_buckets".into(),
+                    violation: 0.0,
+                },
+                |(violation, name, period, _)| SchedulingError::InfeasibleSchedule {
+                    period,
+                    row: name.clone(),
+                    violation,
+                },
+            )
     }
 }
 
 fn check_input(inp: &ShortTermInput) -> Result<()> {
     let n = inp.tonnes.len();
-    if inp.coords.len() != n {
-        return Err(bad(format!(
-            "coords has {} rows; tonnes has {n}",
-            inp.coords.len()
-        )));
-    }
+    check_len(inp.coords.len(), n, "coords")?;
     check_destinations(&inp.destinations)?;
-    if !inp.arc_lags.is_empty() && inp.arc_lags.len() != inp.arcs.len() {
-        return Err(bad(format!(
-            "arc_lag_buckets has {} entries; there are {} arcs",
-            inp.arc_lags.len(),
-            inp.arcs.len()
-        )));
+    if !inp.arc_lags.is_empty() {
+        check_len(inp.arc_lags.len(), inp.arcs.len(), "arc_lag_buckets")?;
     }
     if let Some(&(p, q)) = inp
         .arcs
         .iter()
         .find(|&&(p, q)| p as usize >= n || q as usize >= n)
     {
-        return Err(bad(format!(
+        return Err(invalid(format!(
             "precedence arc ({p}, {q}) is outside [0, {n})"
         )));
     }
     for c in &inp.blending {
         c.validate()?;
-        let d = inp
-            .destinations
-            .iter()
-            .find(|d| d.name == c.destination)
-            .ok_or_else(|| {
-                bad(format!(
-                    "blending bound names destination {:?}, which is not passed",
-                    c.destination
-                ))
-            })?;
-        if !d.kind.is_processing() {
-            return Err(bad(format!(
+        let d = dest_index(&inp.destinations, &c.destination, "blending bound")?;
+        if !inp.destinations[d].kind.is_processing() {
+            return Err(invalid(format!(
                 "blending bound on {:?} names waste destination {:?}",
                 c.attribute, c.destination
             )));
         }
     }
     for lim in &inp.limits {
-        if let RateTarget::DestinationTonnes(name) = &lim.target
-            && !inp.destinations.iter().any(|d| d.name == *name)
-        {
-            return Err(bad(format!(
-                "limit {:?} names destination {name:?}, which is not passed",
-                lim.resource_name
-            )));
+        if let RateTarget::DestinationTonnes(name) = &lim.target {
+            dest_index(
+                &inp.destinations,
+                name,
+                &format!("limit {:?}", lim.resource_name),
+            )?;
         }
     }
     for tg in &inp.targets {
-        if let Some(name) = tg
-            .target_ore_tonnes
-            .keys()
-            .find(|k| !inp.destinations.iter().any(|d| d.name == **k))
-        {
-            return Err(bad(format!(
-                "the target of parent period {} names destination {name:?}, which is not passed",
-                tg.parent_period
-            )));
+        for name in tg.target_ore_tonnes.keys() {
+            dest_index(
+                &inp.destinations,
+                name,
+                &format!("the target of parent period {}", tg.parent_period),
+            )?;
         }
     }
     Ok(())
@@ -579,12 +545,7 @@ fn check_units(
     attributes: &BTreeMap<String, Vec<f64>>,
     needed: &[String],
 ) -> Result<()> {
-    if let Some(p) = tonnes.iter().position(|t| !(t.is_finite() && *t >= 0.0)) {
-        return Err(bad(format!(
-            "tonnes[{p}] must be finite and >= 0; got {}",
-            tonnes[p]
-        )));
-    }
+    check_all_nonneg(tonnes, "tonnes")?;
     for name in needed {
         if !attributes.contains_key(name) {
             let have: Vec<&String> = attributes.keys().collect();
@@ -594,19 +555,8 @@ fn check_units(
         }
     }
     for (name, values) in attributes {
-        if values.len() != tonnes.len() {
-            return Err(bad(format!(
-                "attribute {name:?} has {} values; there are {} units",
-                values.len(),
-                tonnes.len()
-            )));
-        }
-        if let Some(p) = values.iter().position(|g| !(g.is_finite() && *g >= 0.0)) {
-            return Err(bad(format!(
-                "attribute {name:?} at unit {p} must be finite and >= 0; got {}",
-                values[p]
-            )));
-        }
+        check_len(values.len(), tonnes.len(), &format!("attribute {name:?}"))?;
+        check_all_nonneg(values, &format!("attribute {name:?}"))?;
     }
     Ok(())
 }
@@ -617,16 +567,17 @@ fn needed_attributes(inp: &ShortTermInput) -> Vec<String> {
         .destinations
         .iter()
         .filter_map(|d| d.metal_attribute.clone())
+        .chain(inp.limits.iter().filter_map(|l| match &l.target {
+            RateTarget::Attribute(a) => Some(a.clone()),
+            _ => None,
+        }))
+        .chain(inp.blending.iter().map(|c| c.attribute.clone()))
+        .chain(
+            inp.targets
+                .iter()
+                .flat_map(|tg| tg.target_metal.keys().cloned()),
+        )
         .collect();
-    for lim in &inp.limits {
-        if let RateTarget::Attribute(a) = &lim.target {
-            names.push(a.clone());
-        }
-    }
-    names.extend(inp.blending.iter().map(|c| c.attribute.clone()));
-    for tg in &inp.targets {
-        names.extend(tg.target_metal.keys().cloned());
-    }
     names.sort();
     names.dedup();
     names
@@ -665,10 +616,9 @@ pub fn schedule_shortterm(
     let n = input.tonnes.len();
     let win = unit_windows(n, &input.calendar, &input.targets)?;
     for (a, &(p, q)) in input.arcs.iter().enumerate() {
-        let (p, q) = (p as usize, q as usize);
-        let lag = input.arc_lags.get(a).copied().unwrap_or(0) as usize;
+        let (p, q, lag) = (p as usize, q as usize, input.lag(a));
         if win.strict[p] && win.end[p] < win.start[q] + lag {
-            return Err(bad(format!(
+            return Err(invalid(format!(
                 "unit {p} must be mined by bucket {} but needs unit {q}, which cannot start \
                  before bucket {} (lag {lag})",
                 win.end[p], win.start[q]
@@ -687,8 +637,7 @@ pub fn schedule_shortterm(
         settings.max_memory_bytes,
         "the short-term model",
     )?;
-    let nd = input.destinations.len();
-    let nb = input.calendar.num_buckets();
+    let (nd, nb) = (input.destinations.len(), input.calendar.num_buckets());
     let mut value = vec![0.0; n * nd];
     for (d, rule) in input.destinations.iter().enumerate() {
         let g = rule.metal_attribute.as_ref().map(|a| &input.attributes[a]);
@@ -696,7 +645,7 @@ pub fn schedule_shortterm(
             value[p * nd + d] = rule.value(input.tonnes[p], g.map_or(0.0, |g| g[p]));
         }
     }
-    let caps: Vec<Vec<f64>> = input
+    let caps = input
         .limits
         .iter()
         .map(|l| l.capacity(&input.calendar))
@@ -730,14 +679,12 @@ fn extract(
     mip_status: Option<String>,
     settings: &ShortTermSettings,
 ) -> ShortTermSchedule {
-    let (n, nb, nd) = (prep.n, prep.nb, prep.nd);
-    let inp = prep.inp;
+    let (n, nb, nd, inp) = (prep.n, prep.nb, prep.nd, prep.inp);
     let df = &inp.calendar.discount_factors;
     let mut extraction = vec![0.0; n * nb];
     let mut routing = vec![0.0; n * nd * nb];
     for p in 0..n {
-        let s = prep.win.start[p];
-        let len = prep.len(p);
+        let (s, len) = (prep.win.start[p], prep.len(p));
         let mut prev = 0.0f64;
         for k in 0..len {
             let mut y = x[model.ycol[p] + k].clamp(0.0, 1.0);
@@ -749,27 +696,22 @@ fn extract(
             }
             // Cumulative fractions never fall; the max removes solver noise.
             y = y.max(prev);
-            let mut xb = y - prev;
-            if xb < 1e-12 {
-                xb = 0.0;
-            }
+            let xb = if y - prev < 1e-12 { 0.0 } else { y - prev };
             prev = y;
             let b = s + k;
             extraction[p * nb + b] = xb;
+            if xb == 0.0 {
+                continue;
+            }
             let ws: Vec<f64> = (0..nd)
                 .map(|d| x[model.wcol[p] + k * nd + d].max(0.0))
                 .collect();
             let sum: f64 = ws.iter().sum();
-            for d in 0..nd {
-                routing[(p * nd + d) * nb + b] = if xb == 0.0 {
-                    0.0
-                } else if sum > 0.0 {
-                    ws[d] * xb / sum
-                } else {
-                    0.0
-                };
-            }
-            if xb > 0.0 && sum <= 0.0 {
+            if sum > 0.0 {
+                for d in 0..nd {
+                    routing[(p * nd + d) * nb + b] = ws[d] * xb / sum;
+                }
+            } else {
                 let best = (0..nd)
                     .max_by(|&a, &c| {
                         prep.value[p * nd + a]
@@ -784,20 +726,17 @@ fn extract(
     let bucket = (0..n)
         .map(|p| {
             let row = &extraction[p * nb..(p + 1) * nb];
-            let mut best: Option<usize> = None;
-            for (b, &v) in row.iter().enumerate() {
-                if v > 1e-9 && best.is_none_or(|c| v > row[c]) {
-                    best = Some(b);
-                }
-            }
-            best.map_or(-1, |b| b as i32)
+            (0..nb)
+                .filter(|&b| row[b] > 1e-9)
+                .max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)))
+                .map_or(-1, |b| b as i32)
         })
         .collect();
     let mut penalty = vec![0.0; nb];
     for &(col, b, pen) in &model.devs {
         penalty[b] += pen * x[col].max(0.0);
     }
-    let mut cash: Vec<NeumaierSum> = (0..nb).map(|_| NeumaierSum::new()).collect();
+    let mut cash = vec![NeumaierSum::new(); nb];
     for p in 0..n {
         for d in 0..nd {
             for b in 0..nb {
@@ -859,37 +798,21 @@ impl ShortTermSchedule {
 
     /// Consumption of every limit per bucket, indexed `l * B + b`.
     pub fn usage(&self) -> Vec<f64> {
-        let (n, nb, nd) = (
+        let (n, nb, nd, inp) = (
             self.num_units(),
             self.num_buckets(),
             self.num_destinations(),
+            &self.input,
         );
-        let inp = &self.input;
         let mut out = vec![0.0; inp.limits.len() * nb];
         for (l, lim) in inp.limits.iter().enumerate() {
             for b in 0..nb {
-                let mut sum = NeumaierSum::new();
-                for p in 0..n {
-                    for d in 0..nd {
+                out[l * nb + b] = sum_neumaier((0..n).flat_map(|p| {
+                    (0..nd).filter_map(move |d| {
                         let f = self.route(p, d, b);
-                        if f == 0.0 {
-                            continue;
-                        }
-                        let c = match &lim.target {
-                            RateTarget::TotalTonnes => inp.tonnes[p],
-                            RateTarget::DestinationTonnes(name) => {
-                                if inp.destinations[d].name == *name {
-                                    inp.tonnes[p]
-                                } else {
-                                    0.0
-                                }
-                            }
-                            RateTarget::Attribute(a) => inp.attributes[a][p],
-                        };
-                        sum.add(c * f);
-                    }
-                }
-                out[l * nb + b] = sum.total();
+                        (f != 0.0).then(|| limit_consumption(inp, lim, p, d) * f)
+                    })
+                }));
             }
         }
         out
@@ -900,11 +823,7 @@ impl ShortTermSchedule {
         let (n, nb) = (self.num_units(), self.num_buckets());
         (0..nb)
             .map(|b| {
-                let mut s = NeumaierSum::new();
-                for p in 0..n {
-                    s.add(self.input.tonnes[p] * self.extraction[p * nb + b]);
-                }
-                s.total()
+                sum_neumaier((0..n).map(|p| self.input.tonnes[p] * self.extraction[p * nb + b]))
             })
             .collect()
     }
@@ -919,23 +838,20 @@ impl ShortTermSchedule {
         let mut out = vec![0.0; nd * nb];
         for d in 0..nd {
             for b in 0..nb {
-                let mut s = NeumaierSum::new();
-                for p in 0..n {
-                    s.add(self.input.tonnes[p] * self.route(p, d, b));
-                }
-                out[d * nb + b] = s.total();
+                out[d * nb + b] =
+                    sum_neumaier((0..n).map(|p| self.input.tonnes[p] * self.route(p, d, b)));
             }
         }
         out
     }
 
     fn reconciliation_errors(&self) -> BTreeMap<String, f64> {
-        let (n, nb, nd) = (
+        let (n, nb, nd, inp) = (
             self.num_units(),
             self.num_buckets(),
             self.num_destinations(),
+            &self.input,
         );
-        let inp = &self.input;
         let mut out = BTreeMap::new();
         for tg in &inp.targets {
             let Some((s, e)) = inp.calendar.window(tg.parent_period) else {
@@ -943,54 +859,35 @@ impl ShortTermSchedule {
             };
             let t = tg.parent_period;
             let mined = |p: usize| -> f64 { (s..=e).map(|b| self.extraction[p * nb + b]).sum() };
-            let mut want = NeumaierSum::new();
-            let mut got = NeumaierSum::new();
-            for p in 0..n {
-                if tg.unit_mask[p] {
-                    want.add(inp.tonnes[p]);
-                }
-                got.add(inp.tonnes[p] * mined(p));
-            }
-            out.insert(format!("{t}:rock_tonnes"), rel(got.total(), want.total()));
+            let masked_err = |weight: &dyn Fn(usize) -> f64| {
+                let want = sum_neumaier((0..n).filter(|&p| tg.unit_mask[p]).map(weight));
+                let got = sum_neumaier((0..n).map(|p| weight(p) * mined(p)));
+                rel_err(got, want)
+            };
+            out.insert(format!("{t}:rock_tonnes"), masked_err(&|p| inp.tonnes[p]));
             for (name, g) in &inp.attributes {
-                let mut want = NeumaierSum::new();
-                let mut got = NeumaierSum::new();
-                for p in 0..n {
-                    if tg.unit_mask[p] {
-                        want.add(inp.tonnes[p] * g[p]);
-                    }
-                    got.add(inp.tonnes[p] * g[p] * mined(p));
-                }
-                out.insert(format!("{t}:{name}_metal"), rel(got.total(), want.total()));
+                out.insert(
+                    format!("{t}:{name}_metal"),
+                    masked_err(&|p| inp.tonnes[p] * g[p]),
+                );
             }
             for (dname, &goal) in &tg.target_ore_tonnes {
-                let d = inp
-                    .destinations
-                    .iter()
-                    .position(|r| r.name == *dname)
-                    .expect("checked");
-                let mut got = NeumaierSum::new();
-                for p in 0..n {
-                    for b in s..=e {
-                        got.add(inp.tonnes[p] * self.route(p, d, b));
-                    }
-                }
-                out.insert(format!("{t}:{dname}_ore_tonnes"), rel(got.total(), goal));
+                let d = dest_index(&inp.destinations, dname, "target").expect("checked");
+                let got = sum_neumaier(
+                    (0..n).flat_map(|p| (s..=e).map(move |b| inp.tonnes[p] * self.route(p, d, b))),
+                );
+                out.insert(format!("{t}:{dname}_ore_tonnes"), rel_err(got, goal));
             }
             for (attr, &goal) in &tg.target_metal {
                 let g = &inp.attributes[attr];
-                let mut got = NeumaierSum::new();
-                for p in 0..n {
-                    for d in (0..nd).filter(|&d| inp.destinations[d].kind.is_processing()) {
-                        for b in s..=e {
-                            got.add(inp.tonnes[p] * g[p] * self.route(p, d, b));
-                        }
-                    }
-                }
-                out.insert(
-                    format!("{t}:{attr}_processed_metal"),
-                    rel(got.total(), goal),
-                );
+                let got = sum_neumaier((0..n).flat_map(|p| {
+                    (0..nd)
+                        .filter(|&d| inp.destinations[d].kind.is_processing())
+                        .flat_map(move |d| {
+                            (s..=e).map(move |b| inp.tonnes[p] * g[p] * self.route(p, d, b))
+                        })
+                }));
+                out.insert(format!("{t}:{attr}_processed_metal"), rel_err(got, goal));
             }
         }
         out
@@ -1004,20 +901,21 @@ impl ShortTermSchedule {
     ///
     /// `SolverError` naming the first broken rule.
     pub fn verify(&self) -> Result<f64> {
-        let (n, nb, nd) = (
+        let (n, nb, nd, inp) = (
             self.num_units(),
             self.num_buckets(),
             self.num_destinations(),
+            &self.input,
         );
-        let inp = &self.input;
         let win = unit_windows(n, &inp.calendar, &inp.targets)?;
         let cum = |p: usize, b: isize| -> f64 {
             if b < 0 {
-                return 0.0;
+                0.0
+            } else {
+                (0..=(b as usize).min(nb - 1))
+                    .map(|u| self.extraction[p * nb + u])
+                    .sum()
             }
-            (0..=(b as usize).min(nb - 1))
-                .map(|u| self.extraction[p * nb + u])
-                .sum()
         };
         let mut worst = 0.0f64;
         for p in 0..n {
@@ -1053,8 +951,7 @@ impl ShortTermSchedule {
             }
         }
         for (a, &(p, q)) in inp.arcs.iter().enumerate() {
-            let (p, q) = (p as usize, q as usize);
-            let lag = inp.arc_lags.get(a).copied().unwrap_or(0) as isize;
+            let (p, q, lag) = (p as usize, q as usize, inp.lag(a) as isize);
             for b in 0..nb as isize {
                 if cum(p, b) > cum(q, b - lag) + 1e-9 {
                     return Err(solver_error(format!(
@@ -1083,28 +980,24 @@ impl ShortTermSchedule {
             .iter()
             .filter(|c| c.soft_penalty_per_unit.is_none())
         {
-            let d = inp
-                .destinations
-                .iter()
-                .position(|r| r.name == c.destination)
-                .expect("checked");
+            let d = dest_index(&inp.destinations, &c.destination, "blending").expect("checked");
             let g = &inp.attributes[&c.attribute];
-            let gmin = c.per_period(&c.min_grade, nb)?;
-            let gmax = c.per_period(&c.max_grade, nb)?;
+            let (gmin, gmax) = (
+                c.per_period(&c.min_grade, nb)?,
+                c.per_period(&c.max_grade, nb)?,
+            );
             for b in 0..nb {
-                let (mut feed, mut mass) = (0.0, 0.0);
-                for p in 0..n {
+                let (feed, mass) = (0..n).fold((0.0, 0.0), |(f, m), p| {
                     let t = inp.tonnes[p] * self.route(p, d, b);
-                    feed += t;
-                    mass += t * g[p];
-                }
+                    (f + t, m + t * g[p])
+                });
                 if feed <= 1e-9 {
                     continue;
                 }
                 let grade = mass / feed;
-                let lo = gmin[b].is_some_and(|v| grade < v - ROW_TOL * v.max(1.0));
-                let hi = gmax[b].is_some_and(|v| grade > v + ROW_TOL * v.max(1.0));
-                if lo || hi {
+                if gmin[b].is_some_and(|v| grade < v - ROW_TOL * v.max(1.0))
+                    || gmax[b].is_some_and(|v| grade > v + ROW_TOL * v.max(1.0))
+                {
                     return Err(solver_error(format!(
                         "{} head grade {grade} at {:?} in bucket {b} breaks its bound",
                         c.attribute, c.destination
@@ -1122,20 +1015,19 @@ impl ShortTermSchedule {
                     "target {key} is off by {err} relative"
                 )));
             }
-            if !is_target && strict && err > BALANCE_TOL {
-                return Err(solver_error(format!(
-                    "parent-period balance {key} is off by {err} relative"
-                )));
-            }
             if !is_target && strict {
+                if err > BALANCE_TOL {
+                    return Err(solver_error(format!(
+                        "parent-period balance {key} is off by {err} relative"
+                    )));
+                }
                 worst = worst.max(err);
             }
         }
-        let mined = self.mined_tonnes();
-        let dest = self.destination_tonnes();
+        let (mined, dest) = (self.mined_tonnes(), self.destination_tonnes());
         for b in 0..nb {
             let sent: f64 = (0..nd).map(|d| dest[d * nb + b]).sum();
-            let e = rel(mined[b], sent);
+            let e = rel_err(mined[b], sent);
             worst = worst.max(e);
             if e > BALANCE_TOL {
                 return Err(solver_error(format!(
@@ -1146,15 +1038,9 @@ impl ShortTermSchedule {
         }
         Ok(worst)
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| bad(format!("ShortTermSchedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text).map_err(|e| bad(format!("ShortTermSchedule from_json: {e}")))
-    }
 }
+
+impl_json!(ShortTermSchedule, "ShortTermSchedule");
 
 #[cfg(test)]
 mod tests {

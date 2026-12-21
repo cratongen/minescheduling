@@ -2,6 +2,7 @@
 
 import copyreg
 
+from minescheduling import _minescheduling as _ext
 from minescheduling import datasets
 from minescheduling._containers import OpenPitScheduleResult, Table
 from minescheduling._dumps import DumpScheduleResult, schedule_waste_dumps
@@ -22,19 +23,6 @@ from minescheduling._minescheduling import (
     TargetDeviationRow,
     UndergroundCapacity,
     __version__,
-    _DumpSchedule,
-    _LaneCutoffSchedule,
-    _OpenPitSchedule,
-    _PeriodReport,
-    _PhaseBenchmark,
-    _ReblockedUnits,
-    _ShortTermSchedule,
-    _StochasticSchedule,
-    _StockpileSchedule,
-    _TransitionStudy,
-    _UndergroundSchedule,
-    _UndergroundStrategicSchedule,
-    _UnitRealizations,
 )
 from minescheduling._openpit import (
     PhaseBenchmarkResult,
@@ -81,38 +69,11 @@ from minescheduling.errors import (
     SolverError,
 )
 
-for _cls in (
-    AvailabilityCalendar,
-    BlendingConstraint,
-    CapacityLimit,
-    DestinationRule,
-    EquipmentRateLimit,
-    Horizon,
-    LaneConfig,
-    LevelOpeningSpec,
-    ParentPeriodTarget,
-    PeriodCvarConfig,
-    PhaseDesignResult,
-    RateEntry,
-    StockpileSpec,
-    TargetDeviationRow,
-    UndergroundCapacity,
-    _DumpSchedule,
-    _LaneCutoffSchedule,
-    _OpenPitSchedule,
-    _PeriodReport,
-    _PhaseBenchmark,
-    _ReblockedUnits,
-    _ShortTermSchedule,
-    _StochasticSchedule,
-    _StockpileSchedule,
-    _TransitionStudy,
-    _UndergroundSchedule,
-    _UndergroundStrategicSchedule,
-    _UnitRealizations,
-):
-    copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
-del _cls
+for _name, _cls in vars(_ext).items():
+    if isinstance(_cls, type) and hasattr(_cls, "to_json") and hasattr(_cls, "from_json"):
+        globals().setdefault(_name, _cls)
+        copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
+del _name, _cls, _ext
 
 __all__ = [
     "AvailabilityCalendar",

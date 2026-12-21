@@ -28,7 +28,7 @@ use mineplanning_solver::{
 };
 use rayon::prelude::*;
 
-use crate::error::{Result, SchedulingError, invalid};
+use crate::error::{Result, SchedulingError, check_pos, invalid};
 use crate::probe;
 use crate::problem::Problem;
 use crate::sequenced::SplitContraction;
@@ -379,20 +379,15 @@ fn solve_master(
             if q == 0.0 {
                 continue;
             }
-            let here = r * tt + t;
-            if rows.up_idx[here] != usize::MAX {
-                coef[k * nside + rows.up_idx[here]] += q;
-            }
-            if rows.low_idx[here] != usize::MAX {
-                coef[k * nside + nup + rows.low_idx[here]] -= q;
-            }
-            if t + 1 < tt {
-                let next = here + 1;
-                if rows.up_idx[next] != usize::MAX {
-                    coef[k * nside + rows.up_idx[next]] -= q;
+            for (at, sign) in [(r * tt + t, 1.0), (r * tt + t + 1, -1.0)] {
+                if sign < 0.0 && t + 1 == tt {
+                    break;
                 }
-                if rows.low_idx[next] != usize::MAX {
-                    coef[k * nside + nup + rows.low_idx[next]] += q;
+                if rows.up_idx[at] != usize::MAX {
+                    coef[k * nside + rows.up_idx[at]] += sign * q;
+                }
+                if rows.low_idx[at] != usize::MAX {
+                    coef[k * nside + nup + rows.low_idx[at]] -= sign * q;
                 }
             }
         }
@@ -469,6 +464,76 @@ fn solve_master(
     })
 }
 
+/// Result of one warm-started maximum-closure pricing solve.
+pub struct PricingResult {
+    pub mask: Vec<bool>,
+    pub flow_bound: f64,
+    pub init_s: f64,
+    pub run_s: f64,
+    pub mergers: u64,
+    pub mask_and_bound_s: f64,
+}
+
+/// Solves the maximum-weight closure of `graph` under `weights`, warm-starting `forest`.
+/// Uses a tight tie threshold (`1e-12 * max_abs`) so the returned `flow_bound` stays sharp.
+pub fn run_pricing(
+    graph: &PrecedenceGraph,
+    weights: &[f64],
+    forest: &mut Option<PseudoflowWorkspace>,
+) -> Result<PricingResult> {
+    let clock = Instant::now();
+    let max_abs = weights.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+    let tie = 1e-12 * max_abs;
+    let warm = forest.is_some();
+    let ws = match forest {
+        Some(ws) => {
+            ws.warm_update_with(graph, weights, tie)?;
+            ws
+        }
+        none => none.insert(PseudoflowWorkspace::with_tie_threshold(
+            graph, weights, tie,
+        )?),
+    };
+    let init_s = clock.elapsed().as_secs_f64();
+    let record = run_workspace(graph, ws, SelectionRule::LowestLabel, warm)?;
+    let clock = Instant::now();
+    let mask = ws.closure_mask(graph);
+    let flow_bound = ws.flow_bound(graph);
+    Ok(PricingResult {
+        mask,
+        flow_bound,
+        init_s,
+        run_s: record.solve_time_s,
+        mergers: record.mergers as u64,
+        mask_and_bound_s: clock.elapsed().as_secs_f64(),
+    })
+}
+
+/// Splits every cell cut by `inside`, keeping `cell_t` aligned. Returns whether any cell split.
+pub fn split_cells(cell: &mut [u32], cell_t: &mut Vec<usize>, inside: &[bool]) -> bool {
+    let ncells = cell_t.len();
+    let mut seen = vec![[false; 2]; ncells];
+    for (&c, &k) in cell.iter().zip(inside) {
+        seen[c as usize][usize::from(k)] = true;
+    }
+    let mut new_id = vec![NONE; ncells];
+    for c in 0..ncells {
+        if seen[c] == [true, true] {
+            new_id[c] = cell_t.len() as u32;
+            cell_t.push(cell_t[c]);
+        }
+    }
+    if cell_t.len() == ncells {
+        return false;
+    }
+    for (c, &k) in cell.iter_mut().zip(inside) {
+        if !k && new_id[*c as usize] != NONE {
+            *c = new_id[*c as usize];
+        }
+    }
+    true
+}
+
 /// Solves the LP relaxation of `p` by Bienstock-Zuckerberg decomposition.
 pub fn solve_bz(p: &Problem, te: &TimeExpandedGraph, settings: &BzSettings) -> Result<BzResult> {
     solve_bz_contracted(p, te, settings, None)
@@ -483,18 +548,11 @@ pub fn solve_bz_contracted(
     settings: &BzSettings,
     mut contraction: Option<&mut SplitContraction>,
 ) -> Result<BzResult> {
-    if !(settings.rel_tol.is_finite() && settings.rel_tol > 0.0) {
-        return Err(invalid(format!(
-            "bz_rel_tol must be finite and > 0; got {}",
-            settings.rel_tol
-        )));
-    }
+    check_pos(settings.rel_tol, "bz_rel_tol")?;
     if settings.max_iters == 0 {
         return Err(invalid("bz_max_iters must be at least 1"));
     }
-    let (n, tt) = (p.n(), p.t());
-    let nr = p.rows.len();
-    let nv = te.gid.len();
+    let (n, tt, nr, nv) = (p.n(), p.t(), p.rows.len(), te.gid.len());
     let rows = side_rows(p);
     let c: Vec<f64> = te
         .gid
@@ -509,15 +567,8 @@ pub fn solve_bz_contracted(
     // Period of each cell; a cell never leaves its period.
     let mut cell_t: Vec<usize> = Vec::new();
     for u in 0..nv {
-        let g = te.gid[u] as usize;
-        let (i, t) = (g / tt, g % tt);
-        let sign = if p.value[i] > 0.0 {
-            1
-        } else if p.value[i] < 0.0 {
-            -1
-        } else {
-            0
-        };
+        let (i, t) = (te.gid[u] as usize / tt, te.gid[u] as usize % tt);
+        let sign = (p.value[i] > 0.0) as i8 - (p.value[i] < 0.0) as i8;
         let next = keys.len() as u32;
         cell[u] = *keys.entry((t, sign)).or_insert_with(|| {
             cell_t.push(t);
@@ -564,10 +615,8 @@ pub fn solve_bz_contracted(
         }
 
         // Lagrangian pricing: w_{i,t} = c_{i,t} - sum_r q_{r,i} (mu_{r,t} - mu_{r,t+1}) + (same for nu).
-        let mut max_abs: f64 = 1.0;
         for u in 0..nv {
-            let g = te.gid[u] as usize;
-            let (i, t) = (g / tt, g % tt);
+            let (i, t) = (te.gid[u] as usize / tt, te.gid[u] as usize % tt);
             let mut wu = c[u];
             for r in 0..nr {
                 let q = p.rows[r].q[i];
@@ -584,7 +633,6 @@ pub fn solve_bz_contracted(
                 wu += q * (master.nu[k] - nu_next);
             }
             w[u] = wu;
-            max_abs = max_abs.max(wu.abs());
         }
         let mut bound = p.pit_slack;
         for &(r, t) in &rows.upper {
@@ -602,36 +650,17 @@ pub fn solve_bz_contracted(
         } else {
             if let Some(c) = contraction.as_deref_mut() {
                 c.price(te, &w);
-                max_abs = c.weights.iter().fold(1.0, |m, v| m.max(v.abs()));
             }
             let (graph, weights) = match contraction.as_deref() {
                 Some(c) => (&c.graph, &c.weights[..]),
                 None => (&te.graph, &w[..]),
             };
-            // A tighter tie threshold than the solver default keeps the bound tight: every weak
-            // root may hold that much excess.
-            let tie = 1e-12 * max_abs;
-            let warm = forest.is_some();
-            if let Some(ws) = &mut forest {
-                ws.warm_update_with(graph, weights, tie)?;
-            }
-            let ws = match &mut forest {
-                Some(ws) => ws,
-                none => none.insert(PseudoflowWorkspace::with_tie_threshold(
-                    graph, weights, tie,
-                )?),
-            };
-            pseudoflow[0] = clock.elapsed().as_secs_f64();
-            let record = run_workspace(graph, ws, SelectionRule::LowestLabel, warm)?;
-            pseudoflow[1] = record.solve_time_s;
-            pseudoflow[2] = record.mergers as f64;
-            let clock = Instant::now();
-            let mask = ws.closure_mask(graph);
-            bound += ws.flow_bound(graph);
-            pseudoflow[3] = clock.elapsed().as_secs_f64();
+            let pr = run_pricing(graph, weights, &mut forest)?;
+            pseudoflow = [pr.init_s, pr.run_s, pr.mergers as f64, pr.mask_and_bound_s];
+            bound += pr.flow_bound;
             match contraction.as_deref() {
-                Some(c) => c.lift(te, &mask),
-                None => mask,
+                Some(c) => c.lift(te, &pr.mask),
+                None => pr.mask,
             }
         };
         if bound < ub {
@@ -676,8 +705,7 @@ pub fn solve_bz_contracted(
                 ("upper_bound", ub),
             ],
         );
-        let gap = (ub - lb) / ub.abs().max(1.0);
-        if gap <= settings.rel_tol || iterations >= settings.max_iters {
+        if (ub - lb) / ub.abs().max(1.0) <= settings.rel_tol || iterations >= settings.max_iters {
             break;
         }
         let clock = Instant::now();
@@ -691,31 +719,8 @@ pub fn solve_bz_contracted(
             lb,
             &mut merged_at,
         );
-        // Split every cell the closure cuts.
-        let ncells = cell_t.len();
-        let mut inside = vec![0u32; ncells];
-        let mut size = vec![0u32; ncells];
-        for u in 0..nv {
-            size[cell[u] as usize] += 1;
-            if mask[u] {
-                inside[cell[u] as usize] += 1;
-            }
-        }
-        let mut new_id = vec![NONE; ncells];
-        for k in 0..ncells {
-            if inside[k] > 0 && inside[k] < size[k] {
-                new_id[k] = cell_t.len() as u32;
-                cell_t.push(cell_t[k]);
-            }
-        }
-        if cell_t.len() == ncells {
+        if !split_cells(&mut cell, &mut cell_t, &mask) {
             break;
-        }
-        for u in 0..nv {
-            let k = cell[u] as usize;
-            if new_id[k] != NONE && !mask[u] {
-                cell[u] = new_id[k];
-            }
         }
         split_s = clock.elapsed().as_secs_f64();
     }

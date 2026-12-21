@@ -6,344 +6,99 @@ use minescheduling_openpit::{
     DbsSettings, ReblockedUnits, SmuInput, reblock_smus, schedule_reblocked_units,
 };
 use minescheduling_stochastic::{
-    RealizationAggregator, SmuChunkView, StochasticSettings, UnitRealizations,
-    schedule_reblocked_stochastic,
+    RealizationAggregator, SmuChunkView, UnitRealizations, schedule_reblocked_stochastic,
 };
 use numpy::{
-    PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyArray2, PyArrayDyn, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
     PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyIterator;
 
+use crate::convert::{
+    clone_inners, clone_opt_inner, frozen_nd, frozen_pairs, read_arcs, read_attr_map, read_ints,
+    wrap,
+};
 use crate::inputs::{PyCapacityLimit, PyDestinationRule, PyHorizon};
 use crate::openpit::{PySchedule, engine};
-use crate::stochastic::{PyPeriodCvarConfig, PyStochasticSchedule, PyTargetDeviationRow};
-use crate::{frozen, invalid, to_py};
+use crate::stochastic::{
+    PyPeriodCvarConfig, PyStochasticSchedule, PyTargetDeviationRow, build_stochastic_settings,
+};
+use crate::{invalid, to_py};
 
-/// A new read-only array of the given shape.
-fn shaped<'py>(
+fn metal_slice<'py>(
     py: Python<'py>,
-    values: Vec<f64>,
+    metal: &[f64],
+    names: &[String],
+    attribute: &str,
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-    let array = PyArray1::from_vec(py, values).reshape(shape.to_vec())?;
-    array.getattr("flags")?.setattr("writeable", false)?;
-    Ok(array)
-}
-
-fn lattice_arcs(arcs: &PyReadonlyArray2<i64>) -> PyResult<Vec<(u64, u64)>> {
-    let shape = arcs.shape();
-    if shape[1] != 2 && shape[0] != 0 {
-        return Err(invalid(format!(
-            "precedence_arcs must have shape (E, 2); got ({}, {})",
-            shape[0], shape[1]
-        )));
-    }
-    let mut out = Vec::with_capacity(shape[0]);
-    for (row, pair) in arcs.as_slice()?.chunks_exact(2).enumerate() {
-        if pair[0] < 0 || pair[1] < 0 {
-            return Err(invalid(format!(
-                "precedence arc {row} = ({}, {}) names a negative unit lattice cell",
-                pair[0], pair[1]
-            )));
-        }
-        out.push((pair[0] as u64, pair[1] as u64));
-    }
-    Ok(out)
-}
-
-fn position(names: &[String], name: &str) -> PyResult<usize> {
-    names.iter().position(|n| n == name).ok_or_else(|| {
+    let a = names.iter().position(|n| n == attribute).ok_or_else(|| {
         crate::raise(
             "MissingColumn",
-            format!("attribute {name:?} is not one of {names:?}"),
+            format!("attribute {attribute:?} is not one of {names:?}"),
         )
-    })
+    })?;
+    frozen_nd(
+        py,
+        metal.iter().skip(a).step_by(names.len()).copied().collect(),
+        shape,
+    )
 }
 
-/// Rust-side reblocked units. `minescheduling.ReblockedUnits` wraps it.
-#[pyclass(module = "minescheduling", name = "_ReblockedUnits", frozen)]
-pub struct PyReblockedUnits {
-    pub(crate) inner: ReblockedUnits,
-}
-
-#[pymethods]
-impl PyReblockedUnits {
-    #[getter]
-    fn num_smus(&self) -> usize {
-        self.inner.num_smus()
+py_class!(PyReblockedUnits, "_ReblockedUnits", ReblockedUnits, {
+    getters {
+        call usize { num_smus, num_units }
+        into (usize, usize, usize) { factor, unit_count }
+        into origin (smus.origin) -> (f64, f64, f64);
+        into smu_size (smus.size) -> (f64, f64, f64);
+        into smu_count (smus.count) -> (usize, usize, usize);
+        custom unit_size (|s| s.unit_size().into()) -> (f64, f64, f64);
+        custom destination_names (|s| s.destinations.iter().map(|d| d.name.clone()).collect()) -> Vec<String>;
+        call Vec<String> { attribute_names }
+        copy bool { caller_values }
+        arr1_map unit_cell (|s| s.unit_cell.iter().map(|&c| c as i64).collect()) -> i64;
+        arr_nd unit_centres (|s| s.unit_centres().into_iter().flatten().collect(), [s.num_units(), 3]) -> f64;
+        arr1_map smu_cell (|s| s.smus.cell.iter().map(|&c| c as i64).collect()) -> i64;
+        arr1_map smu_unit (|s| s.smu_unit.iter().map(|&u| i64::from(u)).collect()) -> i64;
+        arr1_map smu_destination (|s| s.smu_destination.iter().map(|&d| d as i32).collect()) -> i32;
+        arr1 f64 { smu_value, tonnes, value }
+        arr1 smu_tonnes (smus.tonnes) -> f64;
+        arr_nd destination_tonnes (|s| s.destination_tonnes.clone(), [s.num_units(), s.destinations.len()]) -> f64;
     }
-
-    #[getter]
-    fn num_units(&self) -> usize {
-        self.inner.num_units()
+    verify(verify_balance);
+    std(inner_text, direct);
+    extra {
+        /// Tonnes times the attribute, per unit and destination.
+        fn destination_metal<'py>(&self, py: Python<'py>, attribute: &str) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+            let u = &self.inner;
+            metal_slice(py, &u.destination_metal, &u.attribute_names(), attribute, &[u.num_units(), u.destinations.len()])
+        }
+        /// Arcs between units from arcs between cells of the unit lattice.
+        fn unit_arcs<'py>(&self, py: Python<'py>, arcs: PyReadonlyArray2<i64>) -> PyResult<Bound<'py, PyArray2<i64>>> {
+            let pairs = self.inner.unit_arcs(&read_arcs(&arcs, "precedence_arcs", None)?).map_err(to_py)?;
+            frozen_pairs::<i64>(py, &pairs)
+        }
     }
+});
 
-    #[getter]
-    fn factor(&self) -> (usize, usize, usize) {
-        self.inner.factor.into()
+py_class!(PyUnitRealizations, "_UnitRealizations", UnitRealizations, {
+    getters {
+        copy usize { num_units, num_scenarios, num_destinations, realized_smus }
+        clone Vec<String> { attribute_names }
+        arr_nd tonnes (|r| r.tonnes.clone(), [r.num_units, r.num_scenarios, r.num_destinations]) -> f64;
+        arr_nd value (|r| r.value.clone(), [r.num_units, r.num_scenarios]) -> f64;
     }
-
-    #[getter]
-    fn origin(&self) -> (f64, f64, f64) {
-        self.inner.smus.origin.into()
+    verify(verify_balance);
+    std(inner_text, direct);
+    extra {
+        /// Tonnes times the attribute, per unit, scenario and destination.
+        fn metal<'py>(&self, py: Python<'py>, attribute: &str) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+            let r = &self.inner;
+            metal_slice(py, &r.metal, &r.attribute_names, attribute, &[r.num_units, r.num_scenarios, r.num_destinations])
+        }
     }
-
-    #[getter]
-    fn smu_size(&self) -> (f64, f64, f64) {
-        self.inner.smus.size.into()
-    }
-
-    #[getter]
-    fn smu_count(&self) -> (usize, usize, usize) {
-        self.inner.smus.count.into()
-    }
-
-    #[getter]
-    fn unit_size(&self) -> (f64, f64, f64) {
-        self.inner.unit_size().into()
-    }
-
-    #[getter]
-    fn unit_count(&self) -> (usize, usize, usize) {
-        self.inner.unit_count.into()
-    }
-
-    #[getter]
-    fn destination_names(&self) -> Vec<String> {
-        self.inner
-            .destinations
-            .iter()
-            .map(|d| d.name.clone())
-            .collect()
-    }
-
-    #[getter]
-    fn attribute_names(&self) -> Vec<String> {
-        self.inner.attribute_names()
-    }
-
-    #[getter]
-    fn caller_values(&self) -> bool {
-        self.inner.caller_values
-    }
-
-    #[getter]
-    fn unit_cell<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        frozen(py, self.inner.unit_cell.iter().map(|&c| c as i64).collect())
-    }
-
-    #[getter]
-    fn unit_centres<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let flat = self.inner.unit_centres().into_iter().flatten().collect();
-        shaped(py, flat, &[self.inner.num_units(), 3])
-    }
-
-    #[getter]
-    fn smu_cell<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        frozen(py, self.inner.smus.cell.iter().map(|&c| c as i64).collect())
-    }
-
-    #[getter]
-    fn smu_unit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        frozen(
-            py,
-            self.inner.smu_unit.iter().map(|&u| i64::from(u)).collect(),
-        )
-    }
-
-    #[getter]
-    fn smu_destination<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(
-            py,
-            self.inner
-                .smu_destination
-                .iter()
-                .map(|&d| d as i32)
-                .collect(),
-        )
-    }
-
-    #[getter]
-    fn smu_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.smu_value.clone())
-    }
-
-    #[getter]
-    fn smu_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.smus.tonnes.clone())
-    }
-
-    #[getter]
-    fn tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.tonnes.clone())
-    }
-
-    #[getter]
-    fn value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.value.clone())
-    }
-
-    #[getter]
-    fn destination_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let u = &self.inner;
-        shaped(
-            py,
-            u.destination_tonnes.clone(),
-            &[u.num_units(), u.destinations.len()],
-        )
-    }
-
-    /// Tonnes times the attribute, per unit and destination.
-    fn destination_metal<'py>(
-        &self,
-        py: Python<'py>,
-        attribute: &str,
-    ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let u = &self.inner;
-        let names = u.attribute_names();
-        let a = position(&names, attribute)?;
-        let flat = u
-            .destination_metal
-            .iter()
-            .skip(a)
-            .step_by(names.len())
-            .copied()
-            .collect();
-        shaped(py, flat, &[u.num_units(), u.destinations.len()])
-    }
-
-    fn verify_balance(&self) -> PyResult<f64> {
-        self.inner.verify_balance().map_err(to_py)
-    }
-
-    /// Arcs between units from arcs between cells of the unit lattice.
-    fn unit_arcs<'py>(
-        &self,
-        py: Python<'py>,
-        arcs: PyReadonlyArray2<i64>,
-    ) -> PyResult<Bound<'py, PyArrayDyn<i64>>> {
-        let pairs = self.inner.unit_arcs(&lattice_arcs(&arcs)?).map_err(to_py)?;
-        let flat: Vec<i64> = pairs
-            .iter()
-            .flat_map(|&(i, j)| [i64::from(i), i64::from(j)])
-            .collect();
-        let array = PyArray1::from_vec(py, flat).reshape(vec![pairs.len(), 2])?;
-        array.getattr("flags")?.setattr("writeable", false)?;
-        Ok(array)
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        Ok(Self {
-            inner: ReblockedUnits::from_json(text).map_err(to_py)?,
-        })
-    }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|o| o.get().inner == self.inner)
-    }
-}
-
-/// Rust-side unit sums of SMU realizations. `minescheduling.UnitRealizations` wraps it.
-#[pyclass(module = "minescheduling", name = "_UnitRealizations", frozen)]
-pub struct PyUnitRealizations {
-    pub(crate) inner: UnitRealizations,
-}
-
-#[pymethods]
-impl PyUnitRealizations {
-    #[getter]
-    fn num_units(&self) -> usize {
-        self.inner.num_units
-    }
-
-    #[getter]
-    fn num_scenarios(&self) -> usize {
-        self.inner.num_scenarios
-    }
-
-    #[getter]
-    fn num_destinations(&self) -> usize {
-        self.inner.num_destinations
-    }
-
-    #[getter]
-    fn attribute_names(&self) -> Vec<String> {
-        self.inner.attribute_names.clone()
-    }
-
-    #[getter]
-    fn realized_smus(&self) -> usize {
-        self.inner.realized_smus
-    }
-
-    #[getter]
-    fn tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let r = &self.inner;
-        shaped(
-            py,
-            r.tonnes.clone(),
-            &[r.num_units, r.num_scenarios, r.num_destinations],
-        )
-    }
-
-    /// Tonnes times the attribute, per unit, scenario and destination.
-    fn metal<'py>(
-        &self,
-        py: Python<'py>,
-        attribute: &str,
-    ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let r = &self.inner;
-        let a = position(&r.attribute_names, attribute)?;
-        let flat = r
-            .metal
-            .iter()
-            .skip(a)
-            .step_by(r.attribute_names.len())
-            .copied()
-            .collect();
-        shaped(
-            py,
-            flat,
-            &[r.num_units, r.num_scenarios, r.num_destinations],
-        )
-    }
-
-    #[getter]
-    fn value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let r = &self.inner;
-        shaped(py, r.value.clone(), &[r.num_units, r.num_scenarios])
-    }
-
-    fn verify_balance(&self) -> PyResult<f64> {
-        self.inner.verify_balance().map_err(to_py)
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        Ok(Self {
-            inner: UnitRealizations::from_json(text).map_err(to_py)?,
-        })
-    }
-
-    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|o| o.get().inner == self.inner)
-    }
-}
+});
 
 #[pyfunction]
 #[pyo3(signature = (origin, size, count, cell, tonnes, attributes, values, factor, destinations))]
@@ -359,19 +114,8 @@ fn _reblock_smus(
     factor: [usize; 3],
     destinations: Vec<PyRef<PyDestinationRule>>,
 ) -> PyResult<PyReblockedUnits> {
-    let cell = cell.as_slice()?;
-    let mut cells = Vec::with_capacity(cell.len());
-    for (k, &c) in cell.iter().enumerate() {
-        cells.push(
-            u64::try_from(c)
-                .map_err(|_| invalid(format!("SMU {k} has the negative lattice cell {c}")))?,
-        );
-    }
-    let mut attrs = BTreeMap::new();
-    for (name, column) in &attributes {
-        attrs.insert(name.clone(), column.as_slice()?.to_vec());
-    }
-    let dests: Vec<_> = destinations.iter().map(|d| d.inner.clone()).collect();
+    let cells = read_ints(&cell, "SMU lattice cell")?;
+    let dests = clone_inners(&destinations);
     let values = match &values {
         Some(v) if v.shape() != [cells.len(), dests.len()] => {
             return Err(invalid(format!(
@@ -390,13 +134,10 @@ fn _reblock_smus(
         count,
         cell: cells,
         tonnes: tonnes.as_slice()?.to_vec(),
-        attributes: attrs,
+        attributes: read_attr_map(&attributes)?,
         values,
     };
-    let inner = py
-        .detach(|| reblock_smus(smus, factor, &dests))
-        .map_err(to_py)?;
-    Ok(PyReblockedUnits { inner })
+    wrap(py.detach(|| reblock_smus(smus, factor, &dests)))
 }
 
 #[pyfunction]
@@ -417,10 +158,12 @@ fn _schedule_reblocked_units(
     max_memory_bytes: Option<u64>,
     seed: u64,
 ) -> PyResult<PySchedule> {
-    let arcs = lattice_arcs(&arcs)?;
-    let units = &units.inner;
-    let horizon = horizon.inner.clone();
-    let caps: Vec<_> = capacities.iter().map(|c| c.inner.clone()).collect();
+    let arcs = read_arcs(&arcs, "precedence_arcs", None)?;
+    let (units, horizon, caps) = (
+        &units.inner,
+        horizon.inner.clone(),
+        clone_inners(&capacities),
+    );
     let settings = DbsSettings {
         engine: engine(
             bz_rel_tol,
@@ -434,10 +177,7 @@ fn _schedule_reblocked_units(
         ),
         sinking_rate_benches_per_period: sinking_rate,
     };
-    let inner = py
-        .detach(|| schedule_reblocked_units(units, &arcs, &horizon, &caps, &settings))
-        .map_err(to_py)?;
-    Ok(PySchedule { inner })
+    wrap(py.detach(|| schedule_reblocked_units(units, &arcs, &horizon, &caps, &settings)))
 }
 
 /// `chunks` yields `(smu, attributes, values)`: SMU indices, one `(K, S)` array per
@@ -460,14 +200,7 @@ fn _aggregate_smu_realizations(
             Vec<PyReadonlyArray2<f64>>,
             Option<PyReadonlyArray3<f64>>,
         ) = chunk?.extract()?;
-        let smu = smu.as_slice()?;
-        let mut index = Vec::with_capacity(smu.len());
-        for &i in smu {
-            index.push(
-                u64::try_from(i)
-                    .map_err(|_| invalid(format!("a realization chunk names SMU {i}")))?,
-            );
-        }
+        let index = read_ints(&smu, "realization chunk SMU")?;
         let columns: Vec<&[f64]> = attributes
             .iter()
             .map(|a| a.as_slice())
@@ -479,9 +212,7 @@ fn _aggregate_smu_realizations(
         })
         .map_err(to_py)?;
     }
-    Ok(PyUnitRealizations {
-        inner: agg.finish().map_err(to_py)?,
-    })
+    wrap(agg.finish())
 }
 
 #[pyfunction]
@@ -505,48 +236,35 @@ fn _schedule_reblocked_stochastic(
     max_memory_bytes: Option<u64>,
     seed: u64,
 ) -> PyResult<PyStochasticSchedule> {
-    let arcs = lattice_arcs(&arcs)?;
-    let (units, realizations) = (&units.inner, &realizations.inner);
-    let horizon = horizon.inner.clone();
-    let rows: Vec<_> = target_rows.iter().map(|r| r.inner.clone()).collect();
-    let cvar = period_cvar.map(|c| c.inner.clone());
-    let settings = StochasticSettings {
-        chunk_units: chunk_blocks,
-        bz: minescheduling_core::BzSettings {
-            rel_tol: bz_rel_tol,
-            max_iters: bz_max_iters,
-            ..Default::default()
-        },
-        alpha_points,
-        exact_threshold: exact_threshold_unit_periods,
+    let arcs = read_arcs(&arcs, "precedence_arcs", None)?;
+    let (units, realizations, horizon) = (&units.inner, &realizations.inner, horizon.inner.clone());
+    let (rows, cvar) = (clone_inners(&target_rows), clone_opt_inner(period_cvar));
+    let settings = build_stochastic_settings(
+        chunk_blocks,
+        bz_rel_tol,
+        bz_max_iters,
+        Some(alpha_points),
+        exact_threshold_unit_periods,
         node_limit,
         perturbations,
         max_memory_bytes,
         seed,
-    };
-    let inner = py
-        .detach(|| {
-            schedule_reblocked_stochastic(
-                units,
-                realizations,
-                &arcs,
-                scenario_probabilities.as_deref(),
-                &horizon,
-                &rows,
-                cvar,
-                &settings,
-            )
-        })
-        .map_err(to_py)?;
-    Ok(PyStochasticSchedule { inner })
+    );
+    wrap(py.detach(|| {
+        schedule_reblocked_stochastic(
+            units,
+            realizations,
+            &arcs,
+            scenario_probabilities.as_deref(),
+            &horizon,
+            &rows,
+            cvar,
+            &settings,
+        )
+    }))
 }
 
-pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_class::<PyReblockedUnits>()?;
-    m.add_class::<PyUnitRealizations>()?;
-    m.add_function(wrap_pyfunction!(_reblock_smus, m)?)?;
-    m.add_function(wrap_pyfunction!(_schedule_reblocked_units, m)?)?;
-    m.add_function(wrap_pyfunction!(_aggregate_smu_realizations, m)?)?;
-    m.add_function(wrap_pyfunction!(_schedule_reblocked_stochastic, m)?)?;
-    Ok(())
-}
+register_module!(
+    classes: [PyReblockedUnits, PyUnitRealizations],
+    fns: [_reblock_smus, _schedule_reblocked_units, _aggregate_smu_realizations, _schedule_reblocked_stochastic]
+);

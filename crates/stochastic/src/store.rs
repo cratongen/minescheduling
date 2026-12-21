@@ -1,6 +1,7 @@
 //! Block-major realization sources streamed in chunks of consecutive units.
 
-use minescheduling_core::{Result, SchedulingError};
+use minescheduling_core::Result;
+use minescheduling_core::error::{check_len, invalid};
 
 /// Realizations of a run of consecutive units. Per-scenario arrays are block-major:
 /// the value of local unit `u` in scenario `s` sits at `u * num_scenarios + s`.
@@ -76,30 +77,30 @@ impl<'a> DenseRealizations<'a> {
         attributes: Vec<(String, &'a [f64])>,
         domains: Option<&'a [i32]>,
     ) -> Result<Self> {
-        let cells = num_units.checked_mul(num_scenarios).ok_or_else(|| {
-            SchedulingError::InvalidInput("num_units * num_scenarios overflows".into())
-        })?;
+        let cells = num_units
+            .checked_mul(num_scenarios)
+            .ok_or_else(|| invalid("num_units * num_scenarios overflows"))?;
         if tonnes.len() != num_units && tonnes.len() != cells {
-            return Err(SchedulingError::InvalidInput(format!(
+            return Err(invalid(format!(
                 "tonnes has {} values; pass {num_units} (one per unit) or {cells} (units x scenarios)",
                 tonnes.len()
             )));
         }
         for (name, values) in &attributes {
-            if values.len() != cells {
-                return Err(SchedulingError::InvalidInput(format!(
-                    "realizations of {name:?} have {} values; expected {num_units} units x {num_scenarios} scenarios",
-                    values.len()
-                )));
-            }
+            check_len(
+                values.len(),
+                cells,
+                &format!(
+                    "realizations of {name:?} ({num_units} units x {num_scenarios} scenarios)"
+                ),
+            )?;
         }
-        if let Some(d) = domains
-            && d.len() != cells
-        {
-            return Err(SchedulingError::InvalidInput(format!(
-                "domains have {} values; expected {num_units} units x {num_scenarios} scenarios",
-                d.len()
-            )));
+        if let Some(d) = domains {
+            check_len(
+                d.len(),
+                cells,
+                &format!("domains ({num_units} units x {num_scenarios} scenarios)"),
+            )?;
         }
         let (names, attributes) = attributes.into_iter().unzip();
         Ok(Self {
@@ -171,20 +172,14 @@ impl<'a> ScenarioSubset<'a> {
     pub fn new(inner: &'a dyn ChunkedRealizationSource, keep: Vec<usize>) -> Result<Self> {
         let s = inner.num_scenarios();
         if keep.is_empty() {
-            return Err(SchedulingError::InvalidInput(
-                "scenarios needs at least one scenario index".into(),
-            ));
+            return Err(invalid("scenarios needs at least one scenario index"));
         }
         for (i, &k) in keep.iter().enumerate() {
             if k >= s {
-                return Err(SchedulingError::InvalidInput(format!(
-                    "scenarios[{i}] = {k} is outside [0, {s})"
-                )));
+                return Err(invalid(format!("scenarios[{i}] = {k} is outside [0, {s})")));
             }
             if keep[..i].contains(&k) {
-                return Err(SchedulingError::InvalidInput(format!(
-                    "scenarios names scenario {k} twice"
-                )));
+                return Err(invalid(format!("scenarios names scenario {k} twice")));
             }
         }
         Ok(Self { inner, keep })
@@ -217,8 +212,8 @@ impl ChunkedRealizationSource for ScenarioSubset<'_> {
         // `stream` checks the lengths of the inner chunks before they are indexed here.
         stream(self.inner, chunk_units, &mut |view| {
             if view.routed.is_some() {
-                return Err(SchedulingError::InvalidInput(
-                    "scenario subsets of reblocked units are not supported".into(),
+                return Err(invalid(
+                    "scenario subsets of reblocked units are not supported",
                 ));
             }
             let n = view.num_units;
@@ -264,7 +259,7 @@ pub fn stream(
     let mut next = 0usize;
     let mut domains_seen: Option<bool> = None;
     source.for_each_chunk(chunk_units, &mut |view| {
-        let bad = |m: String| Err(SchedulingError::InvalidInput(m));
+        let bad = |m: String| Err(invalid(m));
         if view.first_unit != next {
             return bad(format!(
                 "a realization chunk starts at unit {}; the next unit is {next}",
@@ -299,14 +294,12 @@ pub fn stream(
                 view.first_unit
             ));
         }
-        if let Some(d) = view.domains
-            && d.len() != cells
-        {
-            return bad(format!(
-                "chunk at unit {} has {} domain codes; expected {cells}",
-                view.first_unit,
-                d.len()
-            ));
+        if let Some(d) = view.domains {
+            check_len(
+                d.len(),
+                cells,
+                &format!("chunk at unit {} domain codes", view.first_unit),
+            )?;
         }
         let has = view.domains.is_some();
         if *domains_seen.get_or_insert(has) != has {
@@ -316,7 +309,7 @@ pub fn stream(
         f(view)
     })?;
     if next != n {
-        return Err(SchedulingError::InvalidInput(format!(
+        return Err(invalid(format!(
             "the realization chunks cover {next} of {n} units"
         )));
     }

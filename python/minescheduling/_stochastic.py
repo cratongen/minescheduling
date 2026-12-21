@@ -9,8 +9,9 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
-from minescheduling._protocol import _TONNES_PER_M3, column, read_model
+from minescheduling._containers import Table, _RustWrapper, _TableView
+from minescheduling._protocol import column, needed_attributes, raw_column, read_model, tonnes_from_density
+from minescheduling._validate import as_arcs, as_codes, as_floats, as_ints, check_int, check_opt_int
 from minescheduling.errors import InvalidInput
 
 
@@ -43,62 +44,22 @@ class RealizationChunk:
         attributes: Mapping[str, Any],
         domains: Any = None,
     ) -> None:
-        if int(first_unit) != first_unit or first_unit < 0:
-            raise InvalidInput(f"first_unit must be a non-negative integer; got {first_unit!r}")
-        t = _floats(tonnes, "chunk tonnes")
-        if t.ndim not in (1, 2):
-            raise InvalidInput(f"chunk tonnes must be 1D or 2D; got shape {t.shape}")
+        self.first_unit = check_int(first_unit, "first_unit")
+        t = as_floats(tonnes, "chunk tonnes", ndim=(1, 2))
         n = t.shape[0]
         attrs = {}
         for name, values in attributes.items():
-            arr = _floats(values, f"chunk attribute {name!r}")
+            arr = as_floats(values, f"chunk attribute {name!r}")
             if arr.ndim != 2 or arr.shape[0] != n:
                 raise InvalidInput(f"chunk attribute {name!r} has shape {arr.shape}; expected ({n}, S)")
             attrs[str(name)] = arr
-        self.first_unit = int(first_unit)
         self.num_units = n
         self.tonnes = t
         self.attributes = attrs
-        self.domains = None if domains is None else _codes(domains, "chunk domains")
+        self.domains = None if domains is None else as_codes(domains, "chunk domains")
 
     def __repr__(self) -> str:
         return f"RealizationChunk(first_unit={self.first_unit}, num_units={self.num_units})"
-
-
-def _floats(values: Any, what: str) -> np.ndarray:
-    arr = np.asarray(values)
-    if arr.dtype.kind not in "iuf":
-        raise InvalidInput(f"{what} must be numeric; got dtype {arr.dtype}")
-    return np.ascontiguousarray(arr, dtype=np.float64)
-
-
-def _codes(values: Any, what: str) -> np.ndarray:
-    arr = np.asarray(values)
-    if arr.dtype.kind == "f":
-        missing = ~np.isfinite(arr)
-        if np.any(arr[~missing] != np.round(arr[~missing])):
-            raise InvalidInput(f"{what} must be integer codes")
-        arr = np.where(missing, -1, arr)
-    elif arr.dtype.kind not in "iu":
-        raise InvalidInput(f"{what} must be integer codes; got dtype {arr.dtype}")
-    if arr.size and (arr.min() < np.iinfo(np.int32).min or arr.max() > np.iinfo(np.int32).max):
-        raise InvalidInput(f"{what} do not fit in int32")
-    return np.ascontiguousarray(arr, dtype=np.int32)
-
-
-def _needed(
-    destinations: Sequence[Any], target_rows: Sequence[Any], stockpiles: Sequence[Any] = ()
-) -> list[str]:
-    names = [d.metal_attribute for d in destinations if d.metal_attribute is not None]
-    names += [p.binning_attribute for p in stockpiles]
-    for r in target_rows:
-        if r.kind.startswith("metal:"):
-            names.append(r.kind.split(":", 1)[1])
-        elif r.kind.startswith("grade:"):
-            names.append(r.kind.split(":", 2)[2])
-        elif r.kind.startswith("attribute:"):
-            names.append(r.kind.split(":", 2)[1])
-    return list(dict.fromkeys(names))
 
 
 def _per_scenario(model: Any, value: Any, n: int, s: int, what: str, codes: bool = False) -> np.ndarray:
@@ -111,24 +72,14 @@ def _per_scenario(model: Any, value: Any, n: int, s: int, what: str, codes: bool
     ):
         if len(value) != s:
             raise InvalidInput(f"{what} names {len(value)} columns; there are {s} scenarios")
-        cols = []
-        for name in value:
-            if name not in model.columns:
-                raise InvalidInput(f"{what} column {name!r} is not on the block model")
-            raw = np.asarray(model.columns[name])
-            if model.shape is not None and raw.shape == model.shape:
-                raw = raw.reshape(-1)
-            if raw.shape != (model.n,):
-                raise InvalidInput(f"{what} column {name!r} has shape {raw.shape}")
-            cols.append(raw)
-        value = np.stack(cols, axis=1)
-    arr = _codes(value, what) if codes else _floats(value, what)
+        value = np.stack([raw_column(model, name, what) for name in value], axis=1)
+    arr = as_codes(value, what) if codes else as_floats(value, what)
     if arr.shape != (n, s):
         raise InvalidInput(f"{what} has shape {arr.shape}; expected (num_units, num_scenarios) = ({n}, {s})")
     return arr
 
 
-class StochasticScheduleResult:
+class StochasticScheduleResult(_TableView, _RustWrapper):
     """A two-stage stochastic schedule and its per-period, per-scenario report.
 
     :func:`schedule_stochastic` and :func:`evaluate_fixed_schedule` return it. An evaluated
@@ -147,14 +98,8 @@ class StochasticScheduleResult:
     are priced at the conservative bin edges.
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._StochasticSchedule) -> None:
-        if not isinstance(inner, _ext._StochasticSchedule):
-            raise InvalidInput(
-                "StochasticScheduleResult wraps a schedule from schedule_stochastic or evaluate_fixed_schedule"
-            )
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._StochasticSchedule
 
     @property
     def num_units(self) -> int:
@@ -274,15 +219,17 @@ class StochasticScheduleResult:
     @property
     def destination_tonnes(self) -> np.ndarray:
         """Tonnes routed per destination, period, and scenario, shape (D, T, S)."""
-        d = len(self.destination_names)
-        return self._inner.destination_tonnes.reshape(d, self.num_periods, self.num_scenarios)
+        return self._inner.destination_tonnes.reshape(
+            len(self.destination_names), self.num_periods, self.num_scenarios
+        )
 
     @property
     def destination_metal(self) -> np.ndarray:
         """Contained metal (tonnes times the destination's metal attribute) per destination,
         period, and scenario, shape (D, T, S); 0 for waste."""
-        d = len(self.destination_names)
-        return self._inner.destination_metal.reshape(d, self.num_periods, self.num_scenarios)
+        return self._inner.destination_metal.reshape(
+            len(self.destination_names), self.num_periods, self.num_scenarios
+        )
 
     def _row(self, name: str) -> int:
         try:
@@ -291,8 +238,7 @@ class StochasticScheduleResult:
             raise InvalidInput(f"no target row named {name!r}; rows are {self.row_names}") from None
 
     def _rts(self, flat: np.ndarray, r: int) -> np.ndarray:
-        t, s = self.num_periods, self.num_scenarios
-        return flat.reshape(len(self.row_names), t, s)[r]
+        return flat.reshape(len(self.row_names), self.num_periods, self.num_scenarios)[r]
 
     def row_quantity(self, name: str) -> np.ndarray:
         """Measured quantity of a target row per period and scenario, shape (T, S): tonnes,
@@ -417,8 +363,9 @@ class StochasticScheduleResult:
         return [np.asarray(e, dtype=np.float64) for e in self._inner.bin_edges]
 
     def _bins(self, flat: np.ndarray, *mid: int) -> np.ndarray:
-        k, j = len(self.stockpile_names), self._inner.max_bins
-        return flat.reshape(k, j, *mid, self.num_periods, self.num_scenarios)
+        return flat.reshape(
+            len(self.stockpile_names), self._inner.max_bins, *mid, self.num_periods, self.num_scenarios
+        )
 
     @property
     def stockpile_fraction(self) -> np.ndarray:
@@ -508,20 +455,13 @@ class StochasticScheduleResult:
             cols[name] = self.row_quantity(name).reshape(-1)
             cols[f"{name}_surplus"] = self.surplus(name).reshape(-1)
             cols[f"{name}_shortfall"] = self.shortfall(name).reshape(-1)
-        units = {"mined_tonnes": "t"}
-        units.update({f"{name}_tonnes": "t" for name in self.destination_names})
+        units = {"mined_tonnes": "t", **{f"{name}_tonnes": "t" for name in self.destination_names}}
         inflow, closing = self.bin_inflow_tonnes, self.bin_closing_tonnes
         for k, name in enumerate(self.stockpile_names):
             for what, x in (("inflow", inflow), ("closing", closing)):
                 cols[f"{name}_{what}_tonnes"] = x[k].sum(axis=0).reshape(-1)
                 units[f"{name}_{what}_tonnes"] = "t"
         return Table(cols, units=units)
-
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
@@ -539,14 +479,6 @@ class StochasticScheduleResult:
     def from_json(data: str) -> StochasticScheduleResult:
         return StochasticScheduleResult(_ext._StochasticSchedule.from_json(data))
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (StochasticScheduleResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, StochasticScheduleResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         mined = int(np.count_nonzero(self.period >= 0))
         return (
@@ -556,9 +488,10 @@ class StochasticScheduleResult:
         )
 
 
-def _inputs(
+def _common_args(
     n: int,
     s: int,
+    horizon: _ext.Horizon,
     destinations: Sequence[Any],
     target_rows: Sequence[Any],
     block_model: Any,
@@ -569,20 +502,19 @@ def _inputs(
     domain_destinations: Mapping[int, Sequence[str]] | None,
     chunk_supplier: Any,
     scenario_probabilities: Any,
-    stockpiles: Sequence[Any] = (),
+    stockpiles: Sequence[Any],
+    period_cvar: Any,
+    destination_stage: str,
 ) -> tuple[Any, ...]:
-    """The realization arguments of the Rust call, checked and converted."""
-    needed = _needed(destinations, target_rows, stockpiles)
+    """Check and pack the shared realization arguments of both stochastic entry points."""
+    needed = needed_attributes(destinations, target_rows=target_rows, stockpiles=stockpiles)
     probs = (
-        None if scenario_probabilities is None else _floats(scenario_probabilities, "scenario_probabilities")
+        None
+        if scenario_probabilities is None
+        else as_floats(scenario_probabilities, "scenario_probabilities", shape=(s,)).tolist()
     )
-    if probs is not None and probs.shape != (s,):
-        raise InvalidInput(f"scenario_probabilities has shape {probs.shape}; expected ({s},)")
     allowed = {int(k): [str(v) for v in vals] for k, vals in (domain_destinations or {}).items()}
-
-    t_arr = None
-    reals: dict[str, np.ndarray] = {}
-    dom = None
+    t_arr, reals, dom = None, {}, None
     if chunk_supplier is not None:
         if any(x is not None for x in (block_model, realizations, tonnes, domains)):
             raise InvalidInput("pass chunk_supplier or block_model/realizations/tonnes/domains, not both")
@@ -595,22 +527,13 @@ def _inputs(
             if model.n != n:
                 raise InvalidInput(f"the block model has {model.n} cells; num_units is {n}")
             if tonnes is None:
-                if model.units.get(density_column) not in _TONNES_PER_M3:
-                    raise InvalidInput(
-                        f"density column {density_column!r} is in {model.units[density_column]!r}; pass t/m3"
-                    )
-                rho = column(model, density_column, "density")
-                # NaN or zero density marks air: zero tonnes.
-                rho = np.where(np.isfinite(rho), rho, 0.0)
-                if np.any(rho < 0):
-                    raise InvalidInput("density must be >= 0")
-                t_arr = rho * float(np.prod(model.size))
+                t_arr = tonnes_from_density(model, density_column)
             elif isinstance(tonnes, str):
                 t_arr = column(model, tonnes, "tonnes")
         if t_arr is None:
             if tonnes is None:
                 raise InvalidInput("pass tonnes, a block_model with a density column, or a chunk_supplier")
-            t_arr = _floats(tonnes, "tonnes")
+            t_arr = as_floats(tonnes, "tonnes")
             if t_arr.shape not in ((n,), (n, s)):
                 raise InvalidInput(f"tonnes has shape {t_arr.shape}; expected ({n},) or ({n}, {s})")
         t_arr = np.ascontiguousarray(t_arr)
@@ -619,12 +542,27 @@ def _inputs(
             for name in needed:
                 if name not in given and all(f"{name}_{k}" in model.columns for k in range(s)):
                     given[name] = [f"{name}_{k}" for k in range(s)]
-        for name, values in given.items():
-            reals[str(name)] = _per_scenario(model, values, n, s, f"realizations {name!r}")
+        reals = {
+            str(name): _per_scenario(model, values, n, s, f"realizations {name!r}")
+            for name, values in given.items()
+        }
         if domains is not None:
             dom = _per_scenario(model, domains, n, s, "domains", codes=True)
-
-    return needed, probs, allowed, t_arr, reals, dom
+    return (
+        horizon,
+        list(destinations),
+        list(target_rows),
+        t_arr,
+        reals,
+        dom,
+        chunk_supplier,
+        needed,
+        probs,
+        period_cvar,
+        destination_stage,
+        allowed,
+        list(stockpiles),
+    )
 
 
 def schedule_stochastic(
@@ -804,27 +742,16 @@ def schedule_stochastic(
     n, s = int(num_units), int(num_scenarios)
     if n < 1 or s < 1:
         raise InvalidInput("num_units and num_scenarios must be at least 1")
-    arcs = np.asarray(precedence_arcs)
-    if arcs.size == 0:
-        arcs = np.zeros((0, 2), dtype=np.int64)
-    if arcs.ndim != 2 or arcs.shape[1] != 2 or arcs.dtype.kind not in "iu":
-        raise InvalidInput(f"precedence_arcs must be an integer array of shape (E, 2); got {arcs.shape}")
-    arcs = np.ascontiguousarray(arcs, dtype=np.int64)
-    lags = None
-    if arc_lag_periods is not None:
-        lags = np.asarray(arc_lag_periods)
-        if lags.size == 0:
-            lags = np.zeros(0, dtype=np.int64)
-        if lags.ndim != 1 or lags.dtype.kind not in "iu" or len(lags) != len(arcs):
-            raise InvalidInput(
-                f"arc_lag_periods must be an integer array of shape ({len(arcs)},); got {lags.shape} {lags.dtype}"
-            )
-        if lags.size and lags.min() < 0:
-            raise InvalidInput("arc_lag_periods must be >= 0")
-        lags = np.ascontiguousarray(lags, dtype=np.int64)
-    needed, probs, allowed, t_arr, reals, dom = _inputs(
+    arcs = as_arcs(precedence_arcs)
+    lags = (
+        None
+        if arc_lag_periods is None
+        else as_ints(arc_lag_periods, "arc_lag_periods", shape=(len(arcs),), min_val=0)
+    )
+    common = _common_args(
         n,
         s,
+        horizon,
         destinations,
         target_rows,
         block_model,
@@ -836,50 +763,36 @@ def schedule_stochastic(
         chunk_supplier,
         scenario_probabilities,
         stockpiles,
+        period_cvar,
+        destination_stage,
     )
-    keep = None
-    if scenarios is not None:
-        idx = np.asarray(scenarios)
-        if idx.ndim != 1 or (idx.size and idx.dtype.kind not in "iu") or (idx.size and idx.min() < 0):
-            raise InvalidInput(f"scenarios must be non-negative integer indices; got {scenarios!r}")
-        keep = [int(k) for k in idx]
+    keep = None if scenarios is None else [int(k) for k in as_ints(scenarios, "scenarios", min_val=0)]
     try:
         warns = [(int(k), str(code), str(msg)) for k, code, msg in scenario_warnings]
     except (TypeError, ValueError) as err:
         raise InvalidInput("scenario_warnings must be (scenario, code, message) tuples") from err
     if any(k < 0 for k, _, _ in warns):
         raise InvalidInput("scenario_warnings name a negative scenario index")
-    inner = _ext._schedule_stochastic(
-        n,
-        s,
-        arcs,
-        lags,
-        horizon,
-        list(destinations),
-        list(target_rows),
-        t_arr,
-        reals,
-        dom,
-        chunk_supplier,
-        needed,
-        None if probs is None else probs.tolist(),
-        period_cvar,
-        destination_stage,
-        allowed,
-        list(stockpiles),
-        keep,
-        warns,
-        int(chunk_blocks),
-        float(bz_rel_tol),
-        int(bz_max_iters),
-        [float(a) for a in alpha_points],
-        int(exact_threshold_unit_periods),
-        int(node_limit),
-        int(perturbations),
-        None if max_memory_bytes is None else int(max_memory_bytes),
-        int(seed),
+    return StochasticScheduleResult(
+        _ext._schedule_stochastic(
+            n,
+            s,
+            arcs,
+            lags,
+            *common,
+            keep,
+            warns,
+            int(chunk_blocks),
+            float(bz_rel_tol),
+            int(bz_max_iters),
+            [float(a) for a in alpha_points],
+            int(exact_threshold_unit_periods),
+            int(node_limit),
+            int(perturbations),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+        )
     )
-    return StochasticScheduleResult(inner)
 
 
 def evaluate_fixed_schedule(
@@ -971,20 +884,17 @@ def evaluate_fixed_schedule(
     >>> bool(np.array_equal(fixed.period_cash_flow_by_scenario, res.period_cash_flow_by_scenario))
     True
     """
-    p = np.asarray(period)
-    if p.ndim != 1 or p.size == 0 or p.dtype.kind not in "iu":
-        raise InvalidInput(
-            f"period must be a non-empty 1D integer array; got shape {p.shape}, dtype {p.dtype}"
-        )
+    p = as_ints(period, "period", allow_empty=False)
     t = horizon.num_periods
     if p.min() < -1 or p.max() >= t:
         raise InvalidInput(f"period values must lie in [-1, {t}); got {int(p.min())} to {int(p.max())}")
     n, s = int(p.size), int(num_scenarios)
     if s < 1:
         raise InvalidInput("num_scenarios must be at least 1")
-    needed, probs, allowed, t_arr, reals, dom = _inputs(
+    common = _common_args(
         n,
         s,
+        horizon,
         destinations,
         target_rows,
         block_model,
@@ -996,25 +906,16 @@ def evaluate_fixed_schedule(
         chunk_supplier,
         scenario_probabilities,
         stockpiles,
-    )
-    inner = _ext._evaluate_fixed_schedule(
-        n,
-        s,
-        [int(x) for x in p],
-        horizon,
-        list(destinations),
-        list(target_rows),
-        t_arr,
-        reals,
-        dom,
-        chunk_supplier,
-        needed,
-        None if probs is None else probs.tolist(),
         period_cvar,
         destination_stage,
-        allowed,
-        list(stockpiles),
-        int(chunk_blocks),
-        None if max_memory_bytes is None else int(max_memory_bytes),
     )
-    return StochasticScheduleResult(inner)
+    return StochasticScheduleResult(
+        _ext._evaluate_fixed_schedule(
+            n,
+            s,
+            [int(x) for x in p],
+            *common,
+            int(chunk_blocks),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+        )
+    )

@@ -3,16 +3,18 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::NeumaierSum;
-use mineplanning_solver::{BranchAndBoundSolver, MipModel, MipStatus, SimplexSolver};
+use mineplanning_solver::{MipStatus, SimplexSolver};
+use minescheduling_core::error::{check_all_finite, check_len, check_nonneg, invalid};
 use minescheduling_core::memory::ensure_budget;
-use minescheduling_core::search::{affordable_nodes, mip_settings, window_nodes};
-use minescheduling_core::{Horizon, Result, SchedulingError};
+use minescheduling_core::search::{affordable_nodes, window_nodes};
+use minescheduling_core::{Horizon, Result, SchedulingError, impl_json};
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{ActivityKind, ActivityNetwork, invalid};
+use crate::activity::{ActivityKind, ActivityNetwork};
 use crate::cpm::{DONE_TOL, early_times, late_starts};
 use crate::model::{self, ActivityModel};
-use crate::plan::{Instance, Plan, RESOURCES, best_constructive, improve};
+use crate::order::solve_mip;
+use crate::plan::{Instance, Plan, RESOURCES, best_constructive, close_selection, improve};
 use crate::rates::{RateEntry, period_rates};
 
 /// Relative tolerance of capacity checks: `used <= U + CAP_TOL * max(1, U)`.
@@ -29,73 +31,66 @@ pub struct UndergroundCapacity {
 }
 
 impl UndergroundCapacity {
+    fn rows(&self) -> [(&'static str, &Vec<Option<f64>>); RESOURCES] {
+        [
+            ("development_metres", &self.development_metres),
+            ("hoisting_tonnes", &self.hoisting_tonnes),
+            ("backfill_m3", &self.backfill_m3),
+        ]
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (name, list) in self.rows() {
+            for (t, v) in list.iter().enumerate() {
+                if let Some(v) = *v {
+                    check_nonneg(v, &format!("{name}[{t}]"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         development_metres: Vec<Option<f64>>,
         hoisting_tonnes: Vec<Option<f64>>,
         backfill_m3: Vec<Option<f64>>,
         max_active_stopes_per_level: Option<u32>,
     ) -> Result<Self> {
-        for (name, list) in [
-            ("development_metres", &development_metres),
-            ("hoisting_tonnes", &hoisting_tonnes),
-            ("backfill_m3", &backfill_m3),
-        ] {
-            for (t, v) in list.iter().enumerate() {
-                if let Some(v) = v
-                    && !(v.is_finite() && *v >= 0.0)
-                {
-                    return Err(invalid(format!(
-                        "{name}[{t}] must be finite and >= 0; got {v}"
-                    )));
-                }
-            }
-        }
-        Ok(Self {
+        let out = Self {
             development_metres,
             hoisting_tonnes,
             backfill_m3,
             max_active_stopes_per_level,
-        })
+        };
+        out.validate()?;
+        Ok(out)
     }
 
     /// Limits `r * T + t` for the resources development, hoisting, backfill.
     pub fn limits(&self, num_periods: usize) -> Result<Vec<f64>> {
         let mut out = Vec::with_capacity(RESOURCES * num_periods);
-        for (name, list) in [
-            ("development_metres", &self.development_metres),
-            ("hoisting_tonnes", &self.hoisting_tonnes),
-            ("backfill_m3", &self.backfill_m3),
-        ] {
+        for (name, list) in self.rows() {
             if list.is_empty() {
                 out.extend(std::iter::repeat_n(f64::INFINITY, num_periods));
-            } else if list.len() != num_periods {
-                return Err(invalid(format!(
-                    "{name} has {} entries; the horizon has {num_periods} periods",
-                    list.len()
-                )));
             } else {
+                if list.len() != num_periods {
+                    return Err(invalid(format!(
+                        "{name} has {} entries, horizon has {num_periods} periods",
+                        list.len()
+                    )));
+                }
                 out.extend(list.iter().map(|v| v.unwrap_or(f64::INFINITY)));
             }
         }
         Ok(out)
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| invalid(format!("UndergroundCapacity to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        let c: Self = serde_json::from_str(text)
-            .map_err(|e| invalid(format!("UndergroundCapacity from_json: {e}")))?;
-        Self::new(
-            c.development_metres,
-            c.hoisting_tonnes,
-            c.backfill_m3,
-            c.max_active_stopes_per_level,
-        )
-    }
 }
+
+impl_json!(
+    UndergroundCapacity,
+    "UndergroundCapacity",
+    UndergroundCapacity::validate
+);
 
 /// Grade columns of the stopes, keyed by name, one value per stope.
 pub type StopeAttributes = BTreeMap<String, Vec<f64>>;
@@ -184,22 +179,20 @@ impl UndergroundSchedule {
         self.early_start
             .iter()
             .zip(&self.late_start)
-            .map(|(e, l)| match (e, l) {
-                (Some(e), Some(l)) => Some(*l as f64 - *e as f64),
-                _ => None,
-            })
+            .map(|(e, l)| e.zip(*l).map(|(e, l)| l as f64 - e as f64))
             .collect()
     }
 
     pub fn summary(&self) -> UndergroundSummary {
-        let tt = self.num_periods();
-        let net = &self.network;
-        let mut sums: Vec<NeumaierSum> = (0..RESOURCES * tt).map(|_| NeumaierSum::new()).collect();
-        let mut cash: Vec<NeumaierSum> = (0..tt).map(|_| NeumaierSum::new()).collect();
+        let (tt, net) = (self.num_periods(), &self.network);
+        let (mut sums, mut cash) = (
+            vec![NeumaierSum::new(); RESOURCES * tt],
+            vec![NeumaierSum::new(); tt],
+        );
         let mut metal: BTreeMap<String, Vec<NeumaierSum>> = self
             .attributes
             .keys()
-            .map(|k| (k.clone(), (0..tt).map(|_| NeumaierSum::new()).collect()))
+            .map(|k| (k.clone(), vec![NeumaierSum::new(); tt]))
             .collect();
         let mut levels: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
         for (a, node) in net.nodes.iter().enumerate() {
@@ -248,21 +241,23 @@ impl UndergroundSchedule {
     /// finished, a finish-to-start arc or lag broken, a mined stope left unfilled, a period
     /// capacity or active-stope limit exceeded, or an NPV that does not recompute.
     pub fn verify(&self) -> Result<f64> {
-        let tt = self.num_periods();
-        let net = &self.network;
-        let fail = |m: String| SchedulingError::SolverError(format!("schedule check failed: {m}"));
+        let (tt, net) = (self.num_periods(), &self.network);
+        let fail = |m: String| {
+            Err(SchedulingError::SolverError(format!(
+                "schedule check failed: {m}"
+            )))
+        };
         let mut worst = 0.0f64;
         for a in 0..net.len() {
             let row = &self.progress[a * tt..(a + 1) * tt];
             let mut total = NeumaierSum::new();
-            for t in 0..tt {
-                let w = row[t];
+            for (t, &w) in row.iter().enumerate() {
                 if !(w >= 0.0 && w <= self.rho[a * tt + t] + DONE_TOL) {
-                    return Err(fail(format!(
+                    return fail(format!(
                         "{} progresses {w} in period {t}, above its rate {}",
                         net.label(a),
                         self.rho[a * tt + t]
-                    )));
+                    ));
                 }
                 total.add(w);
             }
@@ -270,15 +265,15 @@ impl UndergroundSchedule {
             let first = row.iter().position(|&w| w > 0.0).map_or(-1, |t| t as i32);
             let last = row.iter().rposition(|&w| w > 0.0).map_or(-1, |t| t as i32);
             if first != self.start_period[a] || last != self.finish_period[a] {
-                return Err(fail(format!(
+                return fail(format!(
                     "{} start or finish does not match its progress",
                     net.label(a)
-                )));
+                ));
             }
             if first >= 0 {
                 worst = worst.max((total - 1.0).abs());
                 if (total - 1.0).abs() > 1e-9 {
-                    return Err(fail(format!("{} is {total} complete", net.label(a))));
+                    return fail(format!("{} is {total} complete", net.label(a)));
                 }
             }
         }
@@ -289,20 +284,20 @@ impl UndergroundSchedule {
             }
             let need = self.finish_period[i] as i64 + 1 + arc.lag_periods as i64;
             if self.finish_period[i] < 0 || (self.start_period[j] as i64) < need {
-                return Err(fail(format!(
+                return fail(format!(
                     "{} starts in period {} before {} allows (rule {}, lag {})",
                     net.label(j),
                     self.start_period[j],
                     net.label(i),
                     String::from_utf8_lossy(&arc.rule),
                     arc.lag_periods
-                )));
+                ));
             }
         }
         for m in 0..net.num_stopes {
             let (p, b) = (net.production(m), net.backfill(m));
             if self.finish_period[p] >= 0 && self.finish_period[b] < 0 {
-                return Err(fail(format!("{} is mined but never filled", net.label(p))));
+                return fail(format!("{} is mined but never filled", net.label(p)));
             }
         }
         let caps = self.capacity.limits(tt)?;
@@ -318,36 +313,27 @@ impl UndergroundSchedule {
             for t in 0..tt {
                 let u = caps[r * tt + t];
                 if used[t] > u + CAP_TOL * u.max(1.0) {
-                    return Err(fail(format!(
-                        "{name} {} exceeds {u} in period {t}",
-                        used[t]
-                    )));
+                    return fail(format!("{name} {} exceeds {u} in period {t}", used[t]));
                 }
             }
         }
         if let Some(limit) = self.capacity.max_active_stopes_per_level
             && let Some(t) = (0..tt).find(|&t| s.max_active_stopes[t] > limit)
         {
-            return Err(fail(format!(
+            return fail(format!(
                 "{} stopes produce on one level in period {t}; the limit is {limit}",
                 s.max_active_stopes[t]
-            )));
+            ));
         }
         let npv: f64 = s.discounted_cash_flow.iter().sum();
         if (npv - self.npv).abs() > 1e-9 * self.npv.abs().max(1.0) {
-            return Err(fail(format!("NPV recomputes to {npv}, not {}", self.npv)));
+            return fail(format!("NPV recomputes to {npv}, not {}", self.npv));
         }
         Ok(worst)
     }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| invalid(format!("schedule to_json: {e}")))
-    }
-
-    pub fn from_json(text: &str) -> Result<Self> {
-        serde_json::from_str(text).map_err(|e| invalid(format!("schedule from_json: {e}")))
-    }
 }
+
+impl_json!(UndergroundSchedule, "schedule");
 
 /// Schedules the activity network over the horizon to maximize discounted value.
 ///
@@ -367,21 +353,14 @@ pub fn schedule_underground_activities(
     capacity: &UndergroundCapacity,
     settings: &ActivitySettings,
 ) -> Result<UndergroundSchedule> {
-    let tt = horizon.num_periods();
-    let n = network.len();
+    let (tt, n) = (horizon.num_periods(), network.len());
     for (name, col) in &attributes {
-        if col.len() != network.num_stopes {
-            return Err(invalid(format!(
-                "stope attribute {name:?} has {} values; there are {} stopes",
-                col.len(),
-                network.num_stopes
-            )));
-        }
-        if let Some(i) = col.iter().position(|v| !v.is_finite()) {
-            return Err(invalid(format!(
-                "stope attribute {name:?}[{i}] is not finite"
-            )));
-        }
+        check_len(
+            col.len(),
+            network.num_stopes,
+            &format!("stope attribute {name:?}"),
+        )?;
+        check_all_finite(col, &format!("stope attribute {name:?}"))?;
     }
     if let Some(a) = settings
         .alpha_points
@@ -393,35 +372,22 @@ pub fn schedule_underground_activities(
     let caps = capacity.limits(tt)?;
     let rho = period_rates(rate_table, &network.nodes, horizon)?;
     let order = network.order()?;
-    let preds = network.predecessors();
-    let succs = network.successors();
+    let (preds, succs) = (network.predecessors(), network.successors());
     let early = early_times(&preds, &order, &rho, tt);
     let mut fill = vec![None; n];
     for m in 0..network.num_stopes {
         fill[network.production(m)] = Some(network.backfill(m));
     }
     let mut schedulable: Vec<bool> = early.es.iter().map(Option::is_some).collect();
-    loop {
-        let mut changed = false;
-        for &a in &order {
-            let bad = schedulable[a]
-                && (preds[a].iter().any(|&(i, _)| !schedulable[i])
-                    || fill[a].is_some_and(|b| !schedulable[b]));
-            if bad {
-                schedulable[a] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    close_selection(&order, &preds, &fill, &mut schedulable);
     let mut slots: BTreeMap<i32, usize> = BTreeMap::new();
-    for node in &network.nodes {
-        if node.kind == ActivityKind::StopeProduction {
-            let k = slots.len();
-            slots.entry(node.level).or_insert(k);
-        }
+    for node in network
+        .nodes
+        .iter()
+        .filter(|x| x.kind == ActivityKind::StopeProduction)
+    {
+        let k = slots.len();
+        slots.entry(node.level).or_insert(k);
     }
     let inst = Instance {
         n,
@@ -455,10 +421,10 @@ pub fn schedule_underground_activities(
     };
 
     let (cols, rows, nnz) = model::model_size(&inst);
-    let node_bytes = (cols + rows) as u64 * 16;
     let required = nnz as u64 * 48
         + (cols + rows) as u64 * 256
-        + node_bytes
+        + (cols + rows) as u64
+            * 16
             * affordable_nodes(rows, n * tt)
                 .min(settings.node_limit)
                 .min(100_000)
@@ -480,12 +446,11 @@ pub fn schedule_underground_activities(
                 sol.status.as_str()
             )));
         }
-        let mut w = vec![0.0; n * tt];
-        for (k, col) in model.w.iter().enumerate() {
-            if let Some(j) = col {
-                w[k] = sol.x[*j].clamp(0.0, 1.0);
-            }
-        }
+        let w: Vec<f64> = model
+            .w
+            .iter()
+            .map(|col| col.map_or(0.0, |j| sol.x[j].clamp(0.0, 1.0)))
+            .collect();
         (sol.objective, Some(w))
     };
 
@@ -497,30 +462,35 @@ pub fn schedule_underground_activities(
     );
     let nb = model.integer.iter().filter(|&&b| b).count();
     let threads = rayon::current_num_threads();
-    let mut method = "heuristic".to_string();
-    let mut mip_status = None;
+    let (mut method, mut mip_status) = ("heuristic".to_string(), None);
     if nb > 0 && nb <= settings.max_window_free_vars {
-        let mip = MipModel::from_lp(model.lp.clone(), model.integer.clone())?;
-        let solver = BranchAndBoundSolver::new(mip_settings(
+        let start = model.plan_to_x(&inst, &plan);
+        let nodes =
+            affordable_nodes(model.lp.num_rows(), inst.n * tt).clamp(1, settings.node_limit);
+        let sol = solve_mip(
+            &model.lp,
+            &model.integer,
+            Some(&start),
+            None,
+            |_| Ok(()),
             settings.seed,
             threads,
-            Some(affordable_nodes(mip.num_rows(), inst.n * tt).clamp(1, settings.node_limit)),
-        ));
-        let start = model.plan_to_x(&inst, &plan);
-        let sol = solver.solve_with_start(&mip, Some(&start))?;
+            nodes,
+        )?;
         adopt(&inst, &model, sol.x.as_deref(), &mut plan);
         method = if sol.report.status == MipStatus::Optimal {
-            "exact".into()
+            "exact"
         } else {
-            "exact_node_limit".into()
-        };
+            "exact_node_limit"
+        }
+        .into();
         mip_status = Some(sol.report.status.as_str().to_string());
     } else if nb > 0 {
         window_sweep(&inst, &model, &mut plan, settings, threads)?;
     }
 
     let npv = plan.npv(&inst);
-    let early_start: Vec<Option<u32>> = early.es.iter().map(|e| e.map(|v| v as u32)).collect();
+    let early_start = early.es.iter().map(|e| e.map(|v| v as u32)).collect();
     let late = late_starts(&inst.succs, &inst.order, &rho, tt, &plan.finish);
     let gap_abs = lp_bound - npv;
     let sched = UndergroundSchedule {
@@ -573,7 +543,6 @@ fn window_sweep(
     let tt = inst.t;
     let windows = tt.saturating_sub(1).max(1);
     for w0 in 0..windows {
-        let window = w0..(w0 + 2).min(tt);
         let mut candidates: Vec<(i64, usize)> = Vec::new();
         for a in 0..inst.n {
             let anchor = |p: i32| {
@@ -586,7 +555,7 @@ fn window_sweep(
             let dist = (anchor(plan.start[a]) - w0 as i64)
                 .abs()
                 .min((anchor(plan.finish[a]) - w0 as i64).abs());
-            for t in window.clone() {
+            for t in w0..(w0 + 2).min(tt) {
                 for col in [model.c[a * tt + t], model.u[a * tt + t]]
                     .into_iter()
                     .flatten()
@@ -606,19 +575,16 @@ fn window_sweep(
             continue;
         };
         let x0 = model.plan_to_x(inst, plan);
-        let mut mip = MipModel::from_lp(model.lp.clone(), model.integer.clone())?;
-        for (j, &is_int) in model.integer.iter().enumerate() {
-            if is_int && !free[j] {
-                let v = x0[j].round();
-                mip.set_col_bounds(j, v, v)?;
-            }
-        }
-        let solver = BranchAndBoundSolver::new(mip_settings(
+        let sol = solve_mip(
+            &model.lp,
+            &model.integer,
+            Some(&x0),
+            Some(&free),
+            |_| Ok(()),
             settings.seed,
             threads,
-            Some(nodes.min(settings.node_limit)),
-        ));
-        let sol = solver.solve_with_start(&mip, Some(&x0))?;
+            nodes.min(settings.node_limit),
+        )?;
         adopt(inst, model, sol.x.as_deref(), plan);
     }
     Ok(())

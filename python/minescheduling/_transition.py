@@ -8,27 +8,22 @@ from typing import Any
 import numpy as np
 
 from minescheduling import _minescheduling as _ext
-from minescheduling._containers import Table
+from minescheduling._containers import Table, _RustWrapper, _TableView
 from minescheduling._report import _weighted_quantile
-from minescheduling._stochastic import StochasticScheduleResult, _floats
+from minescheduling._stochastic import StochasticScheduleResult
+from minescheduling._validate import as_arcs, as_floats, as_ints, as_mask, check_opt_int
 from minescheduling.errors import InvalidInput
 
-_SETS = ("total", "pit", "pillar", "stope", "other")
 
-
-class TransitionStudyResult:
+class TransitionStudyResult(_TableView, _RustWrapper):
     """Value of every candidate transition depth, its distribution, and the bookkeeping behind it.
 
     :func:`optimize_transition_depth` returns it. Candidate ``z`` is nested shell ``z``.
     The object is protocol kind ``table`` with one row per candidate (see :meth:`table`).
     """
 
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner: _ext._TransitionStudy) -> None:
-        if not isinstance(inner, _ext._TransitionStudy):
-            raise InvalidInput("TransitionStudyResult wraps a study from optimize_transition_depth")
-        self._inner = inner
+    __slots__ = ()
+    _inner_type = _ext._TransitionStudy
 
     @property
     def num_candidates(self) -> int:
@@ -104,10 +99,10 @@ class TransitionStudyResult:
         ``op_mined_tonnes``, ``ug_mined_tonnes``, ``op_mined_metal``, ``ug_mined_metal``.
         """
         w, s, q = self.num_candidates, self.num_scenarios, len(self.attribute_names)
-        out = {}
-        for name, flat in self._inner.balance().items():
-            out[name] = flat.reshape(w, q, s) if name.endswith("_metal") else flat.reshape(w, s)
-        return out
+        return {
+            name: flat.reshape(w, q, s) if name.endswith("_metal") else flat.reshape(w, s)
+            for name, flat in self._inner.balance().items()
+        }
 
     def _z(self, candidate: int) -> int:
         z = int(candidate)
@@ -157,9 +152,7 @@ class TransitionStudyResult:
         ``op_value``, ``ug_value``, ``expected_npv``, the minimum, P10, P50, P90, and maximum of
         the NPV over the realizations, the expected ``pit_tonnes``, ``pillar_tonnes``, and
         ``stope_tonnes``, and the number of ``scheduled_stopes``."""
-        p = self.scenario_probabilities
-        npv = self.npv_by_scenario
-        bal = self.balance
+        p, npv, bal = self.scenario_probabilities, self.npv_by_scenario, self.balance
         cols: dict[str, Any] = {
             "candidate": np.arange(self.num_candidates, dtype=np.int32),
             "transition_period": self.transition_periods.astype(np.int32),
@@ -168,20 +161,15 @@ class TransitionStudyResult:
             "ug_value": self.ug_value,
             "expected_npv": self.expected_npv,
             "npv_min": npv.min(axis=1),
+            **{
+                f"npv_p{q}": np.array([_weighted_quantile(row, p, q / 100) for row in npv])
+                for q in (10, 50, 90)
+            },
+            "npv_max": npv.max(axis=1),
+            **{f"{name}_tonnes": bal[f"{name}_tonnes"] @ p for name in ("pit", "pillar", "stope")},
+            "scheduled_stopes": (self.stope_status == 0).sum(axis=1).astype(np.int32),
         }
-        for q in (10, 50, 90):
-            cols[f"npv_p{q}"] = np.array([_weighted_quantile(row, p, q / 100) for row in npv])
-        cols["npv_max"] = npv.max(axis=1)
-        for name in ("pit", "pillar", "stope"):
-            cols[f"{name}_tonnes"] = bal[f"{name}_tonnes"] @ p
-        cols["scheduled_stopes"] = (self.stope_status == 0).sum(axis=1).astype(np.int32)
         return Table(cols, units={f"{name}_tonnes": "t" for name in ("pit", "pillar", "stope")})
-
-    def __minetypes__(self) -> dict[str, Any]:
-        return self.table().__minetypes__()
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        return self.table().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self) -> Any:
         return self.table().to_pandas()
@@ -199,38 +187,11 @@ class TransitionStudyResult:
     def from_json(data: str) -> TransitionStudyResult:
         return TransitionStudyResult(_ext._TransitionStudy.from_json(data))
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (TransitionStudyResult.from_json, (self.to_json(),))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, TransitionStudyResult) and self._inner == other._inner
-
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         return (
             f"TransitionStudyResult(candidates={self.num_candidates}, best={self.best_candidate}, "
             f"expected_npv={self.expected_npv[self.best_candidate]:.6g})"
         )
-
-
-def _ints(values: Any, what: str, ndim: int) -> np.ndarray:
-    arr = np.asarray(values)
-    if arr.size == 0:
-        arr = arr.reshape((0, 2) if ndim == 2 else (0,)).astype(np.int64)
-    if arr.ndim != ndim or arr.dtype.kind not in "iu" or (ndim == 2 and arr.shape[1] != 2):
-        shape = "(E, 2)" if ndim == 2 else "1D"
-        raise InvalidInput(f"{what} must be an integer array of shape {shape}; got {arr.shape} {arr.dtype}")
-    return np.ascontiguousarray(arr, dtype=np.int64)
-
-
-def _mask(values: Any, what: str, shape: tuple[int, int]) -> np.ndarray:
-    arr = np.asarray(values)
-    if arr.dtype.kind in "iu" and arr.size and not np.isin(arr, (0, 1)).all():
-        raise InvalidInput(f"{what} must be boolean (or 0/1 integers)")
-    if arr.dtype.kind not in "biu" or arr.shape != shape:
-        raise InvalidInput(f"{what} must be a boolean array of shape {shape}; got {arr.shape} {arr.dtype}")
-    return np.ascontiguousarray(arr, dtype=bool)
 
 
 def optimize_transition_depth(
@@ -369,86 +330,70 @@ def optimize_transition_depth(
     >>> study.stope_status.tolist(), study.best_candidate
     ([[0, 0], [1, 0]], 0)
     """
-    t = _floats(tonnes, "tonnes")
-    if t.ndim not in (1, 2) or t.shape[0] == 0:
+    t = as_floats(tonnes, "tonnes", ndim=(1, 2))
+    if t.shape[0] == 0:
         raise InvalidInput(f"tonnes must have shape (N,) or (N, S); got {t.shape}")
     n = t.shape[0]
     if not realizations:
         raise InvalidInput("pass at least one grade realization array")
     reals = {}
     for name, values in realizations.items():
-        arr = _floats(values, f"realizations {name!r}")
+        arr = as_floats(values, f"realizations {name!r}")
         if arr.ndim != 2 or arr.shape[0] != n:
             raise InvalidInput(f"realizations {name!r} has shape {arr.shape}; expected ({n}, S)")
         reals[str(name)] = arr
     s = next(iter(reals.values())).shape[1]
     if any(a.shape[1] != s for a in reals.values()) or s == 0 or (t.ndim == 2 and t.shape[1] != s):
         raise InvalidInput("every realization array (and 2D tonnes) needs the same S >= 1 columns")
-    shell = _ints(getattr(shells, "shell_of_block", shells), "shells", 1)
-    if shell.shape != (n,):
-        raise InvalidInput(f"shells has shape {shell.shape}; there are {n} blocks")
+    shell = as_ints(getattr(shells, "shell_of_block", shells), "shells", shape=(n,))
     w = int(shell.max()) + 1 if shell.size else 0
     if w < 1:
         raise InvalidInput("no block lies in a candidate shell")
-    stope = _ints(stope_of_block, "stope_of_block", 1)
-    if stope.shape != (n,):
-        raise InvalidInput(f"stope_of_block has shape {stope.shape}; there are {n} blocks")
+    stope = as_ints(stope_of_block, "stope_of_block", shape=(n,))
     v = int(stope.max()) + 1 if stope.size and stope.max() >= 0 else 0
-    pillars = _mask(crown_pillars, "crown_pillars", (w, n))
-    layouts = None if stope_layouts is None else _mask(stope_layouts, "stope_layouts", (w, v))
-    periods = _ints(transition_periods, "transition_periods", 1)
-    if periods.size and periods.min() < 0:
-        raise InvalidInput("transition_periods must be >= 1")
-    stope_arcs = _ints(
-        np.zeros((0, 2), dtype=np.int64) if stope_precedence_arcs is None else stope_precedence_arcs,
-        "stope_precedence_arcs",
-        2,
+    pillars = as_mask(crown_pillars, "crown_pillars", (w, n), allow_01=True)
+    layouts = (
+        None if stope_layouts is None else as_mask(stope_layouts, "stope_layouts", (w, v), allow_01=True)
     )
-    lags = None
-    if stope_arc_lag_periods is not None:
-        lag_arr = _ints(stope_arc_lag_periods, "stope_arc_lag_periods", 1)
-        if lag_arr.size and lag_arr.min() < 0:
-            raise InvalidInput("stope_arc_lag_periods must be >= 0")
-        lags = [int(x) for x in lag_arr]
-
-    def costs(values: Any, what: str, size: int) -> np.ndarray | None:
-        if values is None:
-            return None
-        arr = _floats(values, what)
-        if arr.shape != (size,):
-            raise InvalidInput(f"{what} has shape {arr.shape}; expected ({size},)")
-        return arr
-
-    probs = None
-    if scenario_probabilities is not None:
-        probs = [float(x) for x in _floats(scenario_probabilities, "scenario_probabilities").reshape(-1)]
-    inner = _ext._optimize_transition_depth(
-        s,
-        t,
-        reals,
-        probs,
-        shell,
-        pillars,
-        [float(c) for c in _floats(transition_capital, "transition_capital").reshape(-1)],
-        [int(u) for u in periods],
-        _ints(precedence_arcs, "precedence_arcs", 2),
-        costs(block_cost, "block_cost", n),
-        stope,
-        stope_arcs,
-        lags,
-        costs(stope_cost, "stope_cost", v),
-        layouts,
-        horizon,
-        list(destinations),
-        list(op_target_rows),
-        list(ug_target_rows),
-        int(chunk_blocks),
-        float(bz_rel_tol),
-        int(bz_max_iters),
-        int(exact_threshold_unit_periods),
-        int(node_limit),
-        int(perturbations),
-        None if max_memory_bytes is None else int(max_memory_bytes),
-        int(seed),
+    periods = as_ints(transition_periods, "transition_periods", min_val=0)
+    lags = (
+        None
+        if stope_arc_lag_periods is None
+        else [int(x) for x in as_ints(stope_arc_lag_periods, "stope_arc_lag_periods", min_val=0)]
     )
-    return TransitionStudyResult(inner)
+    probs = (
+        None
+        if scenario_probabilities is None
+        else [float(x) for x in as_floats(scenario_probabilities, "scenario_probabilities").reshape(-1)]
+    )
+    return TransitionStudyResult(
+        _ext._optimize_transition_depth(
+            s,
+            t,
+            reals,
+            probs,
+            shell,
+            pillars,
+            [float(c) for c in as_floats(transition_capital, "transition_capital").reshape(-1)],
+            [int(u) for u in periods],
+            as_arcs(precedence_arcs, "precedence_arcs"),
+            None if block_cost is None else as_floats(block_cost, "block_cost", shape=(n,)),
+            stope,
+            as_arcs(stope_precedence_arcs, "stope_precedence_arcs"),
+            lags,
+            None if stope_cost is None else as_floats(stope_cost, "stope_cost", shape=(v,)),
+            layouts,
+            horizon,
+            list(destinations),
+            list(op_target_rows),
+            list(ug_target_rows),
+            int(chunk_blocks),
+            float(bz_rel_tol),
+            int(bz_max_iters),
+            int(exact_threshold_unit_periods),
+            int(node_limit),
+            int(perturbations),
+            check_opt_int(max_memory_bytes, "max_memory_bytes"),
+            int(seed),
+        )
+    )

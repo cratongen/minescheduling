@@ -8,37 +8,7 @@
 use std::time::Instant;
 
 use minescheduling_bench::reblock::{ReblockCase, reblock_chain};
-
-fn powershell(command: &str) -> Option<String> {
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", command])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Working set and peak working set of this process in GB.
-fn memory() -> Option<(f64, f64)> {
-    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
-        let kb = |key: &str| -> Option<f64> {
-            let line = text.lines().find_map(|l| l.strip_prefix(key))?;
-            line.trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse::<f64>()
-                .ok()
-        };
-        return Some((kb("VmRSS:")? / 1e6, kb("VmHWM:")? / 1e6));
-    }
-    let text = powershell(&format!(
-        "$p = Get-Process -Id {}; \"$($p.WorkingSet64) $($p.PeakWorkingSet64)\"",
-        std::process::id()
-    ))?;
-    let mut parts = text.split_whitespace().map(|v| v.parse::<f64>().ok());
-    Some((parts.next()?? / 1e9, parts.next()?? / 1e9))
-}
+use minescheduling_bench::sys;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<u32> = std::env::args()
@@ -62,19 +32,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         periods: periods as usize,
         scenarios: scenarios as usize,
     };
-    let load = powershell(
-        "(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average",
-    );
     println!(
         "{} hardware threads, CPU load before the run: {} %",
-        std::thread::available_parallelism().map_or(0, |n| n.get()),
-        load.unwrap_or("not read".into())
+        sys::hardware_threads(),
+        sys::cpu_load().map_or_else(|| "not read".into(), |v| v.to_string())
     );
     let start = Instant::now();
     let mut clock = Instant::now();
     let run = reblock_chain(&case, &mut |name, detail| {
         let seconds = clock.elapsed().as_secs_f64();
-        let memory = match memory() {
+        let memory = match sys::process_memory_gb() {
             Some((now, peak)) => format!("working set {now:.2} GB, peak {peak:.2} GB"),
             None => "memory not read".into(),
         };
