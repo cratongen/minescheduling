@@ -28,7 +28,7 @@ mise exec -- uv run --no-sync python examples/09-waste-dumps/waste_dumps.py
 ```text
 objective   total work  total change  peak work  productivity  (Mm3 km, Mm3/km)
 work             86.80         17.12      20.75         24.61
-balance          93.01          6.30      20.75         23.33
+balance          93.01          6.30      20.75         23.36
 weighted         89.13          7.87      20.75         24.16
 haulage work by period:
   work       16.51  12.92  10.07  12.41  14.13  20.75

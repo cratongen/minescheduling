@@ -28,21 +28,21 @@ mise exec -- uv run --no-sync python examples/12-toposort-variants/toposort_vari
 240 blocks, 102 of ore, mining 72.9 kt and mill 27.5 kt a period
 LP bound 1,702 k$
   periods from  value k$  gap %  blocks mined
-    thresholds     1,252   26.5           210
-     variant 1       996   41.5           130
-     variant 2       992   41.7           130
-     variant 3     1,134   33.4           188
+    thresholds     1,241   27.1           208
+     variant 1     1,044   38.7           132
+     variant 2     1,073   37.0           133
+     variant 3     1,194   29.9           188
      variant 4     1,204   29.3           144
      variant 5     1,153   32.3           138
-     variant 6     1,134   33.4           188
-     variant 7     1,156   32.1           178
+     variant 6     1,194   29.9           188
+     variant 7     1,177   30.9           178
      variant 8     1,404   17.5           171
      variant 9     1,340   21.3           166
-    variant 10     1,161   31.8           147
-    variant 11     1,183   30.5           147
+    variant 10     1,256   26.2           153
+    variant 11     1,273   25.2           153
     variant 12     1,173   31.1           138
     variant 13     1,326   22.1           186
-    variant 14     1,269   25.4           212
+    variant 14     1,335   21.5           212
      portfolio     1,404   17.5           171
 winner: toposort_variant, variant 8
  middle, guide     1,008   40.7           123

@@ -187,10 +187,10 @@ print(np.round(table["low_grade_closing_tonnes"]), "t closing stockpile")
 ```
 
 ```text
-StockpileScheduleResult(40 blocks over 4 periods, v_bin=293239, v_true_of_binned_plan=293363, method='lp_toposort')
-V_bin 293,239 <= V_true 293,363 <= V_bin + dV 298,738
-[157.8 138.6 181.6 197.8] ppm arsenic at the mill
-[  0. 100. 723.   0.] t closing stockpile
+StockpileScheduleResult(40 blocks over 4 periods, v_bin=304360, v_true_of_binned_plan=304360, method='lp_toposort')
+V_bin 304,360 <= V_true 304,360 <= V_bin + dV 309,860
+[183.1 183.4 184.  200. ] ppm arsenic at the mill
+[  0.   0. 723.   0.] t closing stockpile
 ```
 
 The stockpile fills in the second and third periods and empties in the fourth. The true value of the

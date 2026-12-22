@@ -48,7 +48,7 @@ five clusters
                  year 2: mines C E, mills 2,000 t at 4.0% S
 60 panels of 8.1 kt, LP bound 2,266 k$
    periods from  value k$  gap %  panels mined  MILP
-     thresholds     1,718   24.2            56
+     thresholds     1,643   27.5            56
        one_dest     1,908   15.8            54  optimal
      waste_dest     2,129    6.0            56  optimal
  stockpile_dest     2,129    6.0            56  optimal
