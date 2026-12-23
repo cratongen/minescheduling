@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T = 5
 model = ms.datasets.synthetic_section(14, 5, seed=1040)
@@ -122,3 +126,55 @@ assert bench.design_schedule.verify_balance() <= 1e-9
 
 out = res.to_block_model(model)
 assert "period" not in model["columns"] and out["columns"]["period"].shape == (5, 1, 14)
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+    from minescheduling import plot
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    p_grid = res.period.reshape(5, 14)[::-1]
+    ph_grid = design.phase_id.reshape(5, 14)[::-1]
+    cmap_p = ListedColormap(["#e5e5e5", "#0072b2", "#56b4e9", "#009e73", "#e69f00", "#d55e00"])
+    norm_p = BoundaryNorm(np.arange(-1.5, T, 1.0), cmap_p.N)
+    im0 = axes[0].imshow(p_grid, cmap=cmap_p, norm=norm_p, aspect="auto")
+    axes[0].set_title("Direct block schedule (period, -1 unmined)")
+    axes[0].set_xlabel("x block index")
+    axes[0].set_ylabel("bench (top = 0)")
+    cb0 = fig.colorbar(im0, ax=axes[0], ticks=range(-1, T), fraction=0.046, pad=0.04)
+    cb0.set_label("period")
+
+    cmap_ph = ListedColormap(["#e5e5e5", "#0072b2", "#e69f00", "#d55e00"])
+    norm_ph = BoundaryNorm(np.arange(-1.5, design.num_phases, 1.0), cmap_ph.N)
+    im1 = axes[1].imshow(ph_grid, cmap=cmap_ph, norm=norm_ph, aspect="auto")
+    axes[1].set_title("Designed pushback phases (width >= 20 m)")
+    axes[1].set_xlabel("x block index")
+    axes[1].set_ylabel("bench (top = 0)")
+    cb1 = fig.colorbar(im1, ax=axes[1], ticks=range(-1, design.num_phases), fraction=0.046, pad=0.04)
+    cb1.set_label("phase")
+    fig.savefig(HERE / "pit_section.png", dpi=150, bbox_inches="tight")
+
+    fig2, axes2 = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    plot.plot_period_tonnage_grade(res, ax=axes2[0])
+    axes2[0].set_title("Period tonnes by destination and head grade")
+    plot.plot_cumulative_npv(res, ax=axes2[1])
+    axes2[1].set_title(f"Cumulative NPV vs LP bound (gap {100 * res.gap_rel:.1f}%)")
+    fig2.savefig(HERE / "tonnage_npv.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

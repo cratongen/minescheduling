@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 destinations = [
     ms.DestinationRule(
@@ -140,6 +144,7 @@ print(
 print(f"{'periods from':>15} {'value k$':>9} {'gap %':>6} {'panels mined':>13}  MILP")
 gap = 100.0 * (1.0 - plain.v_bin / plain.lp_upper_bound)
 print(f"{'thresholds':>15} {plain.v_bin / 1e3:9,.0f} {gap:6.1f} {int(np.sum(plain.period >= 0)):13d}")
+bench_values = [("thresholds", plain.v_bin / 1e3)]
 for mode in MODES:
     plan = benches(restricted_milp=mode)
     check(plan)
@@ -149,11 +154,14 @@ for mode in MODES:
     print(
         f"{mode:>15} {plan.v_bin / 1e3:9,.0f} {gap:6.1f} {int(np.sum(plan.period >= 0)):13d}  {plan.milp_status}"
     )
+    bench_values.append((mode, plan.v_bin / 1e3))
 
 # 3. The same phases as a phase-bench schedule, each block at its best destination. Capacity
 # probing and Diamond cuts tighten the LP relaxation; no schedule within the limits breaks them.
 print(f"{'phase benches':>15} {'NPV k$':>9} {'LP bound k$':>12} {'gap %':>6}  method")
 bound = np.inf
+pb_bounds = []
+pb_npv = 0.0
 for label, options in (
     ("plain", {}),
     ("probing", {"capacity_probing": True}),
@@ -177,6 +185,60 @@ for label, options in (
     assert res.npv <= res.lp_upper_bound * (1 + 1e-9)
     assert res.lp_upper_bound <= bound * (1 + 1e-9)  # each option tightens the bound or keeps it
     bound = res.lp_upper_bound
+    pb_bounds.append((label, res.lp_upper_bound / 1e3))
+    pb_npv = res.npv / 1e3
     print(
         f"{label:>15} {res.npv / 1e3:9,.0f} {res.lp_upper_bound / 1e3:12,.0f} {100 * res.gap_rel:6.1f}  {res.method}"
     )
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    b_labels = [k for k, _ in bench_values]
+    b_vals = [v for _, v in bench_values]
+    b_cols = ["#8c8c8c", "#56b4e9", "#0072b2", "#0072b2", "#d55e00"]
+    bars = axes[0].bar(b_labels, b_vals, color=b_cols, width=0.58)
+    axes[0].axhline(plain.lp_upper_bound / 1e3, color="#1a1a1a", ls="--", lw=1.3, label="LP bound")
+    axes[0].set_ylabel("schedule value (k$)")
+    axes[0].set_title("Bench model: thresholds vs restricted MILPs")
+    axes[0].tick_params(axis="x", labelrotation=20)
+    axes[0].set_ylim(0, plain.lp_upper_bound / 1e3 * 1.12)
+    for b, v in zip(bars, b_vals, strict=True):
+        axes[0].text(b.get_x() + b.get_width() / 2, v + 25, f"{v:,.0f}", ha="center", fontsize=8)
+    axes[0].legend(loc="lower right", fontsize=8)
+
+    p_labels = [k for k, _ in pb_bounds]
+    p_vals = [v for _, v in pb_bounds]
+    bars2 = axes[1].bar(
+        p_labels, p_vals, color=["#bdbdbd", "#56b4e9", "#0072b2"], width=0.52, label="LP upper bound"
+    )
+    axes[1].axhline(pb_npv, color="#d55e00", ls="-", lw=2, label=f"proven exact NPV ({pb_npv:,.0f} k$)")
+    axes[1].set_ylabel("value (k$)")
+    axes[1].set_title("Phase-bench LP tightening (probing & Diamond cuts)")
+    axes[1].set_ylim(pb_npv * 0.92, max(p_vals) * 1.05)
+    for b, v in zip(bars2, p_vals, strict=True):
+        gap_pct = 100.0 * (1.0 - pb_npv / v)
+        axes[1].text(
+            b.get_x() + b.get_width() / 2, v + 8, f"{v:,.0f}\n({gap_pct:.1f}%)", ha="center", fontsize=8
+        )
+    axes[1].legend(loc="lower right", fontsize=8)
+    fig.savefig(HERE / "restricted_milp_bounds.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

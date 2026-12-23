@@ -69,6 +69,10 @@ missed at the mill, both models reach the same optimum and the value is 0. Along
 realizations. Down each column, the 10 schedules differ by up to 273 k$, so a schedule tuned to
 one realization can lose much of its value on another. The guide page is [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
+![Mill feed and cumulative NPV risk profiles comparing stochastic and mean-model schedules](risk_profiles.png)
+
+![Cross-evaluation matrix across the 10 single-realization schedules](cross_evaluation.png)
+
 ## The script
 
 [Download risk_profiles.py](risk_profiles.py)

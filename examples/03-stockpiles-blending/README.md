@@ -43,6 +43,10 @@ mixing pass raises the value from 637 703 to 646 235. The guide pages are
 [Cut-off policy](../../guide/cutoff-policy.md) and
 [Stockpiles and blending](../../guide/stockpiles-blending.md).
 
+![Lane cut-off policy trajectory and NPV comparison](lane_cutoffs.png)
+
+![Material routing with arsenic blend limit and stockpile closing inventory](stockpile_blend.png)
+
 ## The script
 
 [Download stockpiles_blending.py](stockpiles_blending.py)

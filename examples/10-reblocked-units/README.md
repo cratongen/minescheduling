@@ -62,6 +62,8 @@ both schedules hold the unit precedence. The guide pages are
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md) and
 [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
+![SMU-detail versus whole-unit routing and deterministic versus stochastic mill feed](reblocked_comparison.png)
+
 ## The script
 
 [Download reblocked_units.py](reblocked_units.py)

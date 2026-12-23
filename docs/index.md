@@ -1,5 +1,6 @@
 ---
 title: minescheduling
+hide: [navigation, toc]
 ---
 
 # minescheduling
@@ -9,35 +10,40 @@ title: minescheduling
 ![minescheduling](brand/wordmark-black.svg#only-light){ width="372" }
 ![minescheduling](brand/wordmark-white.svg#only-dark){ width="372" }
 
-<p class="ms-pitch">Mine production scheduling for open pits and underground mines: pick the period each block, stope or activity is mined, route it to a destination, and read the LP upper bound next to the schedule's NPV.</p>
+<p class="ms-pitch">Open-pit and underground mine production scheduling on a pure-Rust solver core: pick the period each block, stope, or activity is mined, route it to a destination, and read the LP upper bound beside the schedule's NPV.</p>
 
-[Install](install.md){ .md-button .md-button--primary }
-[Guide](guide/openpit-dbs.md){ .md-button }
+<div class="ms-hero-actions" markdown>
+[Get started](#start-here){ .md-button .md-button--primary }
 [Examples](examples/01-openpit-dbs/README.md){ .md-button }
+[API reference](api/core.md){ .md-button }
+</div>
 
 </div>
 
-minescheduling is for mine planners who have a block model, a stope list or a development
-network, and want a schedule they can check. You give it periods, destinations, capacities and
-precedence. It returns the period of every unit, the tonnes and metal per period and destination,
-the discounted cash flow, and an LP upper bound, so you can read how far the schedule sits from
-the best one possible.
+## Start here
 
-The core is Rust and the Python package is `import minescheduling as ms`. NumPy is the only
-runtime dependency. The LP and MIP solvers are the pure-Rust crates of the mineplanning
-workspace, with no C or C++ solver. Every randomized step takes a `seed`, and the same inputs
-give the same schedule on any number of threads.
+<ol class="bt-path" markdown>
+<li markdown="block">**[Install](install.md)**
+
+Install from PyPI with `pip install "minescheduling[plot]"` or build from source.
+</li>
+<li markdown="block">**[Learning track](learn/01-scheduling-as-optimization.md)**
+
+Five conceptual chapters from precedence DAGs and discounting to stochastic risk.
+</li>
+<li markdown="block">**[Quick tour](examples/01-openpit-dbs/README.md)**
+
+From a seeded block section to a checked open-pit schedule and pushback phases.
+</li>
+<li markdown="block">**[Case studies](case-studies/index.md)**
+
+Three complete mine planning studies, from inputs and invariants to decisions.
+</li>
+</ol>
 
 ## Quick start
 
-minescheduling is not on PyPI yet. Build it from a clone with mise ([Install](install.md)):
-
-```sh
-mise install
-mise run py:build
-```
-
-Schedule a seeded open-pit section of 10 by 4 blocks over three years, with a mill, a waste dump
+Schedule a seeded open-pit section of 10 by 4 blocks over three years, with a mill, a waste dump,
 and a mining limit of 30 000 t a year:
 
 ```python
@@ -70,55 +76,100 @@ OpenPitScheduleResult(31/40 blocks mined over 3 periods, npv=164886, lp_upper_bo
 gap 1.09%, balance error 2e-16
 ```
 
-The schedule mines 31 of the 40 blocks and leaves the deep flanks (-1) in place. No block is
-mined before the three blocks above it. The NPV sits 1.09% below the LP upper bound, and the tonnes and metal of
-every period close on the mined blocks.
+The schedule mines 31 of the 40 blocks and leaves the deep flanks (`-1`) in place. No block is
+mined before the three blocks above it. The NPV sits 1.09% below the LP upper bound, and the
+tonnes and metal of every period close on the mined blocks.
 
-## Areas
+## With a coding agent
 
-| Area | Functions | Guide | Example |
-| --- | --- | --- | --- |
-| Open-pit direct block scheduling and phases | `schedule_openpit_dbs`, `generate_schedule_phases`, `schedule_phase_benches`, `benchmark_designed_phases` | [guide](guide/openpit-dbs.md) | [01](examples/01-openpit-dbs/README.md), [11](examples/11-mining-direction/README.md), [12](examples/12-toposort-variants/README.md), [13](examples/13-restricted-milp/README.md) |
-| Waste dump placement | `schedule_waste_dumps` | [guide](guide/openpit-dbs.md) | [09](examples/09-waste-dumps/README.md) |
-| Reblocked units over SMU detail | `reblock_smus`, `schedule_reblocked_units`, `aggregate_smu_realizations`, `schedule_reblocked_stochastic` | [open pit](guide/openpit-dbs.md), [stochastic](guide/stochastic.md) | [10](examples/10-reblocked-units/README.md) |
-| Underground activity scheduling | `schedule_underground_activities`, `colour_primary_secondary_stopes` | [guide](guide/underground-activity.md) | [02](examples/02-underground-activity/README.md) |
-| Cut-off policy | `optimize_lane_cutoffs` | [guide](guide/cutoff-policy.md) | [03](examples/03-stockpiles-blending/README.md) |
-| Stockpiles and blending | `stockpile_bin_edges`, `schedule_openpit_stockpiles_blending` | [guide](guide/stockpiles-blending.md) | [03](examples/03-stockpiles-blending/README.md), [12](examples/12-toposort-variants/README.md), [13](examples/13-restricted-milp/README.md) |
-| Underground strategic scheduling | `schedule_underground_strategic` | [guide](guide/underground-strategic.md) | [04](examples/04-underground-strategic/README.md) |
-| Two-stage stochastic scheduling | `schedule_stochastic`, `evaluate_fixed_schedule` | [guide](guide/stochastic.md) | [05](examples/05-stochastic/README.md), [07](examples/07-risk-profiles/README.md) |
-| Short-term scheduling | `schedule_shortterm` | [guide](guide/shortterm.md) | [06](examples/06-shortterm-reports/README.md) |
-| Period tables and plots | `summarize_period_schedule`, `activity_gantt_table`, `minescheduling.plot` | [guide](guide/period-tables-plots.md) | [06](examples/06-shortterm-reports/README.md) |
-| Invariant checks | `verify` and `verify_balance` on every result | [guide](guide/invariant-checks.md) | every example |
+Point your coding agent at the installed package and the guide pages so it reads exact
+signatures, checks `verify()` or `verify_balance()` after every run, and uses the
+`__minetypes__` protocol without guessing argument names:
+
+```sh
+mise run py:build
+mise exec -- uv run --no-sync python -c "import minescheduling as ms; print(ms.__all__)"
+```
+
+## Modules
+
+<div class="grid cards" markdown>
+
+-   :material-school-outline: **[Learn](learn/index.md)**
+
+    ---
+
+    Five chapters of mine production scheduling from first principles, with animated diagrams, equations, and runnable code.
+
+-   :material-sitemap-outline: **[Guide](guide/organization.md)**
+
+    ---
+
+    [How minescheduling is organized](guide/organization.md), [which page answers your question](guide/finder.md), and the [glossary](guide/glossary.md).
+
+-   :material-book-open-page-variant-outline: **[Case studies](case-studies/index.md)**
+
+    ---
+
+    Three end-to-end studies: open-pit life-of-mine, underground mine-to-mill, and stochastic risk with transition depth.
+
+-   :material-pickaxe: **[Open-pit DBS and phases](guide/openpit-dbs.md)**
+
+    ---
+
+    Direct block scheduling, Bienstock-Zuckerberg bounds, pushback phases, bench panels, mining direction, and TopoSort variants.
+
+-   :material-dump-truck: **[Waste dumps and reblocking](examples/09-waste-dumps/README.md)**
+
+    ---
+
+    Landform waste dump placement (`schedule_waste_dumps`) and SMU-preserving reblocking (`reblock_smus`, `schedule_reblocked_units`).
+
+-   :material-layers-triple-outline: **[Cut-offs, stockpiles and blending](guide/stockpiles-blending.md)**
+
+    ---
+
+    Lane cut-off policy by dynamic programming, grade-binned stockpiles, head-grade blending, and restricted MILPs.
+
+-   :material-tunnel-outline: **[Underground scheduling](guide/underground-activity.md)**
+
+    ---
+
+    Development-to-stope activity scheduling, primary-secondary colouring, backfill cure lags, and strategic level opening.
+
+-   :material-dice-multiple-outline: **[Two-stage stochastic and transition](guide/stochastic.md)**
+
+    ---
+
+    Scheduling across grade realizations with recourse routing, period CVaR, risk profiles, VSS, EVPI, and OP-to-UG transition depth.
+
+-   :material-calendar-clock-outline: **[Short-term scheduling and reports](guide/shortterm.md)**
+
+    ---
+
+    Equipment availability calendars, parent-period reconciliation, period summary tables, Gantt tables, and `minescheduling.plot`.
+
+-   :material-check-decagram-outline: **[Invariant checks and protocol](guide/invariant-checks.md)**
+
+    ---
+
+    Self-checking `verify()` and `verify_balance()` on every result, plus zero-dependency `__minetypes__` data exchange across the cratongen family.
+
+</div>
 
 ## In the cratongen family
 
-minescheduling imports no other cratongen library. Data crosses between them as plain
-`__minetypes__` dicts (protocol version 1) or NumPy arrays, so you can pass the output of one
-library to the next without a shared dependency.
+`minescheduling` imports no other cratongen library. Data crosses between them as plain
+`__minetypes__` dicts (protocol version 1) or NumPy arrays, with NumPy as the only runtime
+dependency:
 
-- From `boitata` or `orebodies` it takes block models (kind `block_model`
-  or `grid`) and equally probable grade realizations (one column per realization).
-- From `transiograms` it takes categorical domain
-  realizations for the stochastic scheduler, as `(N, S)` integer arrays.
-- From `mineplanning` it takes pits, phases, stopes and development as kind `block_model`,
-  `table` or `polylines`, or as arrays.
-- It hands back every schedule and period summary as kind `table` (with
-  `__arrow_c_stream__`), and a block schedule as a new kind `block_model` dict with
-  `period`, `destination` and `expected_extraction_time` columns.
+- From `boitata` or `orebodies`, it accepts block models (`kind == "block_model"` or `"grid"`)
+  and equally probable grade realizations.
+- From `transiograms`, it accepts categorical domain realizations as `(N, S)` integer arrays.
+- From `mineplanning`, it accepts pits, phases, stopes, and development networks as `block_model`,
+  `table`, or `polylines` dicts.
+- It returns every schedule summary as a `Table` (protocol `kind == "table"`, with
+  `__arrow_c_stream__`) and block schedules as a new `block_model` dict.
 
-The grid rule is the same across the family: `origin` is the minimum corner of cell
-`(0, 0, 0)`, x runs fastest and z slowest, and 3D columns have shape `(nz, ny, nx)`. The
-[Protocol](protocol.md) page lists the kinds and keys minescheduling reads and writes.
-
-## Where to go next
-
-| Page | What it covers |
-| --- | --- |
-| [Install](install.md) | A build from a clone with mise, and the commands every change runs |
-| [Guide](guide/openpit-dbs.md) | One page per area: the model, the solver, the inputs and outputs, and a run you can paste |
-| [Protocol](protocol.md) | The `__minetypes__` kinds minescheduling reads and writes, and the rules it applies |
-| [Examples](examples/01-openpit-dbs/README.md) | One page per example script, with its output and figures |
-| [API reference](api/core.md) | Every public class and function, from the docstrings |
-| [Brand](brand.md) | The mark, the palette and the type of this site |
-
-Performance: not measured.
+See [Protocol](protocol.md) for the exact keys and grid rules (`origin` at minimum corner,
+`x` fastest, `z` slowest, 3D arrays shaped `(nz, ny, nx)`).

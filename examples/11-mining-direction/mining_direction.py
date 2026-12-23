@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T, NX, NY, NZ = 8, 12, 12, 4
 MINING, MILLING = 140_000.0, 70_000.0
@@ -112,3 +116,49 @@ for name, res in results.items():
     top = res.period.reshape(NZ, NY, NX)[NZ - 1][::-1]
     for row in top:
         print(" ".join("." if t < 0 else str(t) for t in row))
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(9.8, 4.3), constrained_layout=True)
+    cmap = ListedColormap(["#e5e5e5", "#0072b2", "#56b4e9", "#009e73", "#e69f00", "#d55e00", "#cc79a7"])
+    norm = BoundaryNorm(np.arange(-1.5, 5.6, 1.0), cmap.N)
+    for ax, name in zip(axes, ("parallel", "radial"), strict=True):
+        res = results[name]
+        top = res.period.reshape(NZ, NY, NX)[NZ - 1][::-1]
+        im = ax.imshow(top, cmap=cmap, norm=norm)
+        ax.set_title(f"{name.capitalize()} advance (NPV {res.npv / 1e3:,.0f} k$)")
+        ax.set_xlabel("east block index")
+        ax.set_ylabel("north block index")
+        for r in range(NY):
+            for c in range(NX):
+                tval = top[r, c]
+                lbl = "." if tval < 0 else str(tval)
+                ax.text(
+                    c,
+                    r,
+                    lbl,
+                    ha="center",
+                    va="center",
+                    color="white" if tval in (0, 2, 4) else "#1a1a1a",
+                    fontsize=7.5,
+                )
+    cb = fig.colorbar(im, ax=axes, ticks=range(-1, 6), fraction=0.025, pad=0.03)
+    cb.set_label("period (-1 unmined)")
+    fig.savefig(HERE / "mining_direction_maps.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

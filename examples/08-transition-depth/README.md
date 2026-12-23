@@ -45,6 +45,8 @@ out of a deep pit and leaves four stopes. The pit, pillar, stope, and other sets
 1920 kt of the section for every shell. The guide page is
 [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
+![Best transition depth cross-section and value breakdown across candidate shells](transition_study.png)
+
 ## The script
 
 [Download transition_depth.py](transition_depth.py)

@@ -22,6 +22,7 @@ theme:
     - navigation.footer
     - search.suggest
     - content.code.copy
+    - content.tabs.link
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -37,10 +38,12 @@ theme:
 extra_css:
   - brand/tokens.css
   - stylesheets/minescheduling.css
+  - stylesheets/components.css
   - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css
 
 # Maths: pymdownx.arithmatex marks it up and KaTeX renders it in the browser.
 extra_javascript:
+  - javascripts/figures.js
   - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js
   - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js
   - javascripts/katex-init.js
@@ -50,14 +53,21 @@ markdown_extensions:
   - attr_list
   - md_in_html
   - tables
+  - abbr
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight
   - pymdownx.superfences
   - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
   - pymdownx.arithmatex:
       generic: true
   - pymdownx.snippets:
-      base_path: ["."]
+      base_path: [".", "docs/snippets"]
       check_paths: true
+      auto_append: ["glossary.md"]
   - toc:
       permalink: true
 
@@ -65,8 +75,11 @@ hooks:
   - docs/hooks.py
 exclude_docs: |
   design/
+  snippets/
   hooks.py
   __pycache__/
+  learn/render.py
+  case-studies/scripts/
 
 plugins:
   - search
@@ -93,7 +106,21 @@ plugins:
 nav:
   - Home: index.md
   - Install: install.md
+  - Learn:
+      - Overview: learn/index.md
+      - "1. Scheduling as optimization": learn/01-scheduling-as-optimization.md
+      - "2. Open-pit DBS and phases": learn/02-openpit-dbs-and-phases.md
+      - "3. Cut-offs, stockpiles and blending": learn/03-cutoffs-stockpiles-and-blending.md
+      - "4. Underground scheduling": learn/04-underground-scheduling.md
+      - "5. Uncertainty and short-term": learn/05-uncertainty-and-short-term.md
+  - Case studies:
+      - Overview: case-studies/index.md
+      - "1. Open-pit life-of-mine plan": case-studies/01-openpit-life-of-mine-plan.md
+      - "2. Underground mine-to-mill schedule": case-studies/02-underground-mine-to-mill-schedule.md
+      - "3. Stochastic risk and transition study": case-studies/03-stochastic-risk-and-transition-study.md
   - Guide:
+      - How minescheduling is organized: guide/organization.md
+      - Which page do I need?: guide/finder.md
       - Open-pit direct block scheduling and phases: guide/openpit-dbs.md
       - Underground activity scheduling: guide/underground-activity.md
       - Cut-off policy: guide/cutoff-policy.md
@@ -103,7 +130,7 @@ nav:
       - Short-term scheduling: guide/shortterm.md
       - Period tables and plots: guide/period-tables-plots.md
       - Invariant checks: guide/invariant-checks.md
-  - Protocol: protocol.md
+      - Glossary: guide/glossary.md
   - Examples:
       - Open-pit DBS and phases: examples/01-openpit-dbs/README.md
       - Underground activities: examples/02-underground-activity/README.md
@@ -118,6 +145,7 @@ nav:
       - Mining direction inside the bench panels: examples/11-mining-direction/README.md
       - TopoSort variants and the destination pass: examples/12-toposort-variants/README.md
       - Restricted MILPs and tighter LP bounds: examples/13-restricted-milp/README.md
+  - Protocol: protocol.md
   - API reference:
       - Core: api/core.md
       - Open pit: api/openpit.md

@@ -36,6 +36,8 @@ The poor upper level (-200) never opens, so its four stopes stay in place, and t
 level -250 are left too. The guide page is
 [Underground strategic scheduling](../../guide/underground-strategic.md).
 
+![Strategic stope sequence, level openings, ore routing, and cumulative NPV](stope_schedule.png)
+
 ## The script
 
 [Download underground_strategic.py](underground_strategic.py)

@@ -1,0 +1,69 @@
+<svg class="bt-svg" viewBox="0 0 720 470" role="img" aria-labelledby="g-api-map-t">
+<title id="g-api-map-t">minescheduling in five layers: datasets and protocol inputs feed immutable rule objects and pure-Rust schedulers, producing verified results, period reports, plots, and protocol outputs</title>
+<g class="a-fade" style="--d:0s">
+<text class="small" x="16" y="47">1 · Inputs</text>
+<rect class="f-paper s-muted" x="130" y="20" width="267" height="46" rx="4" stroke-width="1.5"/>
+<text x="263.5" y="40" text-anchor="middle">ms.datasets</text>
+<text class="small" x="263.5" y="57" text-anchor="middle">Seeded sections and cone precedence arcs</text>
+<rect class="f-paper s-muted" x="413" y="20" width="267" height="46" rx="4" stroke-width="1.5"/>
+<text x="546.5" y="40" text-anchor="middle">__minetypes__ · NumPy arrays</text>
+<text class="small" x="546.5" y="57" text-anchor="middle">block_model, table, polylines, realizations</text>
+</g>
+<path class="s-muted none a-draw" style="--d:.45s" pathLength="1" stroke-width="1.5" d="M405 66 V88"/>
+<path class="f-muted a-fade" style="--d:.75s" d="M400 86 L405 94 L410 86 Z"/>
+<g class="a-fade" style="--d:.65s">
+<text class="small" x="16" y="134">2 · Rules</text>
+<rect class="f-night-soft s-night" x="130" y="96" width="550" height="80" rx="4" stroke-width="2"/>
+<text x="145" y="113">Immutable rule and config objects</text>
+<rect class="f-paper s-night" x="145" y="122" width="102" height="28" rx="3" stroke-width="1.2"/>
+<text class="mono" x="196" y="140" text-anchor="middle">Horizon</text>
+<rect class="f-paper s-night" x="255" y="122" width="128" height="28" rx="3" stroke-width="1.2"/>
+<text class="mono" x="319" y="140" text-anchor="middle">DestinationRule</text>
+<rect class="f-paper s-night" x="391" y="122" width="118" height="28" rx="3" stroke-width="1.2"/>
+<text class="mono" x="450" y="140" text-anchor="middle">CapacityLimit</text>
+<rect class="f-paper s-night" x="517" y="122" width="148" height="28" rx="3" stroke-width="1.2"/>
+<text class="mono" x="591" y="140" text-anchor="middle">Stockpile / Blending</text>
+<text class="small" x="405" y="167" text-anchor="middle">JSON serializable · validated before any solver starts · shared across schedulers</text>
+</g>
+<path class="s-muted none a-draw" style="--d:1.1s" pathLength="1" stroke-width="1.5" d="M265 176 V198"/>
+<path class="f-muted a-fade" style="--d:1.4s" d="M260 196 L265 204 L270 196 Z"/>
+<path class="s-muted none a-draw" style="--d:1.1s" pathLength="1" stroke-width="1.5" d="M545 176 V198"/>
+<path class="f-muted a-fade" style="--d:1.4s" d="M540 196 L545 204 L550 196 Z"/>
+<g class="a-fade" style="--d:1.3s">
+<text class="small" x="16" y="256">3 · Solve</text>
+<rect class="f-ember-soft s-ember" x="130" y="206" width="174" height="96" rx="4" stroke-width="1.5"/>
+<text x="217" y="228" text-anchor="middle">Open pit</text>
+<text class="small" x="217" y="249" text-anchor="middle">schedule_openpit_dbs</text>
+<text class="small" x="217" y="264" text-anchor="middle">stockpiles_blending</text>
+<text class="small" x="217" y="286" text-anchor="middle">phases · dumps · reblock</text>
+<rect class="f-flame-soft s-flame" x="318" y="206" width="174" height="96" rx="4" stroke-width="1.5"/>
+<text x="405" y="228" text-anchor="middle">Underground</text>
+<text class="small" x="405" y="249" text-anchor="middle">underground_activities</text>
+<text class="small" x="405" y="264" text-anchor="middle">underground_strategic</text>
+<text class="small" x="405" y="286" text-anchor="middle">primary-secondary · cure</text>
+<rect class="f-teal-soft s-teal" x="506" y="206" width="174" height="96" rx="4" stroke-width="1.5"/>
+<text x="593" y="228" text-anchor="middle">Stochastic &amp; ST</text>
+<text class="small" x="593" y="249" text-anchor="middle">schedule_stochastic</text>
+<text class="small" x="593" y="264" text-anchor="middle">optimize_transition_depth</text>
+<text class="small" x="593" y="286" text-anchor="middle">schedule_shortterm</text>
+</g>
+<path class="s-muted none a-draw" style="--d:1.85s" pathLength="1" stroke-width="1.5" d="M263 302 V324"/>
+<path class="f-muted a-fade" style="--d:2.15s" d="M258 322 L263 330 L268 322 Z"/>
+<path class="s-muted none a-draw" style="--d:1.85s" pathLength="1" stroke-width="1.5" d="M546 302 V324"/>
+<path class="f-muted a-fade" style="--d:2.15s" d="M541 322 L546 330 L551 322 Z"/>
+<g class="a-fade" style="--d:2.1s">
+<text class="small" x="16" y="358">4 · Verify</text>
+<rect class="f-paper s-muted" x="130" y="332" width="267" height="46" rx="4" stroke-width="1.5"/>
+<text x="263.5" y="351" text-anchor="middle">Result objects + verify()</text>
+<text class="small" x="263.5" y="368" text-anchor="middle">NPV, lp_upper_bound, gap_rel, verify_balance()</text>
+<rect class="f-paper s-muted" x="413" y="332" width="267" height="46" rx="4" stroke-width="1.5"/>
+<text x="546.5" y="351" text-anchor="middle">PeriodReport · ms.plot · Table</text>
+<text class="small" x="546.5" y="368" text-anchor="middle">Arrow C stream, pandas, polars, Matplotlib</text>
+</g>
+<g class="a-fade" style="--d:2.55s">
+<text class="small" x="16" y="430">5 · Core</text>
+<rect class="f-night-soft s-night dash" x="130" y="400" width="550" height="54" rx="4" stroke-width="1.5"/>
+<text x="405" y="421" text-anchor="middle">Pure-Rust solver core: BZ decomposition, pseudoflow, LP, branch and bound</text>
+<text class="small" x="405" y="440" text-anchor="middle">No C/C++ external solver · deterministic per seed · memory-budget guarded</text>
+</g>
+</svg>

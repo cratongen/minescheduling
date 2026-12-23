@@ -4,8 +4,12 @@ grade-binned stockpile under head-grade limits.
 Run with ``mise run examples``. The asserts are the invariants every result must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 # --- Lane's cut-off policy on a five-stage reserve -------------------------------------
 rng = np.random.default_rng(1059)
@@ -106,3 +110,82 @@ for name in table.column_names:
     values = table[name]
     shown = values if values.dtype.kind == "U" else np.round(values, 2)
     print(f"{name:>28}: {shown}")
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.7), constrained_layout=True)
+    steps = np.arange(len(lane.cutoff_dp))
+    axes[0].plot(steps, lane.cutoff_dp, color="#0072b2", lw=2, label="DP optimal cut-off")
+    axes[0].plot(steps, lane.cutoff_lane, color="#d55e00", lw=1.8, ls="--", label="Lane fixed-point")
+    axes[0].set_title("Cut-off grade trajectory over depleting reserve")
+    axes[0].set_xlabel("reserve step")
+    axes[0].set_ylabel("cut-off grade")
+    axes[0].legend()
+
+    labels = ["Breakeven", "Lane fixed-point", "Exact DP"]
+    vals = [lane.npv_breakeven, lane.npv_lane_fixed_point, lane.npv_dp]
+    bars = axes[1].bar(labels, vals, color=["#8c8c8c", "#d55e00", "#0072b2"], width=0.55)
+    axes[1].set_ylim(min(vals) * 0.96, max(vals) * 1.02)
+    axes[1].set_title("Policy NPV comparison")
+    axes[1].set_ylabel("discounted value")
+    for b, v in zip(bars, vals, strict=True):
+        axes[1].text(b.get_x() + b.get_width() / 2, v, f"{v:,.1f}", ha="center", va="bottom", fontsize=8)
+    fig.savefig(HERE / "lane_cutoffs.png", dpi=150, bbox_inches="tight")
+
+    fig2, axes2 = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    x = np.arange(T)
+    p_labels = list(table["period"])
+    md = np.asarray(table["mill_direct_tonnes"]) / 1e3
+    mr = np.asarray(table["mill_reclaim_tonnes"]) / 1e3
+    lg_in = np.asarray(table["low_grade_inflow_tonnes"]) / 1e3
+    ws = np.asarray(table["waste_direct_tonnes"]) / 1e3
+    axes2[0].bar(x, md, label="mill direct", color="#0072b2")
+    axes2[0].bar(x, mr, bottom=md, label="mill reclaim", color="#56b4e9")
+    axes2[0].bar(x, lg_in, bottom=md + mr, label="to stockpile", color="#e69f00")
+    axes2[0].bar(x, ws, bottom=md + mr + lg_in, label="waste", color="#bdbdbd")
+    axes2[0].set_xticks(x, p_labels)
+    axes2[0].set_ylabel("tonnes (kt)")
+    axes2[0].set_title("Material routing and arsenic blend")
+    axes2[0].legend(loc="upper left", fontsize=8)
+    ax_as = axes2[0].twinx()
+    ax_as.spines["top"].set_visible(False)
+    ax_as.plot(
+        x, np.asarray(table["mill_arsenic_ppm_grade"]), color="#d55e00", marker="o", lw=1.8, label="As ppm"
+    )
+    ax_as.axhline(200.0, color="#d55e00", ls=":", lw=1.2, label="200 ppm cap")
+    ax_as.set_ylabel("mill arsenic (ppm)", color="#d55e00")
+    ax_as.set_ylim(0, 240)
+
+    closing = np.asarray(table["low_grade_closing_tonnes"]) / 1e3
+    cum_npv = np.cumsum(np.asarray(table["discounted_cash_flow"])) / 1e3
+    axes2[1].bar(x, closing, color="#e69f00", alpha=0.55, width=0.5, label="stockpile closing (kt)")
+    axes2[1].set_xticks(x, p_labels)
+    axes2[1].set_ylabel("stockpile inventory (kt)")
+    axes2[1].set_title("Stockpile balance and cumulative NPV")
+    axes2[1].legend(loc="upper left", fontsize=8)
+    ax_v = axes2[1].twinx()
+    ax_v.spines["top"].set_visible(False)
+    ax_v.plot(x, cum_npv, color="#0072b2", marker="s", lw=2, label="cumulative NPV (k$)")
+    ax_v.axhline(res.lp_upper_bound / 1e3, color="#525252", ls="--", lw=1.3, label="LP upper bound")
+    ax_v.set_ylabel("discounted cash flow (k$)", color="#0072b2")
+    ax_v.legend(loc="lower right", fontsize=8)
+    fig2.savefig(HERE / "stockpile_blend.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

@@ -72,6 +72,8 @@ variant alone. The guide pages are
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md#toposort-variants)
 and [Stockpiles and blending](../../guide/stockpiles-blending.md).
 
+![Schedule values across thresholds, all 14 TopoSort variants, and the winning portfolio](toposort_variants.png)
+
 ## The script
 
 [Download toposort_variants.py](toposort_variants.py)

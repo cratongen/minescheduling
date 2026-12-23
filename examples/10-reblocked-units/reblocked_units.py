@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T, S = 4, 12
 NX, NY, NZ, SMU = 30, 20, 15, 2.0
@@ -147,3 +151,56 @@ for t in range(T):
 print(
     f"units in another period than on the deterministic grades: {(np.asarray(sto.period) != unit_period).sum()}"
 )
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    metrics = ["Mill feed\n(kt)", "Head Cu\n(0.1 %)", "Undiscounted\nvalue (100 k$)"]
+    smu_vals = [mill_t.sum() / 1e3, 10.0 * metal.sum() / mill_t.sum(), units.value.sum() / 1e5]
+    whole_vals = [
+        units.tonnes[whole].sum() / 1e3,
+        10.0 * (units.tonnes * mean_cu)[whole].sum() / units.tonnes[whole].sum(),
+        whole_value / 1e5,
+    ]
+    xm = np.arange(len(metrics))
+    w = 0.35
+    axes[0].bar(xm - w / 2, smu_vals, width=w, color="#0072b2", label="SMU-detail reblocking")
+    axes[0].bar(xm + w / 2, whole_vals, width=w, color="#bdbdbd", label="whole-unit routing")
+    axes[0].set_xticks(xm, metrics)
+    axes[0].set_title("Value of preserving 2 m SMU selectivity")
+    axes[0].legend(fontsize=8)
+
+    xp = np.arange(T)
+    det_mill = np.asarray(table["mill_tonnes"]) / 1e3
+    sto_mill = sto.destination_tonnes[0] / 1e3
+    sto_mean = sto_mill.mean(axis=1)
+    sto_min = sto_mill.min(axis=1)
+    sto_max = sto_mill.max(axis=1)
+    axes[1].axhspan(0.6 * milling / 1e3, milling / 1e3, color="#009e73", alpha=0.10, label="target band")
+    axes[1].plot(xp, det_mill, color="#8c8c8c", ls="--", marker="s", lw=1.8, label="deterministic")
+    axes[1].fill_between(xp, sto_min, sto_max, color="#0072b2", alpha=0.22, label="stochastic min-max")
+    axes[1].plot(xp, sto_mean, color="#0072b2", marker="o", lw=2, label="stochastic mean")
+    axes[1].set_xticks(xp, [f"Y{t + 1}" for t in range(T)])
+    axes[1].set_ylabel("mill feed (kt)")
+    axes[1].set_title("Deterministic vs stochastic mill feed by period")
+    axes[1].legend(fontsize=8)
+    fig.savefig(HERE / "reblocked_comparison.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

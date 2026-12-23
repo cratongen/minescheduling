@@ -54,6 +54,8 @@ peaks in all three runs: the GM cap opens only then, and the 1.80 Mm3 rehandle a
 to the waste haul. West L3 never opens because West L2 never fills. The guide page is
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md).
 
+![Period haulage work across objectives and cumulative dump lift content](waste_dump_work.png)
+
 ## The script
 
 [Download waste_dumps.py](waste_dumps.py)

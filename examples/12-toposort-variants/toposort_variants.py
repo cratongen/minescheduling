@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T, NX, NZ, SEED = 8, 30, 8, 2020
 model = ms.datasets.synthetic_section(NX, NZ, seed=SEED)
@@ -112,3 +116,43 @@ for variants in ((), range(1, 15)):
         f"block schedule with {len(variants):2d} variants: NPV {dbs.npv / 1e3:,.0f} k$, "
         f"LP bound {dbs.lp_upper_bound / 1e3:,.0f} k$, gap {100 * dbs.gap_rel:.1f}%"
     )
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    labels = ["thresholds", *[f"variant {r}" for r in range(1, 15)], "middle, guide", "portfolio"]
+    vals = [plain.v_bin / 1e3, *[r.v_bin / 1e3 for r in alone], res.v_bin / 1e3, best.v_bin / 1e3]
+    colors = ["#8c8c8c"] + ["#56b4e9"] * 14 + ["#e69f00", "#0072b2"]
+    colors[1 + winner] = "#d55e00"
+    fig, ax = plt.subplots(figsize=(8.8, 5.2), constrained_layout=True)
+    y = np.arange(len(labels))
+    bars = ax.barh(y, vals, color=colors, height=0.72)
+    lp_k = plain.lp_upper_bound / 1e3
+    ax.axvline(lp_k, color="#1a1a1a", ls="--", lw=1.4, label=f"LP upper bound ({lp_k:,.0f} k$)")
+    for b, v in zip(bars, vals, strict=True):
+        ax.text(v + 12, b.get_y() + b.get_height() / 2, f"{v:,.0f} k$", va="center", fontsize=7.5)
+    ax.set_yticks(y, labels)
+    ax.invert_yaxis()
+    ax.set_xlim(0, lp_k * 1.12)
+    ax.set_xlabel("schedule value (k$)")
+    ax.set_title("Rounding value across thresholds, 14 TopoSort variants, and portfolio")
+    ax.legend(loc="lower right", fontsize=8)
+    fig.savefig(HERE / "toposort_variants.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

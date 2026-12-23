@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T = 20
 horizon = ms.Horizon([1.0 / 12.0] * T, discount_rate=0.10)  # monthly periods
@@ -109,3 +113,35 @@ done = mixed.finish_period[mixed.num_dev : mixed.num_dev + mixed.num_stopes] >= 
 np.testing.assert_allclose(mt["hoisting_tonnes"].sum(), tonnes[done].sum(), rtol=1e-9)
 np.testing.assert_allclose(mt["au_gpt_metal"].sum(), (tonnes * grade)[done].sum(), rtol=1e-9)
 assert mixed.verify() <= 1e-9
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from minescheduling import plot
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.prop_cycle": plt.cycler(color=["#0072b2", "#56b4e9", "#009e73", "#d55e00", "#8c8c8c"]),
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(2, 1, figsize=(9.5, 7.6), sharex=True, constrained_layout=True)
+    plot.plot_underground_gantt(res, ax=axes[0])
+    axes[0].set_title(f"Overhand sequence (22/22 activities, NPV ${res.npv / 1e6:.2f}M)")
+    axes[0].set_xlabel("")
+    plot.plot_underground_gantt(mixed, ax=axes[1])
+    axes[1].set_title(f"Mixed overhand/underhand sequence (NPV ${mixed.npv / 1e6:.2f}M)")
+    axes[1].set_xlabel("monthly period")
+    fig.savefig(HERE / "gantt_comparison.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

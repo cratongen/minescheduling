@@ -1,0 +1,2 @@
+--8<-- "glossary/core.md"
+--8<-- "glossary/scheduling.md"

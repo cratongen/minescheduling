@@ -5,8 +5,12 @@ thick crosses the vein, and the stopes of one layout below it are mined after th
 schedules both mines over 10 realizations and prints the value of each candidate depth.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 nx, nz, s = 16, 12, 10  # columns, levels (0 at the top), realizations
 rng = np.random.default_rng(20261214)
@@ -81,3 +85,78 @@ for name in ("pit", "pillar", "stope", "other"):
     print(f"{name:>6} kt by shell: {bal[name + '_tonnes'][:, 0].tolist()}")
 print("open pit mines the whole shell:", bool(np.allclose(bal["op_mined_tonnes"], bal["pit_tonnes"])))
 print("sets close on every block and the schedules check out:", study.verify() <= 1e-9)
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0), constrained_layout=True)
+    best = study.best_candidate
+    # 0=waste/other, 1=pit shell, 2=crown pillar, 3=underground stopes
+    layout = np.zeros(nx * nz, dtype=int)
+    in_best_pit = (shell >= 0) & (shell <= best)
+    in_best_pillar = pillars[best]
+    in_best_stope = (stope >= 0) & ~in_best_pit & ~in_best_pillar
+    layout[in_best_pit] = 1
+    layout[in_best_pillar] = 2
+    layout[in_best_stope] = 3
+    cmap = ListedColormap(["#efefef", "#56b4e9", "#d55e00", "#0072b2"])
+    axes[0].imshow(layout.reshape(nz, nx), cmap=cmap, vmin=0, vmax=3, aspect="auto")
+    axes[0].set_title(f"Best transition layout: shell {best} (pit bottom level {bottoms[best]})")
+    axes[0].set_xlabel("x column")
+    axes[0].set_ylabel("depth level (0 = top)")
+    from matplotlib.patches import Patch
+
+    axes[0].legend(
+        handles=[
+            Patch(color="#56b4e9", label="open pit"),
+            Patch(color="#d55e00", label="crown pillar"),
+            Patch(color="#0072b2", label="UG stopes"),
+            Patch(color="#efefef", label="unmined host"),
+        ],
+        loc="lower right",
+        fontsize=7.5,
+    )
+
+    ks = np.arange(study.num_candidates)
+    w = 0.25
+    axes[1].bar(ks - w, t["op_value"], width=w, color="#56b4e9", label="E[OP]")
+    axes[1].bar(ks, t["ug_value"], width=w, color="#0072b2", label="E[UG]")
+    axes[1].bar(ks + w, -t["transition_capital"], width=w, color="#8c8c8c", label="-capital")
+    enpv = np.asarray(t["expected_npv"])
+    p10 = np.asarray(t["npv_p10"])
+    p90 = np.asarray(t["npv_p90"])
+    axes[1].errorbar(
+        ks,
+        enpv,
+        yerr=[enpv - p10, p90 - enpv],
+        fmt="o-",
+        color="#d55e00",
+        lw=2,
+        capsize=4,
+        label="E[NPV] (P10-P90)",
+    )
+    axes[1].axhline(0.0, color="#1a1a1a", lw=0.8)
+    axes[1].set_xticks(ks, [f"Shell {k}\n(L{bottoms[k]}, u={t['transition_period'][k]})" for k in ks])
+    axes[1].set_ylabel("value (k$)")
+    axes[1].set_title("Value breakdown and P10-P90 spread by transition depth")
+    axes[1].legend(fontsize=7.5, ncol=2)
+    fig.savefig(HERE / "transition_study.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

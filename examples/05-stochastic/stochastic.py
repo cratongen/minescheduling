@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T = 4
 S = 20
@@ -297,3 +301,78 @@ for k in range(phases.num_phases):
 tbar = 1.0 + np.sum(1.0 - pod.lp_fractions, axis=1)
 in_horizon = tonnes[tbar <= T + 0.5].sum()
 assert abs(phases.phase_tonnes.sum() + phases.width_loss_tonnes - in_horizon) <= 1e-9 * in_horizon
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    cmap = ListedColormap(["#0072b2", "#56b4e9", "#009e73", "#e69f00"])
+    norm = BoundaryNorm(np.arange(-0.5, T, 1.0), cmap.N)
+    im = axes[0].imshow(res.period.reshape(nz, nx), cmap=cmap, norm=norm, aspect="auto")
+    axes[0].set_title("First-stage extraction periods (shared across 20 realizations)")
+    axes[0].set_xlabel("x block index")
+    axes[0].set_ylabel("bench (0 = top)")
+    cb = fig.colorbar(im, ax=axes[0], ticks=range(T), fraction=0.046, pad=0.04)
+    cb.set_label("period")
+
+    x = np.arange(T)
+    cf = res.period_cash_flow_by_scenario / 1e3
+    axes[1].fill_between(
+        x,
+        np.percentile(cf, 10, axis=1),
+        np.percentile(cf, 90, axis=1),
+        color="#56b4e9",
+        alpha=0.35,
+        label="P10 to P90",
+    )
+    axes[1].plot(x, cf.mean(axis=1), color="#0072b2", marker="o", lw=2, label="expected cash flow")
+    axes[1].plot(
+        x, res.period_cvar / 1e3, color="#d55e00", marker="s", lw=1.8, ls="--", label="period CVaR (20%)"
+    )
+    axes[1].axhline(0.0, color="#8c8c8c", lw=0.9)
+    axes[1].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
+    axes[1].set_ylabel("cash flow (k$)")
+    axes[1].set_title("Expected cash flow vs lower-tail period CVaR")
+    axes[1].legend(fontsize=8)
+    fig.savefig(HERE / "stochastic_pit_and_cvar.png", dpi=150, bbox_inches="tight")
+
+    fig2, axes2 = plt.subplots(1, 2, figsize=(10.5, 3.7), constrained_layout=True)
+    c_mean = np.asarray(report["low_grade_closing_tonnes"]) / 1e3
+    c_p10 = np.asarray(report["low_grade_closing_tonnes_p10"]) / 1e3
+    c_p90 = np.asarray(report["low_grade_closing_tonnes_p90"]) / 1e3
+    axes2[0].fill_between(x, c_p10, c_p90, color="#e69f00", alpha=0.3, label="P10 to P90")
+    axes2[0].plot(x, c_mean, color="#d55e00", marker="o", lw=2, label="mean closing inventory")
+    axes2[0].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
+    axes2[0].set_ylabel("stockpile inventory (kt)")
+    axes2[0].set_title("Stochastic stockpile inventory spread (10 realizations)")
+    axes2[0].legend(fontsize=8)
+
+    h_before = before.row_quantity("fleet")[:, 0]
+    h_after = sm.row_quantity("fleet")[:, 0]
+    w = 0.35
+    axes2[1].bar(x - w / 2, h_before, width=w, color="#bdbdbd", label="without fleet smoothing")
+    axes2[1].bar(x + w / 2, h_after, width=w, color="#0072b2", label="with fleet smoothing")
+    axes2[1].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
+    axes2[1].set_ylabel("truck hours")
+    axes2[1].set_title("Yearly fleet demand with and without smooth row")
+    axes2[1].legend(fontsize=8)
+    fig2.savefig(HERE / "stockpile_and_fleet.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

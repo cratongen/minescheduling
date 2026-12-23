@@ -71,6 +71,8 @@ sequence in one period or two consecutive ones, block precedence, both limits, t
 metal balance, and that the NPV stays under the LP bound. The guide page is
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md).
 
+![Top-bench extraction periods for parallel and radial mining advance](mining_direction_maps.png)
+
 ## The script
 
 [Download mining_direction.py](mining_direction.py)

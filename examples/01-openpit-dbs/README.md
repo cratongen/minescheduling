@@ -48,6 +48,10 @@ phases schedule to 549 327 against their own bound of 646 756, and the period-sh
 schedules to 765 825 against its bound of 793 232. The guide page is
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md).
 
+![Vertical section of block extraction periods and designed pushback phases](pit_section.png)
+
+![Period tonnes by destination and cumulative NPV against the LP upper bound](tonnage_npv.png)
+
 ## The script
 
 [Download openpit_dbs.py](openpit_dbs.py)

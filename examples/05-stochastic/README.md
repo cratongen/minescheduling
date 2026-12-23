@@ -78,6 +78,10 @@ the LP mines the western pod first, the clustering finds four phases, and the wi
 the third, so three precedence-closed phases remain. The guide page is
 [Two-stage stochastic scheduling](../../guide/stochastic.md).
 
+![First-stage extraction periods and expected cash flow versus period CVaR](stochastic_pit_and_cvar.png)
+
+![Stochastic stockpile inventory P10-P90 spread and truck fleet smoothing](stockpile_and_fleet.png)
+
 ## The script
 
 [Download stochastic.py](stochastic.py)

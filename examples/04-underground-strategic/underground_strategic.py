@@ -3,8 +3,12 @@
 Run with ``mise run examples``. The asserts are the invariants every schedule must meet.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T = 6
 horizon = ms.Horizon([1.0] * T, discount_rate=0.08)  # yearly periods
@@ -104,3 +108,66 @@ np.testing.assert_allclose(sent, table["mined_tonnes"], rtol=1e-9, atol=1e-6)
 assert res.npv <= res.lp_upper_bound * (1 + 1e-7) + 1e-6
 res.verify()
 print(f"NPV {res.npv:,.0f}, LP upper bound {res.lp_upper_bound:,.0f}, method {res.method}")
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0), constrained_layout=True)
+    y_pos = np.arange(m)
+    for k in range(m):
+        if p[k] >= 0:
+            col = "#0072b2" if res.is_primary[k] else "#009e73"
+            lbl = "primary mining" if res.is_primary[k] else "secondary mining"
+            axes[0].barh(k, 0.8, left=p[k], color=col, height=0.65, label=lbl)
+            axes[0].barh(k, 0.8, left=f[k], color="#e69f00", height=0.65, label="backfill")
+        else:
+            axes[0].barh(k, 0.25, left=0, color="#e5e5e5", height=0.5)
+    for idx, lv in enumerate(res.level_id):
+        if res.level_open_period[idx] >= 0:
+            axes[0].axvline(res.level_open_period[idx], color="#525252", ls=":", lw=1.1)
+    handles, labels = axes[0].get_legend_handles_labels()
+    uniq = dict(zip(labels, handles, strict=True))
+    axes[0].legend(uniq.values(), uniq.keys(), loc="lower right", fontsize=8)
+    axes[0].set_yticks(y_pos, [f"S{k} (L{level[k]}, {au[k]:.1f}g/t)" for k in range(m)], fontsize=7.5)
+    axes[0].set_xlim(-0.2, T + 0.2)
+    axes[0].set_xlabel("year")
+    axes[0].set_title("Strategic stope extraction and backfill sequence")
+    axes[0].invert_yaxis()
+
+    x = np.arange(T)
+    mill_d = np.asarray(table["mill_direct_tonnes"]) / 1e3
+    mill_r = np.asarray(table["mill_reclaim_tonnes"]) / 1e3
+    lg_in = np.asarray(table["lg_inflow_tonnes"]) / 1e3
+    axes[1].bar(x, mill_d, color="#0072b2", label="mill direct")
+    axes[1].bar(x, mill_r, bottom=mill_d, color="#56b4e9", label="stockpile reclaim")
+    axes[1].bar(x, lg_in, bottom=mill_d + mill_r, color="#e69f00", label="to stockpile")
+    axes[1].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
+    axes[1].set_ylabel("tonnes (kt)")
+    axes[1].set_title("Yearly ore routing and cumulative NPV")
+    axes[1].legend(loc="upper left", fontsize=8)
+    ax_v = axes[1].twinx()
+    ax_v.spines["top"].set_visible(False)
+    cum = np.cumsum(np.asarray(table["discounted_cash_flow"])) / 1e6
+    ax_v.plot(x, cum, color="#d55e00", marker="o", lw=2, label="cumulative NPV ($M)")
+    ax_v.axhline(res.lp_upper_bound / 1e6, color="#525252", ls="--", lw=1.3, label="LP bound")
+    ax_v.set_ylabel("NPV ($M)", color="#d55e00")
+    ax_v.legend(loc="lower right", fontsize=8)
+    fig.savefig(HERE / "stope_schedule.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass

@@ -87,6 +87,8 @@ Time and memory of the MILPs and of the cuts: not measured. The guide pages are
 [Stockpiles and blending](../../guide/stockpiles-blending.md#restricted-milps) and
 [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md#capacity-probing-and-diamond-cuts).
 
+![Restricted MILP comparison on the bench model and LP bound tightening on phase benches](restricted_milp_bounds.png)
+
 ## The script
 
 [Download restricted_milp.py](restricted_milp.py)

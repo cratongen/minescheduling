@@ -55,6 +55,8 @@ above it, and stope 2 waits for its fill and cure until period 11. Stope 1 then 
 and the NPV drops. The guide page is
 [Underground activity scheduling](../../guide/underground-activity.md).
 
+![Activity Gantt charts comparing overhand and mixed overhand-underhand schedules](gantt_comparison.png)
+
 ## The script
 
 [Download underground_activity.py](underground_activity.py)

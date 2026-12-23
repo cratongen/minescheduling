@@ -1,0 +1,44 @@
+<svg class="bt-svg" viewBox="0 0 720 320" role="img" aria-labelledby="l03-t">
+<title id="l03-t">Ore routing from pit benches through direct mill feed, grade-binned stockpile, and waste dump under Lane cut-offs and blending limits</title>
+<g class="a-fade" style="--d:0s">
+  <rect class="f-night-soft s-night" x="24" y="110" width="128" height="90" rx="4" stroke-width="1.8"/>
+  <text x="88" y="146" text-anchor="middle" font-weight="700">Mined Blocks</text>
+  <text class="small" x="88" y="168" text-anchor="middle">Mining limit (M)</text>
+  <text class="small" x="88" y="184" text-anchor="middle">grade g, contaminant a</text>
+</g>
+<path class="s-ember none a-draw" style="--d:.45s" pathLength="1" stroke-width="2" d="M152 130 C210 130 210 68 272 68"/>
+<path class="f-ember a-fade" style="--d:.75s" d="M270 63 L279 68 L270 73 Z"/>
+<path class="s-flame none a-draw" style="--d:.55s" pathLength="1" stroke-width="2" d="M152 155 H272"/>
+<path class="f-flame a-fade" style="--d:.85s" d="M270 150 L279 155 L270 160 Z"/>
+<path class="s-muted none a-draw" style="--d:.65s" pathLength="1" stroke-width="1.8" d="M152 180 C210 180 210 248 272 248"/>
+<path class="f-muted a-fade" style="--d:.95s" d="M270 243 L279 248 L270 253 Z"/>
+<g class="a-fade" style="--d:.8s">
+  <rect class="f-ember-soft s-ember" x="280" y="34" width="160" height="68" rx="4" stroke-width="1.8"/>
+  <text x="360" y="60" text-anchor="middle" font-weight="700">Direct Mill Feed</text>
+  <text class="small" x="360" y="80" text-anchor="middle">High grade (g &gt;= cutoff)</text>
+  <rect class="f-flame-soft s-flame" x="280" y="118" width="160" height="86" rx="4" stroke-width="1.8"/>
+  <text x="360" y="140" text-anchor="middle" font-weight="700">Grade-Binned Stockpile</text>
+  <rect class="f-paper s-flame" x="294" y="152" width="40" height="22" rx="2" stroke-width="1"/>
+  <text class="small" x="314" y="167" text-anchor="middle">Bin 1</text>
+  <rect class="f-paper s-flame" x="340" y="152" width="40" height="22" rx="2" stroke-width="1"/>
+  <text class="small" x="360" y="167" text-anchor="middle">Bin 2</text>
+  <rect class="f-paper s-flame" x="386" y="152" width="40" height="22" rx="2" stroke-width="1"/>
+  <text class="small" x="406" y="167" text-anchor="middle">Bin 3</text>
+  <text class="small" x="360" y="194" text-anchor="middle">V_bin &lt;= V_true &lt;= V_bin + dV</text>
+  <rect class="f-paper s-muted" x="280" y="218" width="160" height="60" rx="4" stroke-width="1.5"/>
+  <text x="360" y="244" text-anchor="middle" font-weight="700">Waste Dump</text>
+  <text class="small" x="360" y="264" text-anchor="middle">Mining cost only</text>
+</g>
+<path class="s-ember none a-draw" style="--d:1.3s" pathLength="1" stroke-width="2" d="M440 68 H514"/>
+<path class="f-ember a-fade" style="--d:1.6s" d="M512 63 L521 68 L512 73 Z"/>
+<path class="s-flame none dash a-draw" style="--d:1.45s" pathLength="1" stroke-width="2" d="M440 160 C482 160 482 104 514 104"/>
+<path class="f-flame a-fade" style="--d:1.75s" d="M512 99 L521 104 L512 109 Z"/>
+<text class="small a-fade" style="--d:1.65s" x="480" y="148" text-anchor="middle">reclaim</text>
+<g class="a-fade" style="--d:1.7s">
+  <rect class="f-teal-soft s-teal" x="522" y="42" width="174" height="106" rx="4" stroke-width="1.8"/>
+  <text x="609" y="68" text-anchor="middle" font-weight="700">Mill &amp; Blending Gate</text>
+  <text class="small" x="609" y="90" text-anchor="middle">Milling limit (C) &amp; Refining (R)</text>
+  <text class="small" x="609" y="110" text-anchor="middle">Head grade &gt;= min_grade</text>
+  <text class="small" x="609" y="130" text-anchor="middle">Contaminant &lt;= max_grade</text>
+</g>
+</svg>

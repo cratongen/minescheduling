@@ -3,8 +3,12 @@
 Run with `mise run examples`. The asserts are the invariants of the comparison.
 """
 
+from pathlib import Path
+
 import minescheduling as ms
 import numpy as np
+
+HERE = Path(__file__).parent
 
 T = 4
 S = 10
@@ -123,3 +127,82 @@ for res in (sip, conventional):
         assert np.allclose(res.mined_tonnes[t], mined)
         assert np.allclose(res.destination_tonnes[:, t].sum(axis=0), mined)
 assert all(rep.balance_error <= 1e-9 for rep in reports)
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    x = np.arange(T)
+    for ax, col, scale, title, ylabel, band in (
+        (
+            axes[0],
+            "ore_mined_tonnes",
+            1e3,
+            "Mill feed risk profile (min-mean-max)",
+            "mill tonnes (kt)",
+            (8.0, 10.0),
+        ),
+        (
+            axes[1],
+            "cumulative_npv",
+            1e3,
+            f"Cumulative NPV risk profile (VSS +{vss / 1e3:.1f} k$)",
+            "cumulative NPV (k$)",
+            None,
+        ),
+    ):
+        for rep, name, color, ls in (
+            (reports[0], "stochastic", "#0072b2", "-"),
+            (reports[1], "mean-model", "#d55e00", "--"),
+        ):
+            lo = np.asarray(rep[f"{col}_min"]) / scale
+            hi = np.asarray(rep[f"{col}_max"]) / scale
+            mn = np.asarray(rep[f"{col}_mean"]) / scale
+            ax.fill_between(x, lo, hi, color=color, alpha=0.18)
+            ax.plot(x, mn, color=color, ls=ls, marker="o", lw=2, label=name)
+        if band is not None:
+            ax.axhspan(band[0], band[1], color="#009e73", alpha=0.10, label="mill target [8, 10] kt")
+        ax.set_xticks(x, [f"Y{t + 1}" for t in range(T)])
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        ax.legend(fontsize=8)
+    fig.savefig(HERE / "risk_profiles.png", dpi=150, bbox_inches="tight")
+
+    fig2, ax2 = plt.subplots(figsize=(6.4, 5.2), constrained_layout=True)
+    mat = npv / 1e3
+    im = ax2.imshow(mat, cmap="cividis")
+    ax2.set_title(
+        f"Cross-evaluation matrix (k$): wait-and-see {wait_and_see / 1e3:.0f}, EVPI {(wait_and_see - sip.objective) / 1e3:.0f}"
+    )
+    ax2.set_xlabel("realization s")
+    ax2.set_ylabel("schedule tuned to realization m")
+    ax2.set_xticks(range(S))
+    ax2.set_yticks(range(S))
+    for r in range(S):
+        for c in range(S):
+            val = mat[r, c]
+            txt_col = "white" if val < np.median(mat) else "#111111"
+            weight = "bold" if r == c else "normal"
+            ax2.text(
+                c, r, f"{val:.0f}", ha="center", va="center", color=txt_col, fontsize=7.5, fontweight=weight
+            )
+    fig2.colorbar(im, ax=ax2, fraction=0.046, pad=0.04, label="NPV (k$)")
+    fig2.savefig(HERE / "cross_evaluation.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+except ImportError:
+    pass
