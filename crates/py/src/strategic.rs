@@ -101,7 +101,7 @@ py_class!(PyUndergroundStrategicSchedule, "_UndergroundStrategicSchedule", Under
 });
 
 #[pyfunction]
-#[pyo3(signature = (horizon, levels, capacities, destinations, stockpiles, destination_limits, blending, stope_id, stope_coords, stope_level, stope_tonnes, attributes, stope_mining_cost_per_t, stope_backfill_m3, stope_backfill_cost_per_m3, stope_drive_metres, stope_cure_lag_periods, shared_faces, vertical_arcs, primary_flags, level_progression, max_active_levels_per_period, drive_cost_per_m, run_mixing_pass, exact_threshold_stope_periods, window_periods, max_window_free_vars, alpha_points, node_limit, max_memory_bytes, seed))]
+#[pyo3(signature = (horizon, levels, capacities, destinations, stockpiles, destination_limits, blending, stope_id, stope_coords, stope_level, stope_tonnes, attributes, stope_mining_cost_per_t, stope_backfill_m3, stope_backfill_cost_per_m3, stope_drive_metres, stope_cure_lag_periods, stope_cure_lag_days, shared_faces, vertical_arcs, primary_flags, level_progression, max_active_levels_per_period, drive_cost_per_m, run_mixing_pass, exact_threshold_stope_periods, window_periods, max_window_free_vars, alpha_points, node_limit, max_memory_bytes, seed))]
 fn _schedule_underground_strategic(
     py: Python,
     horizon: PyRef<PyHorizon>,
@@ -121,6 +121,7 @@ fn _schedule_underground_strategic(
     stope_backfill_cost_per_m3: PyReadonlyArray1<f64>,
     stope_drive_metres: PyReadonlyArray1<f64>,
     stope_cure_lag_periods: PyReadonlyArray1<i64>,
+    stope_cure_lag_days: Option<PyReadonlyArray1<f64>>,
     shared_faces: PyReadonlyArray2<i64>,
     vertical_arcs: PyReadonlyArray2<i64>,
     primary_flags: Option<PyReadonlyArray1<bool>>,
@@ -148,6 +149,7 @@ fn _schedule_underground_strategic(
         backfill_cost_per_m3: stope_backfill_cost_per_m3.as_slice()?.to_vec(),
         drive_metres: stope_drive_metres.as_slice()?.to_vec(),
         cure_lag_periods: read_ints(&stope_cure_lag_periods, "stope_cure_lag_periods")?,
+        cure_lag_days: opt_vec(stope_cure_lag_days.as_ref())?,
     };
     if max_active_levels_per_period == Some(0) {
         return Err(invalid("max_active_levels_per_period must be at least 1"));

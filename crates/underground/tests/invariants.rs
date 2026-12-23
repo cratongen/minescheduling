@@ -353,6 +353,7 @@ fn strategic_blending_slack_stope_and_infeasible_solo_stope() {
         backfill_cost_per_m3: vec![0.0, 0.0],
         drive_metres: vec![0.0, 0.0],
         cure_lag_periods: vec![0, 0],
+        cure_lag_days: None,
     };
     let blend = [BlendingConstraint {
         destination: "mill".into(),
@@ -400,6 +401,7 @@ fn strategic_blending_slack_stope_and_infeasible_solo_stope() {
         backfill_cost_per_m3: vec![0.0],
         drive_metres: vec![0.0],
         cure_lag_periods: vec![0],
+        cure_lag_days: None,
     };
     let solo_sched = schedule_underground_strategic(
         &horizon,
@@ -452,6 +454,7 @@ fn strategic_window_sweep_respects_max_window_free_vars_when_many_levels() {
         backfill_cost_per_m3: vec![5.0; m],
         drive_metres: vec![20.0; m],
         cure_lag_periods: vec![0; m],
+        cure_lag_days: None,
     };
     let horizon = Horizon::new(vec![0.5; tt], 0.1, None, None).unwrap();
     let cap = UndergroundCapacity::new(
@@ -714,6 +717,7 @@ fn prop_underground_strategic_invariants_and_json_roundtrip() {
                 backfill_cost_per_m3: vec![6.0; m],
                 drive_metres: vec![rng.range_f64(20.0, 45.0); m],
                 cure_lag_periods: (0..m).map(|_| rng.range_usize(0, 2) as u16).collect(),
+                cure_lag_days: None,
                 tonnes,
             };
             let max_active_levels = rng.pick(&[None, Some(1), Some(2)]);

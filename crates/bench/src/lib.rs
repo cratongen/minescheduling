@@ -564,6 +564,7 @@ pub fn underground_strategic(levels: usize, per_level: usize, periods: usize) ->
         backfill_cost_per_m3: vec![12.0; m],
         drive_metres: vec![60.0; m],
         cure_lag_periods: vec![1; m],
+        cure_lag_days: None,
     };
     let dests = [
         DestinationRule::new(

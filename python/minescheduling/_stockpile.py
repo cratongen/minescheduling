@@ -136,9 +136,13 @@ def optimize_lane_cutoffs(
     runs over every distinct parcel grade ``v`` of the step plus "mill nothing", so it is exact
     over all cut-off policies; 0 closes the mine. Lane's limiting cut-offs ``gm = c / (y s)``,
     ``gh = (c + T / H) / (y s)``, and ``gk = c / (y (s - T / K))`` (+inf when ``s <= T / K``) with
-    ``T = F + d V``, and the balancing cut-offs where mining and milling, milling and refining,
-    or mining and refining are both full, give Lane's cut-off as the median of the three
-    clamped balancing cut-offs. Lane's fixed point starts from the value of the breakeven
+    ``T = F + d V`` (Lane's discrete opportunity-cost term, whereas the exact DP discounts step
+    duration continuously by ``(1 + d) ** -tau``), and the balancing cut-offs ``gmh``, ``ghk``,
+    ``gmk`` where mining and milling, milling and refining, or mining and refining are both full,
+    give Lane's cut-off as ``median(G_mh, G_hk, G_mk)`` under Hustrulid, Kuchta and Martin
+    (3rd ed., Vol. 1, Eq. 6.26a-c): ``G_mh = median(gm, gh, gmh)``,
+    ``G_mk = median(gm, gk, gmk)``, and ``G_hk = gk`` if ``ghk <= gk``, ``gh`` if ``ghk >= gh``,
+    else ``ghk``. Lane's fixed point starts from the value of the breakeven
     policy (``gm`` everywhere) and alternates cut-offs and policy values until the milled sets
     repeat. Every policy may close the mine once its remaining value is not positive.
 
@@ -356,14 +360,19 @@ def schedule_openpit_stockpiles_blending(
     discounted payable price (and soft penalties) times the bin grade range times the tonnes
     reclaimed.
 
-    Without ``period``, the joint LP over cumulative extraction fractions and routing gives
-    ``lp_upper_bound``, an upper bound on ``v_bin`` of any schedule with these bins. Its fractions
-    are rounded by TopoSort at every ``alpha_points`` threshold, ``total_tonnes`` limits are
-    repaired by delaying successor cones, and the rounding whose routing LP is best wins
-    (``method == "lp_toposort"``). When no rounding meets the mining limits, the periods come
-    from the block scheduler of :func:`schedule_openpit_dbs` on best-destination values
-    (``method == "dbs_fallback"``). With the edges swapped, the routing LP of the final periods
-    relaxes every mixed plan, which gives ``v_mix_upper_bound``.
+    Without ``period``, the joint LP over cumulative extraction fractions and routing (with
+    conservative bin edges) supplies extraction fractions for rounding and restricted MILPs.
+    When stockpiles are present, ``lp_upper_bound`` solves the mass-conserving bin relaxation
+    (exact per-bin attribute mass balance with ``[bin_lower, bin_upper]`` grade bounds,
+    identical to the conservative LP when there are no stockpiles), so it globally bounds
+    ``v_bin``, ``v_true_of_binned_plan``, and ``v_mix`` over every extraction and mixing plan.
+    Its conservative fractions are rounded by TopoSort at every ``alpha_points`` threshold,
+    ``total_tonnes`` limits are repaired by delaying successor cones, and the rounding whose
+    routing LP is best wins (``method == "lp_toposort"``). When no rounding meets the mining
+    limits, the periods come from the block scheduler of :func:`schedule_openpit_dbs` on
+    best-destination values (``method == "dbs_fallback"``). With the edges swapped, the
+    routing LP of the final periods relaxes every mixed plan of those fixed periods and gives
+    ``v_mix_upper_bound``.
 
     ``toposort_variants`` adds the periods of TopoSort variants to the roundings (Notes of
     :func:`schedule_openpit_dbs`). A variant sees each block at its best destination, and

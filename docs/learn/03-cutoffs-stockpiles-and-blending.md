@@ -13,8 +13,9 @@ or the refinery hits capacity: processing a marginal tonne today delays higher-g
 incurs an **opportunity cost** proportional to the remaining reserve's NPV.
 
 `optimize_lane_cutoffs` solves the multi-stage cut-off problem by exact dynamic programming
-over the depleting reserve and compares it directly with Lane's fixed-point algorithm and
-static breakeven.
+over the depleting reserve (discounting each step continuously by $(1 + d)^{-\tau}$) and
+compares it directly with Lane's fixed-point algorithm (using Hustrulid Eq. 6.26a-c pairwise
+clamping and Lane's discrete $F + d V$ opportunity cost) and static breakeven.
 
 ## Grade-binned stockpiles and blending
 
@@ -34,19 +35,24 @@ inequality:
 </figure>
 
 ??? math "The binned stockpile value bound and blending constraint"
-    For stockpile bin $b$ with grade interval $[g_b^{\min}, g_b^{\max}]$, replacing each bin's
-    reclaim grade by its conservative lower endpoint yields a linear program with value
-    $V_{\text{bin}}$. Re-evaluating the resulting flows at the true mixed stockpile grades gives
-    $V_{\text{true}}$, and the grade width across bins certifies an exact upper bound
-    $\Delta V$:
+    For stockpile bin $b$ with grade interval $[g_b^{\min}, g_b^{\max}]$ and contaminant
+    interval $[a_b^{\min}, a_b^{\max}]$, replacing each bin's reclaim grade by its conservative
+    endpoint ($g_b^{\min}$ where higher grade helps, such as payable metal and grade floors;
+    $a_b^{\max}$ where higher grade hurts, such as contaminant caps) yields a linear program
+    with value $V_{\text{bin}}$ that stays feasible under perfect mixing. Re-evaluating the
+    resulting flows at the true mixed stockpile grades gives $V_{\text{true}}$, and the grade
+    width across bins certifies an exact upper bound $\Delta V$:
 
     $$V_{\text{bin}} \;\le\; V_{\text{true}} \;\le\; V_{\text{bin}} + \Delta V.$$
 
     Running `run_mixing_pass=True` then performs successive LP updates at the mixed grades to
-    recover additional value $V_{\text{mix}}$. At the mill gate, a contaminant cap
-    $\bar{a}_t \le a_{\max}$ linearizes directly as
+    recover additional value $V_{\text{mix}}$, bounded by both the fixed-period upper-edge
+    relaxation $V_{\text{mix}}^{\text{upper}}$ and the global mass-conserving
+    `lp_upper_bound` ($V_{\text{bin}} \le V_{\text{true}} \le V_{\text{mix}} \le \text{lp\_upper\_bound}$).
+    At the mill gate, a conservative contaminant cap $\bar{a}_t \le a_{\max}$ linearizes using
+    the bin upper endpoint $a_b^{\max}$ as
 
-    $$\sum_i a_i\, f_{i,\text{mill},t} + \sum_b \bar{a}_b\, r_{b,\text{mill},t}
+    $$\sum_i a_i\, f_{i,\text{mill},t} + \sum_b a_b^{\max}\, r_{b,\text{mill},t}
     \;\le\; a_{\max}\!\left(\sum_i f_{i,\text{mill},t} + \sum_b r_{b,\text{mill},t}\right).$$
 
 ## Cut-offs, stockpiles, and an arsenic cap in practice
@@ -94,6 +100,10 @@ assert res.verify_balance() <= 1e-9
     rounding can fail to find a feasible blend because the LP fractionally mixes a deep
     high-grade block with top blocks. Switch to `restricted_milp="time_window"` so branch and
     bound chooses extraction and destinations jointly ([Example 13](../examples/13-restricted-milp/README.md)).
+    Also keep two modelling conventions in mind: closing stockpile inventory at the end of the
+    horizon carries zero salvage value (which can distort late-period stockpiling if the horizon
+    stops early), and stockpiled tonnes pay the mining cost of the stockpile's first reclaim
+    destination when mined.
 
 !!! check "Check before you move on"
     1. Why does an optimal cut-off grade usually start high and fall toward breakeven near closure?

@@ -46,13 +46,13 @@ five clusters
     time_window: value 130,595 $, LP bound 140,496 $
                  year 1: mines A B D, mills 2,400 t at 3.0% S
                  year 2: mines C E, mills 2,000 t at 4.0% S
-60 panels of 8.1 kt, LP bound 2,266 k$
+60 panels of 8.1 kt, LP bound 2,300 k$
    periods from  value k$  gap %  panels mined  MILP
-     thresholds     1,643   27.5            56
-       one_dest     1,908   15.8            54  optimal
-     waste_dest     2,129    6.0            56  optimal
- stockpile_dest     2,129    6.0            56  optimal
-    time_window     2,129    6.0            56  optimal
+     thresholds     1,732   24.7            56
+       one_dest     1,908   17.1            54  optimal
+     waste_dest     2,129    7.4            56  optimal
+ stockpile_dest     2,129    7.4            56  optimal
+    time_window     2,129    7.4            56  optimal
   phase benches    NPV k$  LP bound k$  gap %  method
           plain     2,109        2,448   13.9  exact
         probing     2,109        2,195    3.9  exact
@@ -67,10 +67,10 @@ year 1 and mills 400 t of D with the two clusters, which makes 3.0% sulphur. The
 `python/tests/test_l22_restricted_milp.py` routes every assignment of the five clusters to
 periods and finds no better plan.
 
-On the bench model every MILP ends `optimal` and beats the thresholds, which leave 24.2%
-between the plan and the LP bound. `"one_dest"` leaves 15.8%: it holds each panel to the
+On the bench model every MILP ends `optimal` and beats the thresholds, which leave 24.7%
+between the plan and the LP bound. `"one_dest"` leaves 17.1%: it holds each panel to the
 split the LP gave it, and the LP splits panels that an integer schedule mines whole. The
-three models with a free sink reach 6.0%. The routing LP of a MILP's periods joins the
+three models with a free sink reach 7.4%. The routing LP of a MILP's periods joins the
 thresholds as one more candidate, so the value with `restricted_milp` does not fall below
 the value without it.
 

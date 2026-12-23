@@ -195,23 +195,38 @@ def test_lane_limiting_balancing_cutoffs_and_decay() -> None:
         else 0.0
         for g in cands
     ]
-    want_gmh = next(
-        cands[i]
-        for i in reversed(range(len(cands)))
-        if ore_frac[i] <= cfg.milling_capacity_tpy / cfg.mining_capacity_tpy
-    )
-    want_ghk = next(
-        (
+    want_gmh = (
+        0.0
+        if all(f <= cfg.milling_capacity_tpy / cfg.mining_capacity_tpy for f in ore_frac)
+        else next(
             cands[i]
-            for i in reversed(range(1, len(cands)))
-            if rec_per_ore[i] * cfg.milling_capacity_tpy >= cfg.refining_capacity_py
-        ),
-        np.inf,
+            for i in reversed(range(len(cands)))
+            if ore_frac[i] <= cfg.milling_capacity_tpy / cfg.mining_capacity_tpy
+        )
     )
-    want_gmk = next(
-        cands[i]
-        for i in reversed(range(len(cands)))
-        if rec_per_rock[i] <= cfg.refining_capacity_py / cfg.mining_capacity_tpy
+    want_ghk = (
+        0.0
+        if all(
+            rec_per_ore[i] * cfg.milling_capacity_tpy >= cfg.refining_capacity_py
+            for i in range(1, len(cands))
+        )
+        else next(
+            (
+                cands[i]
+                for i in reversed(range(1, len(cands)))
+                if rec_per_ore[i] * cfg.milling_capacity_tpy >= cfg.refining_capacity_py
+            ),
+            np.inf,
+        )
+    )
+    want_gmk = (
+        0.0
+        if all(r <= cfg.refining_capacity_py / cfg.mining_capacity_tpy for r in rec_per_rock)
+        else next(
+            cands[i]
+            for i in reversed(range(len(cands)))
+            if rec_per_rock[i] <= cfg.refining_capacity_py / cfg.mining_capacity_tpy
+        )
     )
     np.testing.assert_allclose(res.gmh, want_gmh, rtol=1e-12)
     np.testing.assert_allclose(res.ghk, want_ghk, rtol=1e-12)

@@ -496,7 +496,7 @@ def test_bugfix_e09e4a3_m2_m4_cure_lag_and_nonuniform_rates() -> None:
                 assert res_m2.finish_period[pred] >= 0
                 assert int(res_m2.start_period[succ]) >= int(res_m2.finish_period[pred]) + 1 + int(lag)
 
-        # Check M4 strategic cure-lag conversion and finish-to-start separation too.
+        # Check M4 strategic cure-lag separation using cumulative elapsed time across period_years.
         levels = ms.LevelOpeningSpec([0, 100], capital_cost=[5e3, 5e3], access_metres=[50.0, 50.0])
         res_m4 = ms.schedule_underground_strategic(
             horizon,
@@ -513,12 +513,15 @@ def test_bugfix_e09e4a3_m2_m4_cure_lag_and_nonuniform_rates() -> None:
             seed=3200 + trial,
         )
         assert res_m4.verify() <= 1e-9
-        np.testing.assert_array_equal(res_m4.stope_cure_lag_periods, expected_lag)
-        for (succ, pred), lag in zip(res_m4.stope_arcs, res_m4.arc_lag_periods, strict=True):
-            assert int(lag) == int(expected_lag[int(pred)])
+        tau = np.cumsum(py_arr)
+        for succ, pred in res_m4.stope_arcs:
             if res_m4.stope_period[succ] >= 0:
-                assert res_m4.fill_period[pred] >= 0
-                assert int(res_m4.stope_period[succ]) >= int(res_m4.fill_period[pred]) + 1 + int(lag)
+                ps = int(res_m4.stope_period[succ])
+                fp = int(res_m4.fill_period[pred])
+                assert fp >= 0 and ps >= fp + 1
+                if days[int(pred)] > 0.0:
+                    elapsed_years = float(tau[ps - 1] - tau[fp])
+                    assert elapsed_years >= float(days[int(pred)]) / 365.25 - 1e-9
 
     run_property("e09e4a3_m2_m4_cure_lag_and_rates", check, trials=30, seed=20261120)
 
@@ -1310,3 +1313,126 @@ def test_bugfix_a277019_mise_test_wheel_refreshes_cached_package() -> None:
     assert "--refresh-package" in run_cmd, "mise.toml test-wheel task must pass --refresh-package"
     assert "'--refresh-package', 'minescheduling'" in run_cmd or "--refresh-package minescheduling" in run_cmd
     assert run_cmd.index("--refresh-package") < run_cmd.index("--find-links")
+
+
+# ---------------------------------------------------------------------------------------------
+# 9. Literature audit regressions (Lane Eq. 6.26b, BZ overburden big-M, global stockpile bound,
+#    non-uniform horizon cumulative-time cure lag)
+# ---------------------------------------------------------------------------------------------
+
+
+def test_audit_p0_1_lane_refinery_bottleneck_hustrulid_eq_6_26b() -> None:
+    """P0-1: Lane mill-refinery pairwise rule follows Hustrulid Eq. (6.26b) and clamps
+    unconstrained balancing cut-offs to 0.0."""
+    stages = 8
+    grades_row = [0.25, 0.50, 0.90, 1.40, 2.00]
+    tonnes = np.full((stages, len(grades_row)), 20.0)
+    grades = np.tile(grades_row, (stages, 1))
+    for mill_cap in (float("inf"), 90.0, 120.0):
+        cfg = ms.LaneConfig(
+            price=10.0,
+            selling_cost=1.0,
+            milling_cost_per_t=2.0,
+            mining_cost_per_t=0.5,
+            fixed_cost_per_year=20.0,
+            recovery=1.0,
+            mining_capacity_tpy=100.0,
+            milling_capacity_tpy=mill_cap,
+            refining_capacity_py=30.0,
+            discount_rate=0.10,
+        )
+        res = ms.optimize_lane_cutoffs(tonnes, grades, cfg, num_reserve_steps=stages)
+        assert res.npv_lane_fixed_point > res.npv_breakeven + 80.0
+        assert res.npv_lane_fixed_point <= res.npv_dp + 1e-9
+        assert res.cutoff_lane[0] > 0.55
+        assert res.ghk[0] == 0.0
+
+
+def test_audit_p0_2_bz_hard_lower_limit_under_heavy_overburden() -> None:
+    """P0-2: Core BZ hard lower-limit big-M accounts for zero-consumption overburden blocks."""
+    dests = [
+        ms.DestinationRule(
+            "mill",
+            "mill",
+            metal_attribute="cu",
+            recovery=1.0,
+            net_price=10.0,
+            processing_cost_per_t=0.0,
+            mining_cost_per_t=2.0,
+        ),
+        ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+    ]
+    # Block 0: 100,000 t waste (-200,000, q_mill = 0). Block 1: 10 t ore (+20, q_mill = 10).
+    res = ms.schedule_openpit_dbs(
+        np.array([[1, 0]], dtype=np.int64),
+        ms.Horizon([1.0], discount_rate=0.10),
+        dests,
+        [ms.CapacityLimit("mill", "destination_tonnes:mill", upper=[10.0], lower=[10.0])],
+        coords=np.array([[0.0, 0.0, 10.0], [0.0, 0.0, 0.0]]),
+        tonnes=np.array([100_000.0, 10.0]),
+        attributes={"cu": np.array([0.0, 0.40])},
+    )
+    want = (-200_000.0 + 20.0) / 1.1
+    np.testing.assert_allclose(res.lp_fractions, [[1.0], [1.0]], atol=1e-9)
+    assert res.lp_upper_bound == pytest.approx(want, rel=1e-9)
+    assert res.master_lower_bound == pytest.approx(want, rel=1e-9)
+    assert res.npv == pytest.approx(want, rel=1e-9)
+
+
+def test_audit_p1_1_stockpile_lp_upper_bound_bounds_true_and_mixed_values() -> None:
+    """P1-1: StockpileSchedule.lp_upper_bound uses optimistic bin edges when stockpiles exist,
+    so v_bin <= v_true_of_binned_plan <= v_mix <= v_mix_upper_bound <= lp_upper_bound."""
+    dests = [
+        ms.DestinationRule(
+            "mill",
+            "mill",
+            metal_attribute="cu",
+            recovery=0.88,
+            net_price=60.0,
+            processing_cost_per_t=12.0,
+            mining_cost_per_t=2.0,
+        ),
+        ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+    ]
+    res = ms.schedule_openpit_stockpiles_blending(
+        np.array([[0, 1]], dtype=np.int64),
+        ms.Horizon([1.0, 1.0], discount_rate=0.10),
+        dests,
+        [ms.StockpileSpec("lg", "cu", num_bins=1, min_grade=0.4, reclaim_cost_per_t=0.6)],
+        [
+            ms.CapacityLimit("mining", "total_tonnes", upper=[2000.0, 0.0]),
+            ms.CapacityLimit("milling", "destination_tonnes:mill", upper=[1000.0, 1000.0]),
+        ],
+        coords=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 10.0]]),
+        tonnes=np.array([1000.0, 1000.0, 1000.0]),
+        attributes={"cu": np.array([2.0, 1.5, 0.45])},
+        run_mixing_pass=True,
+    )
+    assert res.v_mix is not None
+    tol = 1e-7 * max(1.0, abs(res.lp_upper_bound))
+    assert res.v_bin <= res.v_true_of_binned_plan + tol
+    assert res.v_true_of_binned_plan <= res.v_mix + tol
+    assert res.v_mix <= res.v_mix_upper_bound + tol
+    assert res.v_true_of_binned_plan <= res.lp_upper_bound + tol
+    assert res.v_mix <= res.lp_upper_bound + tol
+
+
+def test_audit_p1_3_strategic_nonuniform_horizon_cure_lag_days() -> None:
+    """P1-3: stope_cure_lag_days uses cumulative Horizon.period_years instead of min(period_years)."""
+    horizon = ms.Horizon([0.1, 0.5, 1.0, 1.0, 1.0], discount_rate=0.10)
+    levels = ms.LevelOpeningSpec([0], capital_cost=[1e5], access_metres=[200.0])
+    res = ms.schedule_underground_strategic(
+        horizon,
+        levels,
+        _mill_waste(attr="au", net_price=40.0, processing_cost=10.0, mining_cost=2.0),
+        ms.UndergroundCapacity(),
+        stope_level=[0, 0],
+        stope_tonnes=[10_000.0, 10_000.0],
+        stope_attributes={"au": np.array([5.0, 4.0])},
+        stope_backfill_m3=[3000.0, 3000.0],
+        stope_cure_lag_days=[60.0, 60.0],
+        shared_stope_faces=[[0, 1]],
+    )
+    assert res.stope_period.tolist() == [0, 3]
+    assert res.fill_period.tolist() == [1, 4]
+    assert res.verify() <= 1e-9

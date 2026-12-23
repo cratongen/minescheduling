@@ -263,7 +263,9 @@ study; the tests reproduce the exact toy of the mining-kb check
 [08-transition-depth](../examples/08-transition-depth/README.md) runs the study on a seeded vein
 section.
 
-The open pit must end before the underground starts, as in the source. The KB check forbids
+The open pit must end before the underground starts, as in the source (simultaneous OP+UG
+overlap is not modelled). `transition_capital` is subtracted directly as a present value
+(pre-discounted by the caller, not discounted again by `horizon` at `u_z`). The KB check forbids
 adjacent stopes in one period and caps backfill exposure; here you declare a stope sequence with
 `stope_precedence_arcs` and lags that implies those rules, as the blueprint prescribes.
 
@@ -305,8 +307,7 @@ streams realizations for half of the SMUs of a small pit.
 ## Limits
 
 - The LP fractions see the stockpiles, but rounding, branch and bound, and the move search
-  score schedules without them, so the periods can miss a better use of the stockpiles. Lagged
-  underground precedence is not part of this scheduler; units follow plain precedence arcs.
+  score schedules without them, so the periods can miss a better use of the stockpiles.
 - Above the exact threshold, the move search can stop below the optimum. On the first
   schedule of example 05 with the exact path forced, branch and bound found 609506 against
   600237 for the move search, 1.5% higher. Check `gap_rel`.

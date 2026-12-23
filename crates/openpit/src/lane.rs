@@ -214,16 +214,20 @@ impl Step {
         }
 
         // Precompute invariant balancing cutoffs via O(log C) binary search.
-        let hm = cfg.milling_capacity_tpy / cfg.mining_capacity_tpy;
-        let km = cfg.refining_capacity_py / cfg.mining_capacity_tpy;
-        let pp_mh = ore.partition_point(|&o| o / rock <= hm);
-        let gmh = if pp_mh > 0 {
+        // Out-of-range below all parcels (even milling all rock cannot saturate the
+        // tighter stage) clamps to 0.0; out-of-range above all parcels is +inf.
+        let pp_mh = ore.partition_point(|&o| o * inv_h <= base_tau);
+        let gmh = if pp_mh == len {
+            0.0
+        } else if pp_mh > 0 {
             threshold[pp_mh - 1]
         } else {
             f64::INFINITY
         };
-        let pp_mk = metal.partition_point(|&m| rec * m / rock <= km);
-        let gmk = if pp_mk > 0 {
+        let pp_mk = metal.partition_point(|&m| rec * m * inv_k <= base_tau);
+        let gmk = if pp_mk == len {
+            0.0
+        } else if pp_mk > 0 {
             threshold[pp_mk - 1]
         } else {
             f64::INFINITY
@@ -231,13 +235,15 @@ impl Step {
         let (mut lo, mut hi) = (1usize, len);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if rec * metal[mid] / ore[mid] * cfg.milling_capacity_tpy >= cfg.refining_capacity_py {
+            if rec * metal[mid] * inv_k >= ore[mid] * inv_h {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        let ghk = if lo > 1 {
+        let ghk = if lo == len {
+            0.0
+        } else if lo > 1 {
             threshold[lo - 1]
         } else {
             f64::INFINITY
@@ -376,8 +382,17 @@ fn lane_cutoffs(cfg: &LaneConfig, step: &Step, value: f64) -> ([f64; 6], f64) {
         f64::INFINITY
     };
     let (gmh, ghk, gmk) = (step.gmh, step.ghk, step.gmk);
+    // Hustrulid, Kuchta & Martin (3rd ed., Vol. 1, Eq. 6.26a-c):
+    // tau_h/tau_m and tau_k/tau_m decrease in g, so G_mh and G_mk clamp to [gm, gh] / [gm, gk].
+    // tau_k/tau_h increases in g, so G_hk = gk when ghk <= gk, gh when ghk >= gh, else ghk.
     let g_mh = median3(gm, gh, gmh);
-    let g_hk = median3(gh, gk, ghk);
+    let g_hk = if ghk <= gk {
+        gk
+    } else if ghk >= gh {
+        gh
+    } else {
+        ghk
+    };
     let g_mk = median3(gm, gk, gmk);
     ([gm, gh, gk, gmh, ghk, gmk], median3(g_mh, g_hk, g_mk))
 }
@@ -403,8 +418,7 @@ pub struct LaneCutoffSchedule {
     pub start_year_dp: Vec<f64>,
     #[serde(with = "crate::nonfinite")]
     pub remaining_npv_dp: Vec<f64>,
-    /// Lane's cut-off `median(G_mh, G_hk, G_mk)` at the fixed point, where each `G` is the
-    /// median of a balancing cut-off and its two limiting cut-offs.
+    /// Lane's cut-off `median(G_mh, G_hk, G_mk)` at the fixed point, using Hustrulid Eq. 6.26a-c.
     #[serde(with = "crate::nonfinite")]
     pub cutoff_lane: Vec<f64>,
     #[serde(with = "crate::nonfinite")]
@@ -857,5 +871,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn refinery_bottleneck_follows_hustrulid_eq_6_26b() {
+        // 8 stages x 5 parcels of 20 t at grades [0.25, 0.50, 0.90, 1.40, 2.00].
+        let stages = 8;
+        let grades_one = [0.25, 0.50, 0.90, 1.40, 2.00];
+        let tonnes: Vec<f64> = vec![20.0; stages * grades_one.len()];
+        let grades: Vec<f64> = (0..stages).flat_map(|_| grades_one).collect();
+        for mill_cap in [f64::INFINITY, 90.0, 120.0] {
+            let c = LaneConfig {
+                price: 10.0,
+                selling_cost: 1.0,
+                milling_cost_per_t: 2.0,
+                mining_cost_per_t: 0.5,
+                fixed_cost_per_year: 20.0,
+                recovery: 1.0,
+                mining_capacity_tpy: 100.0,
+                milling_capacity_tpy: mill_cap,
+                refining_capacity_py: 30.0,
+                discount_rate: 0.10,
+            };
+            let res =
+                optimize_lane_cutoffs(&tonnes, &grades, grades_one.len(), &c, stages).unwrap();
+            assert!(
+                res.npv_lane_fixed_point > res.npv_breakeven + 80.0,
+                "mill_cap={mill_cap}: lane={} breakeven={}",
+                res.npv_lane_fixed_point,
+                res.npv_breakeven
+            );
+            assert!(
+                res.npv_lane_fixed_point <= res.npv_dp + 1e-9,
+                "mill_cap={mill_cap}: lane={} dp={}",
+                res.npv_lane_fixed_point,
+                res.npv_dp
+            );
+            assert!(
+                res.cutoff_lane[0] > 0.55,
+                "mill_cap={mill_cap}: expected refinery-driven cutoff_lane[0] > 0.55, got {}",
+                res.cutoff_lane[0]
+            );
+            assert_eq!(
+                res.limiting[4][0], 0.0,
+                "mill_cap={mill_cap}: ghk should clamp to 0.0"
+            );
+        }
+
+        // Both mill and refinery unconstrained: no NaN, cut-off collapses to breakeven gm.
+        let both_inf = LaneConfig {
+            milling_capacity_tpy: f64::INFINITY,
+            refining_capacity_py: f64::INFINITY,
+            ..cfg()
+        };
+        let res_inf =
+            optimize_lane_cutoffs(&tonnes, &grades, grades_one.len(), &both_inf, stages).unwrap();
+        assert!(res_inf.cutoff_lane.iter().all(|v| v.is_finite()));
+        assert!((res_inf.cutoff_lane[0] - res_inf.limiting[0][0]).abs() <= 1e-12);
     }
 }

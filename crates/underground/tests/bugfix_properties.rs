@@ -518,6 +518,7 @@ fn prop_strategic_deep_levels_open_over_multiple_periods() {
                 backfill_cost_per_m3: vec![10.0; m],
                 drive_metres: vec![rng.range_f64(30.0, 55.0); m],
                 cure_lag_periods: (0..m).map(|_| rng.range_usize(0, 3) as u16).collect(),
+                cure_lag_days: None,
                 tonnes,
             };
 
@@ -668,6 +669,7 @@ fn prop_strategic_decomposition_lp_matches_full_lp() {
                 backfill_cost_per_m3: vec![6.0; m],
                 drive_metres: vec![45.0; m],
                 cure_lag_periods: (0..m).map(|_| rng.range_usize(0, 2) as u16).collect(),
+                cure_lag_days: None,
                 tonnes: tonnes.clone(),
             };
 

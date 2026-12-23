@@ -17,13 +17,13 @@ mise exec -- uv run --no-sync python examples/03-stockpiles-blending/stockpiles_
 ## Output
 
 ```text
-LaneCutoffSchedule(200 steps, npv_dp=4377.35, npv_lane_fixed_point=4375.61, npv_breakeven=4166.88)
+LaneCutoffSchedule(200 steps, npv_dp=4377.35, npv_lane_fixed_point=4374.74, npv_breakeven=4166.88)
 DP cut-off, first 5 steps: [1.428 1.428 1.428 1.428 1.428]
-Lane cut-off, first 5 steps: [0.895 0.893 0.891 0.889 0.888]
+Lane cut-off, first 5 steps: [0.964 0.96  0.957 0.953 0.95 ]
 mine life 20.31 years over 200 open steps
 DP edges [0.111 0.59  1.219 2.524 6.476] proxy 33,816 vs quantile 80,478
 StockpileScheduleResult(70 blocks over 5 periods, v_bin=630246, v_true_of_binned_plan=631614, method='lp_toposort')
-V_bin 630,246 <= V_true 631,614 <= V_bin + dV 665,156; V_mix 640,322 <= 774,003; LP bound 766,061
+V_bin 630,246 <= V_true 631,614 <= V_bin + dV 665,156; V_mix 640,322 <= 774,003; LP bound 778,785
                       period: ['P1' 'P2' 'P3' 'P4' 'P5']
                 mined_tonnes: [29700. 29700. 24300. 29700. 29700.]
           mill_direct_tonnes: [ 3297.31 12000.   12000.    5400.   10800.  ]

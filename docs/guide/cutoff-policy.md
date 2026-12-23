@@ -25,8 +25,17 @@ it exact over all cut-off policies on the steps. A value of 0 closes the mine.
 
 You also get Lane's limiting cut-offs under the DP value, `gm = c / (y s)`,
 `gh = (c + T / H) / (y s)`, and `gk = c / (y (s - T / K))` with
-`T = F + d V`, and the three balancing cut-offs. Lane's cut-off is the median
-of the three balancing cut-offs, each clamped between its two limits. Lane's
+`T = F + d V`, and the three balancing cut-offs `gmh`, `ghk`, and `gmk` (clamped
+to `0.0` when even milling all rock cannot saturate the tighter stage, and `+inf`
+when even the richest parcel overflows it). Following Hustrulid, Kuchta and Martin
+(3rd ed., Vol. 1, Eq. 6.26a-c), Lane's pairwise cut-offs are
+`G_mh = median(gm, gh, gmh)`, `G_mk = median(gm, gk, gmk)`, and
+`G_hk = gk` if `ghk <= gk`, `gh` if `ghk >= gh`, and `ghk` otherwise (because
+refinery-to-mill duration rises with cut-off grade rather than falling), and
+Lane's optimum is `median(G_mh, G_hk, G_mk)`. Note that Lane's limiting formulas
+use the discrete opportunity-cost term `T = F + d V`, whereas the exact backward
+DP discounts step duration continuously by `(1 + d)^(-tau)`, which can leave a
+small gap between Lane's fixed point and the DP at high discount rates. Lane's
 fixed point starts from the breakeven policy (`gm` in every step) and
 alternates cut-offs and policy values until the milled sets repeat. The result
 reports `npv_breakeven`, `npv_lane_one_pass`, `npv_lane_fixed_point`, and
@@ -63,7 +72,7 @@ print(f"mine life {lane.mine_life_years_dp:.2f} years")
 ```text
 LaneCutoffSchedule(30 steps, npv_dp=2257.33, npv_lane_fixed_point=2257.33, npv_breakeven=2231.72)
 DP cut-off, first 3 steps: [1.524 1.524 1.524]
-Lane cut-off, first 3 steps: [0.832 0.829 0.825]
+Lane cut-off, first 3 steps: [0.859 0.853 0.848]
 mine life 5.59 years
 ```
 

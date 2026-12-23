@@ -1,4 +1,4 @@
-//! Bienstock-Zuckerberg decomposition of the LP relaxation of the cumulative PCPSP.
+//! Bienstock-Zuckerberg decomposition of the LP relaxation of the cumulative CPIT.
 //!
 //! The LP is `max sum c_{i,t} y_{i,t}` over the time-expanded closure polytope
 //! (`y_{i,t} <= y_{j,t}` on precedence arcs, `y_{i,t-1} <= y_{i,t}`, `0 <= y <= 1`) with the
@@ -527,6 +527,7 @@ struct Master {
     scc_pairs: Vec<(u32, u32)>,
     basis: Option<Basis>,
     objective: f64,
+    feasible: bool,
     mu: Vec<f64>,
     nu: Vec<f64>,
     /// Probe readings: seconds of the pair scan, of the rest of the build and of the simplex,
@@ -771,12 +772,23 @@ fn side_rows(p: &Problem) -> Rows {
     let mut lower = Vec::new();
     let mut up_idx = vec![usize::MAX; nr * tt];
     let mut low_idx = vec![usize::MAX; nr * tt];
+    let total_neg_value: f64 = (0..p.n())
+        .filter(|&i| p.earliest[i] < tt && p.value[i] < 0.0)
+        .map(|i| -p.value[i])
+        .sum();
+    let max_df = (0..tt)
+        .map(|t| p.df(t as i32).abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
     for (r, row) in p.rows.iter().enumerate() {
-        // Phase-I weight: far above the value any unit of consumption can buy.
+        // Phase-I weight: far above the value any unit of consumption can buy, including
+        // zero-consumption overburden predecessors needed to unlock positive-q units.
         let mut ratio: f64 = 1.0;
+        let mut min_pos_q = f64::INFINITY;
         for i in 0..p.n() {
             if p.earliest[i] < tt && row.q[i] > 0.0 {
                 ratio = ratio.max(p.value[i].abs() / row.q[i]);
+                min_pos_q = min_pos_q.min(row.q[i]);
             }
         }
         for t in 0..tt {
@@ -786,11 +798,15 @@ fn side_rows(p: &Problem) -> Rows {
             }
             if row.lower[t] > 0.0 {
                 low_idx[r * tt + t] = lower.len();
+                let denom = row.lower[t]
+                    .min(min_pos_q.max(row.lower[t] * 1e-2))
+                    .max(1e-9);
+                let overburden_ratio = max_df * total_neg_value / denom;
                 lower.push(LowerRow {
                     r,
                     t,
                     bound: row.lower[t],
-                    penalty: 1e3 * ratio,
+                    penalty: 1e3 * ratio.max(overburden_ratio),
                 });
             }
         }
@@ -1007,6 +1023,11 @@ fn solve_master(
         nu[low.r * tt + low.t] = sol.row_duals[np + nup + s].max(0.0);
     }
     let penalty_const: f64 = rows.lower.iter().map(|l| l.penalty * l.bound).sum();
+    let feasible = rows
+        .lower
+        .iter()
+        .enumerate()
+        .all(|(s, low)| sol.x[nscc + s] >= low.bound - 1e-7 * low.bound.max(1.0));
     let alpha: Vec<f64> = scc
         .iter()
         .map(|&s| sol.x[s as usize].clamp(0.0, 1.0))
@@ -1018,6 +1039,7 @@ fn solve_master(
         scc_pairs,
         basis: sol.basis,
         objective: sol.objective - penalty_const,
+        feasible,
         mu,
         nu,
         timing,
@@ -1266,6 +1288,7 @@ pub fn solve_bz_contracted(
     let mut nu_s = vec![0.0; nr * tt];
     let mut dual_diff = vec![0.0; nr * tt];
     let mut lb = f64::NEG_INFINITY;
+    let mut last_feasible;
     let last_alpha: Vec<f64>;
     let mut iterations = 0;
     let mut w = vec![0.0; nv];
@@ -1274,7 +1297,8 @@ pub fn solve_bz_contracted(
     let mut merged_at = f64::NEG_INFINITY;
     let timed = probe::enabled();
 
-    let price_with = |mu: &[f64],
+    let price_with = |rows: &Rows,
+                      mu: &[f64],
                       nu: &[f64],
                       dual_diff: &mut [f64],
                       w: &mut [f64],
@@ -1327,6 +1351,7 @@ pub fn solve_bz_contracted(
                 scc_pairs: Vec::new(),
                 basis: None,
                 objective: 0.0,
+                feasible: rows.lower.is_empty(),
                 mu: vec![0.0; nr * tt],
                 nu: vec![0.0; nr * tt],
                 timing: [0.0; 9],
@@ -1342,6 +1367,7 @@ pub fn solve_bz_contracted(
             master.objective
         );
         lb = master.objective;
+        last_feasible = master.feasible;
 
         // In-out / center dual stabilization (lambda = 0.5) once a dual center exists.
         let used_stabilized = has_center && nv > 0;
@@ -1351,6 +1377,7 @@ pub fn solve_bz_contracted(
                 nu_s[k] = 0.5 * (master.nu[k] + best_nu[k]);
             }
             let res = price_with(
+                &rows,
                 &mu_s,
                 &nu_s,
                 &mut dual_diff,
@@ -1366,6 +1393,7 @@ pub fn solve_bz_contracted(
             res
         } else {
             let res = price_with(
+                &rows,
                 &master.mu,
                 &master.nu,
                 &mut dual_diff,
@@ -1390,6 +1418,7 @@ pub fn solve_bz_contracted(
         // duals) to certify exact LP optimality or discover a cutting closure.
         if !converged && !splits && used_stabilized {
             let (mask0, bound0, _, _, _) = price_with(
+                &rows,
                 &master.mu,
                 &master.nu,
                 &mut dual_diff,
@@ -1455,18 +1484,20 @@ pub fn solve_bz_contracted(
             break;
         }
         let clock = timed.then(Instant::now);
-        consolidate_scc(
-            &mut cell,
-            &mut cell_t,
-            &master.alpha,
-            &master.scc,
-            master.nscc,
-            &master.scc_pairs,
-            master.basis.as_ref(),
-            settings.consolidate_above,
-            lb,
-            &mut merged_at,
-        );
+        if master.feasible {
+            consolidate_scc(
+                &mut cell,
+                &mut cell_t,
+                &master.alpha,
+                &master.scc,
+                master.nscc,
+                &master.scc_pairs,
+                master.basis.as_ref(),
+                settings.consolidate_above,
+                lb,
+                &mut merged_at,
+            );
+        }
         let did_split = split_cells(&mut cell, &mut cell_t, &mask);
         debug_assert!(did_split);
         if !did_split {
@@ -1482,10 +1513,51 @@ pub fn solve_bz_contracted(
     }
     Ok(BzResult {
         y_lp,
-        lp_upper_bound: ub.max(lb),
-        master_lower_bound: lb,
+        lp_upper_bound: if last_feasible { ub.max(lb) } else { ub },
+        master_lower_bound: if last_feasible { lb } else { f64::NEG_INFINITY },
         dual_multipliers: best_mu,
         iterations,
         cells: cell_t.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::SideRow;
+
+    #[test]
+    fn hard_lower_limit_under_heavy_zero_q_overburden_matches_true_lp() {
+        // Block 0: heavy waste overburden (-200k, q_mill = 0).
+        // Block 1: small ore (+20, q_mill = 10) requiring block 0 via arc (1, 0).
+        // Hard mill lower = upper = 10 in period 0 (d = 0.10 -> df = 1 / 1.1).
+        let graph = PrecedenceGraph::from_arcs(2, vec![(1, 0)]).unwrap();
+        let value = vec![-200_000.0, 20.0];
+        let df = vec![1.0 / 1.1];
+        let rows = vec![SideRow {
+            name: "mill".into(),
+            q: vec![0.0, 10.0],
+            upper: vec![10.0],
+            lower: vec![10.0],
+        }];
+        let p = Problem::new(graph, value, df, rows, vec![0, 0], vec![0, 1]).unwrap();
+        let te = TimeExpandedGraph::build(&p).unwrap();
+        let res = solve_bz(&p, &te, &BzSettings::default()).unwrap();
+        let want = (-200_000.0 + 20.0) / 1.1; // -181_800.0
+        assert!(
+            (res.y_lp[0] - 1.0).abs() <= 1e-9 && (res.y_lp[1] - 1.0).abs() <= 1e-9,
+            "expected y_lp = [1, 1], got {:?}",
+            res.y_lp
+        );
+        assert!(
+            (res.lp_upper_bound - want).abs() <= 1e-6,
+            "lp_upper_bound {} != {want}",
+            res.lp_upper_bound
+        );
+        assert!(
+            (res.master_lower_bound - want).abs() <= 1e-6,
+            "master_lower_bound {} != {want}",
+            res.master_lower_bound
+        );
+    }
 }

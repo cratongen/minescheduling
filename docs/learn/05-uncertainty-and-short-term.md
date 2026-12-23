@@ -20,9 +20,9 @@ decisions into two stages:
 - **Stage 2 (recourse):** in each realization $s$, route mined blocks to destinations (or
   stockpiles) and measure shortfalls or surpluses against `TargetDeviationRow` targets.
 
-Adding `PeriodCvarConfig(alpha, weight)` appends the mean cash flow of the worst $\alpha$
-fraction of realizations in each period to the objective, pulling downside risk out of early
-cash flows.
+Adding `PeriodCvarConfig(alpha, weight)` forms a convex combination of expected value and the
+mean cash flow of the worst $\alpha$ fraction of realizations in each period (with risk weight
+$w \in [0, 1)$), pulling downside risk out of early cash flows.
 
 <figure class="bt-figure">
 --8<-- "svg/l05-two-stage-shortterm.svg"
@@ -32,9 +32,10 @@ cash flows.
 ??? math "Two-stage objective, VSS, and EVPI"
     Let $p_s$ be the probability of realization $s$, $V_s(x, r_s)$ the discounted net cash flow
     less target deviation penalties in realization $s$, and $\text{CVaR}_{\alpha,t}$ the
-    lower-tail conditional value-at-risk of period $t$ cash flow. The scheduler maximizes
+    lower-tail conditional value-at-risk of period $t$ cash flow. For risk weight $w \in [0, 1)$,
+    the scheduler maximizes the coherent mean-CVaR convex combination
 
-    $$\sum_{s=1}^S p_s\, V_s(x, r_s) + w \sum_{t=0}^{T-1} \text{CVaR}_{\alpha,t}.$$
+    $$(1 - w)\sum_{s=1}^S p_s\, V_s(x, r_s) + w \sum_{t=0}^{T-1} \text{CVaR}_{\alpha,t}.$$
 
     Replaying a fixed extraction plan via `evaluate_fixed_schedule` yields two exact benchmarks:
 

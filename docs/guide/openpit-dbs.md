@@ -150,10 +150,10 @@ bound of 60 panels from 13.9% above the optimum to 2.7%.
 `t_bar_i = 1 + sum_t (1 - y_it)` of the LP schedule. It never decreases down a
 precedence arc. The function quantizes it to 0.01 periods, drops blocks above
 `T + 0.5`, and splits the sorted values into contiguous groups by an exact
-`O(K n^2)` dynamic program that minimizes the tonnage-weighted within-group
-variance, each group between `phase_tonnes_bounds` times the mean phase
-tonnage. Without `num_phases` it takes the most phases, up to `T`, that the
-bounds allow.
+`O(K n log n)` Monge divide-and-conquer dynamic program that minimizes the
+tonnage-weighted within-group variance, each group between `phase_tonnes_bounds`
+times the mean phase tonnage. Without `num_phases` it takes the most phases, up
+to `T`, that the bounds allow.
 
 Each phase then goes through a width rule bench by bench. A disc of diameter
 `min_pushback_width_m` must fit in the new ring, and a disc of diameter
@@ -289,8 +289,10 @@ the lower lift is full at the end of the period before; the MIP carries one bina
 lift and period for that rule. `full_by` sets construction deadlines such as a tailings wall.
 Stockpile blocks hold growth medium for rehandling to dump blocks and end the horizon empty.
 
-The haulage work of period $t$ is $W_t = \sum D\,x$ over its flows. The `objective` keyword
-picks one of four goals:
+The haulage work of period $t$ is $W_t = \sum D\,x$ over its flows (undiscounted across
+periods; callers who want loose cubic metres pre-multiply the bank-to-loose swell factor into
+`volume`, and callers who want discounted haulage can scale period distances by the discount
+factor). The `objective` keyword picks one of four goals:
 
 - `"work"` minimizes $\sum_t W_t$.
 - `"balance"` minimizes $\sum_t \lvert W_t - W_{t-1} \rvert$, the change of truck demand

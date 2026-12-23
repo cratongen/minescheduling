@@ -5,7 +5,7 @@
 *[primary-secondary colouring]: Assigning adjacent stopes alternating primary and secondary roles (2-colouring the face-adjacency graph) so secondary stopes are mined only after neighbouring primaries are backfilled and cured.
 *[backfill cure lag]: The mandatory waiting time after a stope is backfilled before an adjacent secondary or overlying stope can begin extraction, rounded up to whole scheduling periods.
 *[two-stage stochastic scheduling]: Picking one first-stage extraction sequence shared across all equally probable geological realizations while letting second-stage destination routing and deviations adapt to each realization.
-*[period CVaR]: Conditional Value-at-Risk of period discounted cash flow: the mean cash flow across the worst alpha fraction of realizations, added to the objective to penalize downside tail risk.
+*[period CVaR]: Conditional Value-at-Risk of period discounted cash flow: the mean cash flow across the worst alpha fraction of realizations, combined convexly with expected value as `(1 - w) E[.] + w sum_t CVaR_t` to penalize downside tail risk.
 *[value of the stochastic solution]: Expected objective gained by scheduling against an ensemble of realizations instead of scheduling on the mean-grade block model and replaying that plan on the realizations.
 *[EVPI]: Expected value of perfect information: wait-and-see average optimal value across single-realization schedules minus the two-stage stochastic optimum.
 *[transition depth]: The pit bottom elevation where an operation switches from open-pit mining to underground stoping beneath a crown pillar, balancing deeper haulage against decline capital.

@@ -37,9 +37,11 @@ are:
 
 `H_b` is the bucket's hours, `alpha` the resource's availability (1 for a resource the
 calendar does not list), `K_e` the units at work, and `R_e` the hourly rate. A limit
-measures `total_tonnes`, `destination_tonnes:<dest>`, `attribute:<attr>` (tonnes times
-the attribute), `dev_metres`, or `backfill_m3` (unit attributes of those names). Units
-outside every mask are optional and may go in any bucket.
+measures `total_tonnes`, `destination_tonnes:<dest>`, `attribute:<attr>` (the raw extensive
+per-unit value `attr[p]`, such as total truck hours per polygon, NOT multiplied by `tonnes`,
+unlike `TargetDeviationRow`'s `attribute:<attr>` in `schedule_stochastic`), `dev_metres`, or
+`backfill_m3` (unit attributes of those names). Units outside every mask are optional and may
+go in any bucket.
 
 With `allow_partial_polygons=True` (the default) units split across buckets and the
 in-house simplex solves the LP to optimality. With `False` each unit goes to one bucket

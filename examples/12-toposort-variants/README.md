@@ -28,7 +28,7 @@ mise exec -- uv run --no-sync python examples/12-toposort-variants/toposort_vari
 240 blocks, 102 of ore, mining 72.9 kt and mill 27.5 kt a period
 LP bound 1,702 k$
   periods from  value k$  gap %  blocks mined
-    thresholds     1,241   27.1           208
+    thresholds     1,165   31.5           210
      variant 1     1,044   38.7           132
      variant 2     1,073   37.0           133
      variant 3     1,194   29.9           188
@@ -50,8 +50,8 @@ block schedule with  0 variants: NPV 1,408 k$, LP bound 1,615 k$, gap 12.8%
 block schedule with 14 variants: NPV 1,430 k$, LP bound 1,615 k$, gap 11.4%
 ```
 
-The thresholds leave 26.5% between the plan and the LP bound. Variant 1, the regular
-TopoSort, leaves 41.5% and mines 130 blocks, because it starts no block before the period the
+The thresholds leave 31.5% between the plan and the LP bound. Variant 1, the regular
+TopoSort, leaves 38.7% and mines 132 blocks, because it starts no block before the period the
 LP expects it in. Variant 8 wins at 17.5%. It takes the first period
 in which the LP mines a block, breaks ties with the Ore First order, and stops a period once
 the mill is full. The portfolio returns that plan and names it: `toposort_variant` is the

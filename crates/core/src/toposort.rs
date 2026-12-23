@@ -11,11 +11,23 @@ use crate::problem::{CAP_TOL, Problem, UNMINED};
 use crate::search::RESTARTS;
 use crate::sequence::{Slab, TotalF64, rank_of};
 
-/// Projects cumulative fractions onto `[0, 1]`, makes them non-decreasing in time, zeroes them
-/// before each unit's earliest period, and enforces `y_{i,t} <= y_{j,t-offset}` on every arc. The LP
-/// solution already satisfies these up to solver tolerance; after the projection they hold
-/// exactly, so expected extraction times are monotone along every arc.
+/// Projects cumulative fractions onto `[0, 1]` (snapping solver noise within `1e-10` of
+/// `0` or `1`), makes them non-decreasing in time, zeroes them before each unit's earliest
+/// period, and enforces `y_{i,t} <= y_{j,t-offset}` on every arc. The LP solution already
+/// satisfies these up to solver tolerance; after the projection they hold exactly, so expected
+/// extraction times are monotone along every arc and deterministic across architectures.
 pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
+    const SNAP_TOL: f64 = 1e-8;
+    let snap = |v: f64| {
+        let c = v.clamp(0.0, 1.0);
+        if c <= SNAP_TOL {
+            0.0
+        } else if c >= 1.0 - SNAP_TOL {
+            1.0
+        } else {
+            c
+        }
+    };
     let (n, tt) = (p.n(), p.t());
     let earliest = &p.earliest;
     const CLEAN_CHUNK: usize = 4_096;
@@ -27,7 +39,7 @@ pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
             row[..zero_end].fill(0.0);
             let mut prev = 0.0_f64;
             for v in &mut row[zero_end..] {
-                let c = v.clamp(0.0, 1.0).max(prev);
+                let c = snap(*v).max(prev);
                 *v = c;
                 prev = c;
             }
@@ -43,7 +55,7 @@ pub fn clean_fractions(p: &Problem, y: &mut [f64]) {
                     row[..zero_end].fill(0.0);
                     let mut prev = 0.0_f64;
                     for v in &mut row[zero_end..] {
-                        let c = v.clamp(0.0, 1.0).max(prev);
+                        let c = snap(*v).max(prev);
                         *v = c;
                         prev = c;
                     }
@@ -122,12 +134,16 @@ pub fn expected_extraction_time(y: &[f64], num_periods: usize) -> Vec<f64> {
 }
 
 /// Units by descending `(t_bar, depth, id)`: dependents before the units they need.
+/// Quantizes `t_bar` to `1e-9` periods before comparing so floating-point noise from LP solves
+/// (such as FMA differences across x86_64 and arm64) breaks ties deterministically by `(depth, id)`.
 pub fn reverse_topological(p: &Problem, tbar: &[f64]) -> Vec<u32> {
+    const TBAR_QUANT: f64 = 1e7;
     let mut order: Vec<u32> = (0..p.n() as u32).collect();
     let cmp = |&a: &u32, &b: &u32| {
         let (a, b) = (a as usize, b as usize);
-        tbar[b]
-            .total_cmp(&tbar[a])
+        let qa = (tbar[a] * TBAR_QUANT).round();
+        let qb = (tbar[b] * TBAR_QUANT).round();
+        qb.total_cmp(&qa)
             .then(p.depth[b].cmp(&p.depth[a]))
             .then(b.cmp(&a))
     };
@@ -146,13 +162,14 @@ pub(crate) fn tbar_rank(p: &Problem, tbar: &[f64]) -> Vec<u32> {
     rank_of(&order)
 }
 
-/// Earliest period with `y_{i,t} >= beta`, or unmined.
+/// Earliest period with `y_{i,t} >= beta` (within `1e-10` tolerance), or unmined.
 pub fn threshold_round(p: &Problem, y: &[f64], beta: f64) -> Vec<i32> {
+    const THRESH_TOL: f64 = 1e-8;
     let tt = p.t();
     (0..p.n())
         .map(|i| {
             (0..tt)
-                .find(|&t| y[i * tt + t] >= beta)
+                .find(|&t| y[i * tt + t] + THRESH_TOL >= beta)
                 .map_or(UNMINED, |t| t as i32)
         })
         .collect()

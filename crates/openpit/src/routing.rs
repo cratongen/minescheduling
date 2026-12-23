@@ -107,6 +107,10 @@ pub struct Model {
 pub enum Edges {
     Conservative,
     Optimistic,
+    /// Exact attribute mass balance per bin with grade-envelope bounds `[bin.lower, bin.upper]`
+    /// on closing and reclaimed inventory. Globally relaxes every true mixing plan without
+    /// creating metal out of thin air.
+    MassConserving,
 }
 
 /// Which way a grade-dependent term leans.
@@ -492,10 +496,11 @@ pub fn build_lp(
     let nr = m.piles.len() * m.jmax * nd * tt;
     let mut r: Vec<Option<usize>> = vec![None; nr];
     let mut s_col: Vec<Option<usize>> = vec![None; sidx_len];
-    // Mixing pass only: reclaimed attribute mass f per (ridx, q) and closing attribute mass C
-    // per (sidx, q).
-    let mut f_col: Vec<Option<usize>> = vec![None; if mix.is_some() { nr * nq } else { 0 }];
-    let mut c_col: Vec<Option<usize>> = vec![None; if mix.is_some() { sidx_len * nq } else { 0 }];
+    let track_mass = mix.is_some() || edges == Edges::MassConserving;
+    // Tracked attribute mass (mixing pass or mass-conserving global LP bound): reclaimed
+    // attribute mass f per (ridx, q) and closing attribute mass C per (sidx, q).
+    let mut f_col: Vec<Option<usize>> = vec![None; if track_mass { nr * nq } else { 0 }];
+    let mut c_col: Vec<Option<usize>> = vec![None; if track_mass { sidx_len * nq } else { 0 }];
     for (k, pile) in m.piles.iter().enumerate() {
         for (j, bin) in pile.bins.iter().enumerate() {
             if bin.members.is_empty() {
@@ -505,9 +510,7 @@ pub fn build_lp(
                 for &d in &pile.reclaim {
                     let ri = m.ridx(k, j, d, t);
                     let mut value = m.reclaim_fixed(k, d);
-                    if mix.is_none()
-                        && let Some(q) = m.dest_metal[d]
-                    {
+                    if !track_mass && let Some(q) = m.dest_metal[d] {
                         value += m.payable(d) * m.edge(bin, q, Side::Low, edges);
                     }
                     let (mut lo, mut up) = (0.0, f64::INFINITY);
@@ -517,7 +520,7 @@ pub fn build_lp(
                         up = r0 + mx.trust;
                     }
                     r[ri] = Some(lp.add_col(m.df[t] * value, lo, up)?);
-                    if mix.is_some() {
+                    if track_mass {
                         for &q in &m.mix_attrs {
                             let obj = if m.dest_metal[d] == Some(q) {
                                 m.df[t] * m.payable(d)
@@ -530,7 +533,7 @@ pub fn build_lp(
                 }
                 let si = m.sidx(k, j, t);
                 s_col[si] = Some(lp.add_col(-m.df[t] * pile.holding, 0.0, f64::INFINITY)?);
-                if mix.is_some() {
+                if track_mass {
                     for &q in &m.mix_attrs {
                         c_col[si * nq + q] = Some(lp.add_col(0.0, 0.0, f64::INFINITY)?);
                     }
@@ -557,12 +560,13 @@ pub fn build_lp(
     let attr_terms =
         |k: usize, j: usize, d: usize, t: usize, q: usize, side: Side| -> (usize, f64) {
             let ri = m.ridx(k, j, d, t);
-            match mix {
-                Some(_) => (f_col[ri * nq + q].expect("tracked attribute"), 1.0),
-                None => (
+            if track_mass {
+                (f_col[ri * nq + q].expect("tracked attribute"), 1.0)
+            } else {
+                (
                     r[ri].expect("reclaim column"),
                     m.edge(&m.piles[k].bins[j], q, side, edges),
-                ),
+                )
             }
         };
     let fill_reclaim_into = |d: usize, t: usize, buf: &mut Vec<(usize, usize, usize)>| {
@@ -646,11 +650,12 @@ pub fn build_lp(
                         .map(|&d| (r[m.ridx(k, j, d, t)].unwrap(), 1.0)),
                 );
                 lp.add_row(0.0, 0.0, &row_buf)?;
-                if let Some(mx) = mix {
+                if track_mass {
                     for &q in &m.mix_attrs {
                         let attr_q = &m.attrs[q];
+                        let cc = c_col[si * nq + q].unwrap();
                         row_buf.clear();
-                        row_buf.push((c_col[si * nq + q].unwrap(), 1.0));
+                        row_buf.push((cc, 1.0));
                         if t > 0 {
                             row_buf.push((c_col[(si - 1) * nq + q].unwrap(), -1.0));
                         }
@@ -661,30 +666,53 @@ pub fn build_lp(
                                 .map(|&d| (f_col[m.ridx(k, j, d, t) * nq + q].unwrap(), 1.0)),
                         );
                         lp.add_row(0.0, 0.0, &row_buf)?;
-                        let (p0, g0) = (mx.pre_tonnes[si], mx.grade[si * nq + q]);
-                        for &d in &pile.reclaim {
-                            let ri = m.ridx(k, j, d, t);
-                            let (fc, rc) = (f_col[ri * nq + q].unwrap(), r[ri].unwrap());
-                            if p0 < EMPTY_TONNES {
-                                lp.add_row(0.0, 0.0, &[(fc, 1.0), (rc, -bin.mean[q])])?;
-                                continue;
+                        if let Some(mx) = mix {
+                            let (p0, g0) = (mx.pre_tonnes[si], mx.grade[si * nq + q]);
+                            for &d in &pile.reclaim {
+                                let ri = m.ridx(k, j, d, t);
+                                let (fc, rc) = (f_col[ri * nq + q].unwrap(), r[ri].unwrap());
+                                if p0 < EMPTY_TONNES {
+                                    lp.add_row(0.0, 0.0, &[(fc, 1.0), (rc, -bin.mean[q])])?;
+                                    continue;
+                                }
+                                // f - g0 r - (r0 / P0)(A - g0 P) = 0 with A = C[t-1] + inflow mass and
+                                // P = s[t-1] + inflow tonnes.
+                                let slope = mx.plan.reclaim[ri] / p0;
+                                row_buf.clear();
+                                row_buf.push((fc, 1.0));
+                                row_buf.push((rc, -g0));
+                                if t > 0 {
+                                    row_buf.push((c_col[(si - 1) * nq + q].unwrap(), -slope));
+                                    row_buf.push((s_col[si - 1].unwrap(), slope * g0));
+                                }
+                                row_buf.extend(
+                                    inflow.iter().map(|&(i, c)| {
+                                        (c, -slope * m.tonnes[i] * (attr_q[i] - g0))
+                                    }),
+                                );
+                                lp.add_row(0.0, 0.0, &row_buf)?;
                             }
-                            // f - g0 r - (r0 / P0)(A - g0 P) = 0 with A = C[t-1] + inflow mass and
-                            // P = s[t-1] + inflow tonnes.
-                            let slope = mx.plan.reclaim[ri] / p0;
-                            row_buf.clear();
-                            row_buf.push((fc, 1.0));
-                            row_buf.push((rc, -g0));
-                            if t > 0 {
-                                row_buf.push((c_col[(si - 1) * nq + q].unwrap(), -slope));
-                                row_buf.push((s_col[si - 1].unwrap(), slope * g0));
+                        } else {
+                            // Mass-conserving bin envelope: closing and reclaimed grades stay
+                            // inside [bin.lower[q], bin.upper[q]].
+                            let (lo_g, hi_g) = (bin.lower[q], bin.upper[q]);
+                            if lo_g == hi_g {
+                                lp.add_row(0.0, 0.0, &[(cc, 1.0), (sc, -lo_g)])?;
+                                for &d in &pile.reclaim {
+                                    let ri = m.ridx(k, j, d, t);
+                                    let (fc, rc) = (f_col[ri * nq + q].unwrap(), r[ri].unwrap());
+                                    lp.add_row(0.0, 0.0, &[(fc, 1.0), (rc, -lo_g)])?;
+                                }
+                            } else {
+                                lp.add_row(0.0, f64::INFINITY, &[(cc, 1.0), (sc, -lo_g)])?;
+                                lp.add_row(f64::NEG_INFINITY, 0.0, &[(cc, 1.0), (sc, -hi_g)])?;
+                                for &d in &pile.reclaim {
+                                    let ri = m.ridx(k, j, d, t);
+                                    let (fc, rc) = (f_col[ri * nq + q].unwrap(), r[ri].unwrap());
+                                    lp.add_row(0.0, f64::INFINITY, &[(fc, 1.0), (rc, -lo_g)])?;
+                                    lp.add_row(f64::NEG_INFINITY, 0.0, &[(fc, 1.0), (rc, -hi_g)])?;
+                                }
                             }
-                            row_buf.extend(
-                                inflow
-                                    .iter()
-                                    .map(|&(i, c)| (c, -slope * m.tonnes[i] * (attr_q[i] - g0))),
-                            );
-                            lp.add_row(0.0, 0.0, &row_buf)?;
                         }
                     }
                 }
@@ -1446,8 +1474,12 @@ fn variant_periods(
 /// head-grade blending limits.
 ///
 /// Without fixed periods, the joint LP over cumulative extraction and routing (conservative
-/// edges) gives `lp_upper_bound`; its extraction fractions are rounded by TopoSort at every
-/// threshold, upper mining limits are repaired, and the best fixed-extraction routing LP wins.
+/// edges) supplies extraction fractions for TopoSort rounding at every threshold and for any
+/// restricted MILP. When stockpiles are present, `lp_upper_bound` solves the mass-conserving
+/// bin relaxation (`Edges::MassConserving`: exact attribute mass balance per bin with
+/// `[bin.lower, bin.upper]` grade bounds) so it globally bounds `v_bin`,
+/// `v_true_of_binned_plan`, and `v_mix` without creating metal out of thin air. Upper mining
+/// limits are repaired, and the best fixed-extraction routing LP wins.
 /// The TopoSort variants of `settings.engine` add their periods to those candidates
 /// (`variant_periods`), and the same routing LP is their Optimised-Destinations pass.
 /// When no threshold meets the mining limits, the block scheduler of `minescheduling-core`
@@ -1536,8 +1568,13 @@ pub fn schedule_openpit_stockpiles_blending(
             let ext = Extraction::Free(&arcs);
             lp_budget(&m, &ext, settings.engine.max_memory_bytes)?;
             let (lp, vars) = build_lp(&m, &ext, Edges::Conservative, None)?;
-            let (x, obj) = solve_lp(&lp)?;
-            lp_upper_bound = obj;
+            let (x, obj_cons) = solve_lp(&lp)?;
+            lp_upper_bound = if m.piles.is_empty() || m.mix_attrs.is_empty() {
+                obj_cons
+            } else {
+                let (lp_mc, _) = build_lp(&m, &ext, Edges::MassConserving, None)?;
+                solve_lp(&lp_mc)?.1.max(obj_cons)
+            };
             let mut y: Vec<f64> = vars.y.iter().map(|&c| x[c]).collect();
             clean_fractions(&problem, &mut y);
             if let Some(mode) = settings.restricted_milp {
@@ -1622,13 +1659,14 @@ pub fn schedule_openpit_stockpiles_blending(
 
     let mut best: Option<(Plan, Evaluation, Option<f64>, Option<usize>, Option<Basis>)> = None;
     let mut last_err = None;
+    let improves = |cand: f64, cur: f64| cand > cur + 1e-9 * cur.abs().max(1.0);
     if candidates.len() > 1 && max_conc > 1 {
         for chunk in candidates.chunks(max_conc) {
             let results: Vec<CandEval> = chunk.par_iter().map(eval_cand).collect();
             for res in results {
                 match res {
                     Ok((plan, ev, alpha, variant, basis)) => {
-                        if best.as_ref().is_none_or(|b| ev.v_bin > b.1.v_bin) {
+                        if best.as_ref().is_none_or(|b| improves(ev.v_bin, b.1.v_bin)) {
                             best = Some((plan, ev, alpha, variant, basis));
                         }
                     }
@@ -1641,7 +1679,7 @@ pub fn schedule_openpit_stockpiles_blending(
         for cand in &candidates {
             match eval_cand(cand) {
                 Ok((plan, ev, alpha, variant, basis)) => {
-                    if best.as_ref().is_none_or(|b| ev.v_bin > b.1.v_bin) {
+                    if best.as_ref().is_none_or(|b| improves(ev.v_bin, b.1.v_bin)) {
                         best = Some((plan, ev, alpha, variant, basis));
                     }
                 }
@@ -1810,6 +1848,112 @@ mod tests {
         assert!(
             (obj - hand).abs() <= 1e-9 * hand.abs(),
             "obj {obj} != hand {hand}; r {r:?}; w {w:?}"
+        );
+    }
+
+    #[test]
+    fn lp_upper_bound_bounds_true_and_mixed_values_globally() {
+        // Probe 2B: 3 blocks with 1-bin stockpile where true mixed grade exceeds conservative bin lower edge.
+        let blocks = BlockInput {
+            coords: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 10.0]],
+            tonnes: vec![1000.0, 1000.0, 1000.0],
+            attributes: BTreeMap::from([("cu".to_string(), vec![2.0, 1.5, 0.45])]),
+        };
+        let arcs = vec![(0, 1)];
+        let horizon = Horizon::new(vec![1.0, 1.0], 0.1, None, None).unwrap();
+        let dests = vec![
+            DestinationRule::new(
+                "mill".into(),
+                DestinationKind::Mill,
+                Some("cu".into()),
+                0.88,
+                60.0,
+                12.0,
+                2.0,
+            )
+            .unwrap(),
+            DestinationRule::new(
+                "waste".into(),
+                DestinationKind::Waste,
+                None,
+                0.0,
+                0.0,
+                0.0,
+                2.0,
+            )
+            .unwrap(),
+        ];
+        let spec = StockpileSpec {
+            name: "lg".into(),
+            binning_attribute: "cu".into(),
+            num_bins: 1,
+            bin_edges: None,
+            edge_method: EdgeMethod::Dp,
+            min_grade: Some(0.4),
+            max_grade: None,
+            max_capacity_tonnes: None,
+            holding_cost_per_t: 0.0,
+            reclaim_destinations: vec!["mill".into()],
+            reclaim_cost_per_t: 0.6,
+        };
+        let caps = vec![
+            CapacityLimit::new(
+                "mining".into(),
+                "total_tonnes".into(),
+                vec![Some(2000.0), Some(0.0)],
+                None,
+            )
+            .unwrap(),
+            CapacityLimit::new(
+                "milling".into(),
+                "destination_tonnes:mill".into(),
+                vec![Some(1000.0), Some(1000.0)],
+                None,
+            )
+            .unwrap(),
+        ];
+        let res = schedule_openpit_stockpiles_blending(
+            blocks,
+            arcs,
+            &horizon,
+            &dests,
+            &[spec],
+            &caps,
+            &[],
+            &StockpileSettings {
+                period: None,
+                alpha_points: (1..10).map(|k| k as f64 / 10.0).collect(),
+                run_mixing_pass: true,
+                slp: SlpSettings::default(),
+                engine: UnitSettings::default(),
+                restricted_milp: None,
+                milp_node_limit: None,
+            },
+        )
+        .unwrap();
+        let v_mix = res.v_mix.unwrap();
+        let tol = 1e-7 * res.lp_upper_bound.abs().max(1.0);
+        assert!(res.v_bin <= res.v_true_of_binned_plan + tol);
+        assert!(res.v_true_of_binned_plan <= v_mix + tol);
+        assert!(v_mix <= res.v_mix_upper_bound + tol);
+        assert!(
+            res.v_true_of_binned_plan <= res.lp_upper_bound + tol,
+            "v_true {} > lp_upper_bound {}",
+            res.v_true_of_binned_plan,
+            res.lp_upper_bound
+        );
+        assert!(
+            v_mix <= res.lp_upper_bound + tol,
+            "v_mix {} > lp_upper_bound {}",
+            v_mix,
+            res.lp_upper_bound
+        );
+        // Mass-conserving global LP relaxation is exact on Probe 2B (no fake metal alchemy).
+        assert!(
+            res.lp_upper_bound <= res.v_mix_upper_bound + tol,
+            "mass-conserving lp_upper_bound {} > loose optimistic v_mix_upper_bound {}",
+            res.lp_upper_bound,
+            res.v_mix_upper_bound
         );
     }
 }

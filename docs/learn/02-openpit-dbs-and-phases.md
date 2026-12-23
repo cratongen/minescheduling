@@ -90,7 +90,8 @@ Once you understand DBS and phases, four companion tools cover the remaining ope
   by ruling out periods that upstream cones cannot reach under capacity limits
   ([Example 13](../examples/13-restricted-milp/README.md)).
 - **Waste dump placement (`schedule_waste_dumps`):** sequences stripped rock and growth medium
-  into multi-lift landforms under haulage-work or truck-balance objectives
+  into multi-lift landforms under undiscounted haulage-work or truck-balance objectives;
+  callers pre-multiply bank-to-loose swell factors into `volume`
   ([Example 09](../examples/09-waste-dumps/README.md)).
 
 !!! key "Key idea"

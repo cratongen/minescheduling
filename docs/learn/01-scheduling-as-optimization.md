@@ -44,7 +44,10 @@ year 5. Production scheduling assigns every mining unit `i` to a discrete period
 
     Relaxing $y_{it} \in \{0, 1\}$ to $y_{it} \in [0, 1]$ yields a linear program whose optimal
     value is `lp_upper_bound`. Because every binary schedule is also feasible for the LP,
-    $\text{NPV} \le \text{LP upper bound}$ always holds.
+    $\text{NPV} \le \text{LP upper bound}$ always holds. Note that `Horizon` uses end-of-period
+    discounting $\delta_t = (1 + d)^{-\tau_t}$ exclusively (where $\tau_t = \sum_{u \le t} d_u$
+    is cumulative time to the end of period $t$); multi-year tail periods therefore discount at
+    period end rather than mid-period.
 
 ## Seeing discounting and the LP bound in action
 

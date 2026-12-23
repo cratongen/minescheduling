@@ -40,8 +40,14 @@ per row of `vertical_stope_arcs` when overhand and underhand blocks share the sc
 sequence that sends one pair both ways makes a cycle, and the function raises `InvalidInput`.
 
 Without `primary_flags`, the function two-colours the shared faces and makes the least
-stope id of each group primary. Cure lags come in whole periods or in days; days
-convert with the shortest period and round up.
+stope id of each group primary. Cure lags come in whole periods or in days; when given in
+days, each arc checks cumulative elapsed time across `Horizon.period_years` rather than
+collapsing globally to the shortest period.
+
+Because every mined stope must be backfilled in a strictly later period inside the horizon
+(`F[m,t] <= y[m,t-1]` and `F[m,T-1] = y[m,T-1]`), period `T - 1` can only backfill stopes
+mined in earlier periods and produces no new ore. Add a final closure/backfill period to
+the horizon when you need production in the last operating year.
 
 ## The model
 

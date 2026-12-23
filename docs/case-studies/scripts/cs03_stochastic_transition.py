@@ -33,8 +33,9 @@ plt.rcParams.update(
 
 
 def main() -> None:
-    # Part 1: Two-stage stochastic schedule vs mean-model schedule over 12 realizations
-    T, S = 4, 12
+    # Part 1: Two-stage stochastic schedule vs mean-model schedule over 20 realizations
+    # (alpha = 0.25 with S = 20 keeps alpha * S = 5 >= 5, avoiding the small_tail_sample warning).
+    T, S = 4, 20
     nx, nz = 10, 5
     n = nx * nz
     arcs = np.array(
@@ -283,7 +284,7 @@ def main() -> None:
         )
     axes2[0].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
     axes2[0].set_ylabel("mill feed (kt)")
-    axes2[0].set_title("Mill feed stability across 12 realizations")
+    axes2[0].set_title(f"Mill feed stability across {S} realizations")
     axes2[0].legend(fontsize=8)
 
     w = 0.35

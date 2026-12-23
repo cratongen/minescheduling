@@ -37,7 +37,13 @@ geotechnical waiting periods:
     In strategic multi-year scheduling (`schedule_underground_strategic`), each level $\ell$
     carries an opening binary variable $o_{\ell t}$ spending level capital and access metres.
     No stope on level $\ell$ may be mined before $\ell$ opens, and at most
-    `max_active_levels_per_period` levels operate concurrently.
+    `max_active_levels_per_period` levels operate concurrently. When cure lags are passed in
+    days (`stope_cure_lag_days`), `schedule_underground_strategic` evaluates elapsed curing
+    time against cumulative `Horizon.period_years` rather than collapsing globally to the
+    shortest period on non-uniform horizons. Every mined stope must also be backfilled in a
+    strictly later period inside the horizon ($0 \le p_m < f_m < T$), so period $T - 1$ only
+    backfills earlier stopes; append a final backfill period when production in the last
+    operating year is required.
 
 ## Activity Gantt vs strategic level selection
 
@@ -72,7 +78,9 @@ forfeits cheap surface ore. `optimize_transition_depth` evaluates each candidate
 1. Scheduling the pit shell up to its transition period `u`.
 2. Removing all stopes absorbed by the pit or locked in the **crown pillar** beneath it.
 3. Scheduling the surviving underground stopes from period `u` onward across the same grade
-   realizations, deducting transition capital, and reporting `E[NPV]`, `P10`, and `P90`.
+   realizations (strictly sequential open-pit then underground, without simultaneous OP+UG
+   overlap), deducting `transition_capital` directly as a pre-discounted present value, and
+   reporting `E[NPV]`, `P10`, and `P90`.
 
 !!! key "Key idea"
     Use `schedule_underground_strategic` to decide which levels and stopes justify capital over

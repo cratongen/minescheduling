@@ -90,6 +90,7 @@ fn strategic(
         backfill_cost_per_m3: vec![12.0; m],
         drive_metres: vec![60.0; m],
         cure_lag_periods: (0..m).map(|_| r.below(2) as u16).collect(),
+        cure_lag_days: None,
         tonnes,
     };
     let rule = |name: &str, kind, metal: Option<&str>, rest: [f64; 4]| {
@@ -176,6 +177,7 @@ fn chain_of_levels() -> UndergroundStrategicSchedule {
         backfill_cost_per_m3: vec![1.0; n],
         drive_metres: vec![0.0; n],
         cure_lag_periods: vec![0; n],
+        cure_lag_days: None,
     };
     let mill = DestinationRule::new(
         "mill".into(),

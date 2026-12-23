@@ -60,6 +60,70 @@ fn fits(used: f64, add: f64, cap: f64) -> bool {
     used + add <= cap + CAP_TOL * cap.max(1.0)
 }
 
+/// Cumulative end-of-period times in years (`tau[t] = sum_{u=0..=t} period_years[u]`).
+fn cumulative_years(period_years: &[f64]) -> Vec<f64> {
+    let mut tau = Vec::with_capacity(period_years.len());
+    let mut acc = 0.0;
+    for &dy in period_years {
+        acc += dy;
+        tau.push(acc);
+    }
+    tau
+}
+
+/// Earliest period `t < tau.len()` in which a successor stope may be mined after its
+/// predecessor is filled in period `fill_t`. When `cure_days` is `Some(days)`, elapsed idle
+/// time `tau[t - 1] - tau[fill_t]` must reach `days / 365.25` (within `1e-9` years);
+/// otherwise the integer `fixed_lag` applies (`fill_t + 1 + fixed_lag`).
+fn earliest_after_fill(
+    tau: &[f64],
+    fill_t: usize,
+    fixed_lag: u16,
+    cure_days: Option<f64>,
+) -> Option<usize> {
+    let tt = tau.len();
+    match cure_days {
+        None => {
+            let next = fill_t + 1 + fixed_lag as usize;
+            (next < tt).then_some(next)
+        }
+        Some(days) if days <= 0.0 => {
+            let next = fill_t + 1;
+            (next < tt).then_some(next)
+        }
+        Some(days) => {
+            if fill_t >= tt {
+                return None;
+            }
+            let req = days / 365.25 - 1e-9;
+            let base = tau[fill_t];
+            ((fill_t + 1)..tt).find(|&t| tau[t - 1] - base >= req)
+        }
+    }
+}
+
+/// Latest period `f < mine_t` in which a predecessor may be filled so that its successor can
+/// be mined in `mine_t`. Exact dual of `earliest_after_fill`.
+fn latest_fill_for_mine(
+    tau: &[f64],
+    mine_t: usize,
+    fixed_lag: u16,
+    cure_days: Option<f64>,
+) -> Option<usize> {
+    match cure_days {
+        None => mine_t.checked_sub(1 + fixed_lag as usize),
+        Some(days) if days <= 0.0 => mine_t.checked_sub(1),
+        Some(days) => {
+            if mine_t == 0 {
+                return None;
+            }
+            let req = days / 365.25 - 1e-9;
+            let start = tau[mine_t - 1];
+            (0..mine_t).rev().find(|&f| start - tau[f] >= req)
+        }
+    }
+}
+
 /// Objective coefficient of cumulative column `z[t]` for a value `c` earned in the period of
 /// its event: `sum_t df_t c dz[t] = sum_t c (df_t - df_{t+1}) z[t]` with `df_T = 0`.
 fn cumulative(df: &[f64], t: usize, c: f64) -> f64 {
@@ -182,6 +246,9 @@ pub struct StrategicStopes {
     /// Ore drive metres developed in the period the stope is mined.
     pub drive_metres: Vec<f64>,
     pub cure_lag_periods: Vec<u16>,
+    /// Optional exact cure lag in days, evaluated against cumulative `Horizon::period_years`.
+    #[serde(default)]
+    pub cure_lag_days: Option<Vec<f64>>,
 }
 
 impl StrategicStopes {
@@ -232,6 +299,10 @@ impl StrategicStopes {
         for (name, col) in &self.attributes {
             check_len(col.len(), m, &format!("stope attribute {name:?}"))?;
             check_all_finite(col, &format!("stope attribute {name:?}"))?;
+        }
+        if let Some(days) = &self.cure_lag_days {
+            check_len(days.len(), m, "stope_cure_lag_days")?;
+            check_all_nonneg(days, "stope_cure_lag_days")?;
         }
         Ok(())
     }
@@ -516,12 +587,18 @@ impl UndergroundStrategicSchedule {
                 ));
             }
         }
+        let tau = cumulative_years(&self.horizon.period_years);
         for &(s, pr, lag) in &self.arcs {
             let (s, pr) = (s as usize, pr as usize);
             let ps = self.stope_period[s];
             if ps >= 0 {
                 let fp = self.fill_period[pr];
-                if fp < 0 || ps < fp + 1 + lag as i32 {
+                let days = self.stopes.cure_lag_days.as_ref().map(|d| d[pr]);
+                let ok = usize::try_from(fp)
+                    .ok()
+                    .and_then(|f| earliest_after_fill(&tau, f, lag, days))
+                    .is_some_and(|need| (ps as usize) >= need);
+                if !ok {
                     return fail(format!(
                         "stope {} is mined in period {ps} before stope {} is filled (period {fp}) and cured ({lag} periods)",
                         id(s),
@@ -614,6 +691,8 @@ struct Sched {
 struct Inst {
     tt: usize,
     df: Vec<f64>,
+    tau: Vec<f64>,
+    cure_lag_days: Option<Vec<f64>>,
     m: usize,
     nl: usize,
     level_of: Vec<usize>,
@@ -739,6 +818,8 @@ impl Inst {
     fn new(
         tt: usize,
         df: Vec<f64>,
+        tau: Vec<f64>,
+        cure_lag_days: Option<Vec<f64>>,
         m: usize,
         nl: usize,
         level_of: Vec<usize>,
@@ -882,6 +963,8 @@ impl Inst {
         let mut inst = Self {
             tt,
             df,
+            tau,
+            cure_lag_days,
             m,
             nl,
             level_of,
@@ -963,6 +1046,28 @@ impl Inst {
         &self.sinks[k * self.nd..(k + 1) * self.nd]
     }
 
+    #[inline]
+    fn earliest_after_fill(
+        &self,
+        pred_stope: usize,
+        fill_t: usize,
+        fixed_lag: u16,
+    ) -> Option<usize> {
+        let days = self.cure_lag_days.as_ref().map(|d| d[pred_stope]);
+        earliest_after_fill(&self.tau, fill_t, fixed_lag, days)
+    }
+
+    #[inline]
+    fn latest_fill_for_mine(
+        &self,
+        pred_stope: usize,
+        mine_t: usize,
+        fixed_lag: u16,
+    ) -> Option<usize> {
+        let days = self.cure_lag_days.as_ref().map(|d| d[pred_stope]);
+        latest_fill_for_mine(&self.tau, mine_t, fixed_lag, days)
+    }
+
     /// Fills `level_order`, `open_from`, and `mine_from`. A level needs its ancestors open,
     /// and the opening and development limits say how soon that many can be.
     fn set_windows(&mut self) {
@@ -1006,8 +1111,15 @@ impl Inst {
             let mut t = self.open_from[self.level_of[k]];
             for e in self.pred_range(k) {
                 let j = self.pred_id[e] as usize;
-                let lag = self.pred_lag[e] as usize;
-                t = t.max(self.mine_from[j] + 2 + lag);
+                let lag = self.pred_lag[e];
+                if self.mine_from[j] + 1 >= tt {
+                    t = tt;
+                    break;
+                }
+                let next = self
+                    .earliest_after_fill(j, self.mine_from[j] + 1, lag)
+                    .unwrap_or(tt);
+                t = t.max(next);
             }
             // The fill needs a period after the stope's.
             if t + 1 < tt {
@@ -1035,7 +1147,8 @@ impl Inst {
             if fj < 0 {
                 return None;
             }
-            early = early.max(fj as usize + 1 + self.pred_lag[e] as usize);
+            let next = self.earliest_after_fill(j, fj as usize, self.pred_lag[e])?;
+            early = early.max(next);
         }
         (early < self.tt).then_some(early)
     }
@@ -1720,7 +1833,10 @@ impl<'a> StrategicWorkspace<'a> {
                 let s = inst.succ_id[e] as usize;
                 let ps = self.b.s.p[s];
                 if ps >= 0 {
-                    due = due.min(ps as usize - 1 - inst.succ_lag[e] as usize);
+                    let latest = inst
+                        .latest_fill_for_mine(k, ps as usize, inst.succ_lag[e])
+                        .expect("feasible schedule satisfies cure lag");
+                    due = due.min(latest);
                 }
             }
             if let Some(f) = (now + 1..=due)
@@ -2039,9 +2155,11 @@ fn build(inst: &Inst, model: &Model) -> Result<Strat> {
             }
             for e in inst.pred_range(k) {
                 let j = inst.pred_id[e] as usize;
-                let lag = inst.pred_lag[e] as i64;
-                let tau = t as i64 - 1 - lag;
-                match usize::try_from(tau).ok().and_then(|tau| f[j * tt + tau]) {
+                let lag = inst.pred_lag[e];
+                match inst
+                    .latest_fill_for_mine(j, t, lag)
+                    .and_then(|tau_idx| f[j * tt + tau_idx])
+                {
                     Some(fj) => add_le(&mut lp, yk, fj)?,
                     None => lp.set_col_bounds(yk, 0.0, 0.0)?,
                 }
@@ -2628,6 +2746,8 @@ fn schedule(
     let inst = Inst::new(
         tt,
         horizon.economic_df.clone(),
+        cumulative_years(&horizon.period_years),
+        stopes.cure_lag_days.clone(),
         m,
         nl,
         level_of,
@@ -2867,7 +2987,42 @@ mod tests {
             backfill_cost_per_m3: vec![0.0; m],
             drive_metres: vec![0.0; m],
             cure_lag_periods: vec![0; m],
+            cure_lag_days: None,
         }
+    }
+
+    #[test]
+    fn nonuniform_horizon_cure_lag_days_uses_cumulative_time() {
+        // Period 0 is short (0.1 yr = 36.5 d), followed by 0.5 yr and three 1.0 yr periods.
+        // A 60-day cure lag after filling in period 1 is fully satisfied by idle period 2
+        // (1.0 yr = 365.25 d >= 60 d), so secondary stope 1 can be mined in period 3 and
+        // filled in period 4. Collapsing globally to min(period_years) = 0.1 yr would inflate
+        // 60 days to 2 full periods and leave stope 1 unmined.
+        let horizon = Horizon::new(vec![0.1, 0.5, 1.0, 1.0, 1.0], 0.1, None, None).unwrap();
+        let levels =
+            LevelOpeningSpec::new(vec![0], vec![1.0e5], vec![200.0], vec![], None).unwrap();
+        let mut st = stopes(vec![0, 0], vec![5.0, 4.0]);
+        st.cure_lag_periods = vec![2, 2];
+        st.cure_lag_days = Some(vec![60.0, 60.0]);
+        let settings = StrategicSettings {
+            shared_faces: vec![(0, 1)],
+            ..StrategicSettings::default()
+        };
+        let s = schedule_underground_strategic(
+            &horizon,
+            &levels,
+            st,
+            &[mill()],
+            &[],
+            &[],
+            &[],
+            &UndergroundCapacity::default(),
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(s.stope_period, vec![0, 3]);
+        assert_eq!(s.fill_period, vec![1, 4]);
+        s.verify().unwrap();
     }
 
     #[test]

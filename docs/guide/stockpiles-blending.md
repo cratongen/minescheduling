@@ -32,14 +32,19 @@ $$V_\text{bin} \le V_\text{true}(P_0) \le V_\text{bin} + \Delta V(P_0).$$
 the bin grade range times the tonnes reclaimed.
 
 Without `period`, the in-house simplex solves the joint LP over cumulative
-extraction fractions and routing. Its value is `lp_upper_bound`. TopoSort
-rounds its fractions at each `alpha_points` threshold, delays successor cones
-until `total_tonnes` limits hold, and keeps the rounding whose routing LP is
-best (`method == "lp_toposort"`). If no rounding meets the mining limits, the
-periods come from the block scheduler of `schedule_openpit_dbs`
-(`method == "dbs_fallback"`). Pass `period` to route a schedule you already
-have. With the edges swapped, the routing LP relaxes every mixed plan of the
-final periods and gives `v_mix_upper_bound`.
+extraction fractions and routing with conservative bin edges to supply
+extraction fractions for rounding and restricted MILPs. When stockpiles are
+present, `lp_upper_bound` solves the mass-conserving bin relaxation (exact
+per-bin attribute mass balance with `[bin_lower, bin_upper]` grade bounds,
+identical without stockpiles), so it globally bounds `v_bin`,
+`v_true_of_binned_plan`, and `v_mix`.
+TopoSort rounds the conservative fractions at each `alpha_points` threshold,
+delays successor cones until `total_tonnes` limits hold, and keeps the
+rounding whose routing LP is best (`method == "lp_toposort"`). If no rounding
+meets the mining limits, the periods come from the block scheduler of
+`schedule_openpit_dbs` (`method == "dbs_fallback"`). Pass `period` to route a
+schedule you already have. With the edges swapped, the routing LP relaxes
+every mixed plan of the final periods and gives `v_mix_upper_bound`.
 
 `toposort_variants` adds the periods of
 [TopoSort variants](openpit-dbs.md#toposort-variants) to those roundings. A variant sees
@@ -187,10 +192,10 @@ print(np.round(table["low_grade_closing_tonnes"]), "t closing stockpile")
 ```
 
 ```text
-StockpileScheduleResult(40 blocks over 4 periods, v_bin=304360, v_true_of_binned_plan=304360, method='lp_toposort')
-V_bin 304,360 <= V_true 304,360 <= V_bin + dV 309,860
-[183.1 183.4 184.  200. ] ppm arsenic at the mill
-[  0.   0. 723.   0.] t closing stockpile
+StockpileScheduleResult(40 blocks over 4 periods, v_bin=289536, v_true_of_binned_plan=289536, method='lp_toposort')
+V_bin 289,536 <= V_true 289,536 <= V_bin + dV 294,598
+[157.8 128.7 163.4 200. ] ppm arsenic at the mill
+[  0.   0. 741.   0.] t closing stockpile
 ```
 
 The stockpile fills in the second and third periods and empties in the fourth. The true value of the

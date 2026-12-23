@@ -104,7 +104,7 @@ def _load_stope_extras(
     stope_attributes: Any,
     *,
     fallback_exclude: set[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, np.ndarray]]:
     s_id = as_ints(stope_id if stope_id is not None else scols.get("stope_id", np.arange(m)), "stope_id")
     if cure_periods is not None and cure_days is not None:
         raise InvalidInput("pass stope_cure_lag_periods or stope_cure_lag_days, not both")
@@ -112,8 +112,10 @@ def _load_stope_extras(
         cure_periods = scols.get("cure_lag_periods")
         if cure_periods is None and "cure_lag_days" in scols:
             cure_days = scols["cure_lag_days"]
+    cure_days_arr: np.ndarray | None = None
     if cure_days is not None:
-        cure = _cure_periods(horizon, cure_days)
+        cure_days_arr = as_floats(cure_days, "stope_cure_lag_days", ndim=1, finite=True, non_neg=True)
+        cure = _cure_periods(horizon, cure_days_arr)
     elif cure_periods is not None:
         cure = as_ints(cure_periods, "stope_cure_lag_periods")
     else:
@@ -137,7 +139,7 @@ def _load_stope_extras(
     else:
         src = attribute_source(stope_attributes, what="stope_attributes")
     attrs = {str(k): as_floats(v, f"stope attribute {k!r}", ndim=1) for k, v in src.items()}
-    return s_id, cure, primary_flags, attrs
+    return s_id, cure, cure_days_arr, primary_flags, attrs
 
 
 class UndergroundActivityScheduleResult(_TableView, _RustWrapper):
@@ -586,7 +588,7 @@ def schedule_underground_activities(
     ns = len(s_level)
     if nd + ns == 0:
         raise InvalidInput("nothing to schedule: give development segments or stopes")
-    s_id, cure, primary_flags, attrs = _load_stope_extras(
+    s_id, cure, _cure_days, primary_flags, attrs = _load_stope_extras(
         horizon,
         scols,
         ns,

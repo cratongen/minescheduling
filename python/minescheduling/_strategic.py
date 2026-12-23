@@ -521,7 +521,7 @@ def schedule_underground_strategic(
     coords = (
         np.zeros((m, 3)) if stope_coords is None else as_floats(stope_coords, "stope_coords", shape=(m, 3))
     )
-    s_id, cure, primary_flags, attrs = _load_stope_extras(
+    s_id, cure, cure_days, primary_flags, attrs = _load_stope_extras(
         horizon,
         scols,
         m,
@@ -551,6 +551,7 @@ def schedule_underground_strategic(
             col(stope_backfill_cost_per_m3, ("backfill_cost_per_m3",), "stope_backfill_cost_per_m3"),
             col(stope_drive_metres, ("drive_metres",), "stope_drive_metres"),
             cure,
+            cure_days,
             as_arcs(shared_stope_faces, "shared_stope_faces"),
             as_arcs(vertical_stope_arcs, "vertical_stope_arcs"),
             primary_flags,
