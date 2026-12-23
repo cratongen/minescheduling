@@ -1,9 +1,18 @@
 # Install
 
-minescheduling is not on PyPI or conda-forge yet. You build it from a clone. The build compiles
-the Rust core and installs the Python package into the project's `.venv`.
+Install `minescheduling` from PyPI:
 
-## What you need
+```sh
+pip install minescheduling           # numpy is the only runtime dependency
+pip install "minescheduling[plot]"   # adds matplotlib for schedules and Gantt plots
+```
+
+Prebuilt `cp311-abi3` wheels are published for Linux (`x86_64` and `aarch64`, manylinux and
+musllinux), macOS (Intel and Apple Silicon), and Windows (`x64`) on CPython 3.11 and newer.
+
+## From source
+
+To build from a clone you need:
 
 - [mise](https://mise.jdx.dev/), which installs the pinned Python (3.13 for development, 3.11 as
   the oldest supported) and uv from `mise.toml`.

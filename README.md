@@ -18,6 +18,7 @@
   <a href="https://github.com/cratongen/minescheduling/actions/workflows/ci.yml"><img src="https://github.com/cratongen/minescheduling/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/cratongen/minescheduling/actions/workflows/docs.yml"><img src="https://github.com/cratongen/minescheduling/actions/workflows/docs.yml/badge.svg" alt="Docs"></a>
   <a href="https://github.com/cratongen/minescheduling/actions/workflows/release.yml"><img src="https://github.com/cratongen/minescheduling/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+  <a href="https://pypi.org/project/minescheduling/"><img src="https://img.shields.io/pypi/v/minescheduling" alt="PyPI"></a>
   <a href="https://github.com/cratongen/minescheduling/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-black.svg" alt="License: MIT"></a>
 </p>
 
@@ -27,18 +28,13 @@ Imported as `import minescheduling as ms`, it uses pure-Rust solver crates share
 
 ## Install
 
-`minescheduling` is not on PyPI yet. Build it from source with [mise](https://mise.jdx.dev/) alongside a sibling `mineplanning` checkout:
-
 ```sh
-git clone https://github.com/cratongen/mineplanning
-git clone https://github.com/cratongen/minescheduling
-cd minescheduling
-mise install
-mise run py:build
+pip install minescheduling
 ```
 
-Produces an `abi3` extension for CPython >= 3.11; NumPy is the only runtime dependency and `plot` adds Matplotlib.
-See the [install page](https://cratongen.github.io/minescheduling/install/) for layout details, tasks, and wheel builds.
+Published on PyPI as `0.1.0` and imported as `import minescheduling as ms`. Wheels (`cp311-abi3`) cover Linux (x86_64 and aarch64, manylinux and musllinux), macOS (Intel and Apple Silicon), and Windows (x64) for Python >= 3.11. NumPy is the only required dependency; `pip install "minescheduling[plot]"` adds Matplotlib.
+
+See the [install page](https://cratongen.github.io/minescheduling/install/) for source builds with [mise](https://mise.jdx.dev/), sibling `mineplanning` checkout layout, and verification tasks.
 
 ## Agent plugin
 

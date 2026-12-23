@@ -34,7 +34,9 @@ dynamic = ["version"]
 plot = ["matplotlib>=3.8"]
 
 [project.urls]
+Homepage = "https://cratongen.github.io/minescheduling/"
 Repository = "https://github.com/cratongen/minescheduling"
+Documentation = "https://cratongen.github.io/minescheduling/"
 
 [dependency-groups]
 dev = [
