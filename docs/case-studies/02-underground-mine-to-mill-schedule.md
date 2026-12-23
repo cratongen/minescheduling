@@ -2,90 +2,97 @@
 
 ## The planning question
 
-An underground gold mine spans three stacked levels (`-300 m`, `-250 m`, and `-200 m`) with
-four stopes per level along strike. Opening each level requires upfront capital and access
-development metres; touching stopes must alternate primary and secondary with cemented backfill
-curing before adjacent extraction; and the processing plant has a scheduled Q2 crusher reline
-at `35%` availability. Mine planners need three connected schedules:
+The **Archean Orogenic Au Vein** (`ms.datasets.orogenic_au_vein_schedule`, matching the
+dipping shear geometry and `$90/g` Au economics of `mineplanning`) spans five `20 m`
+sublevels (`-280` to `-200 m RL`) with 8 stopes per level (40 stopes total, 24 to 42 kt
+each). Opening each level requires `$2.2M` to `$3.6M` in capital plus `420` to `560 m` of
+access development; touching stopes alternate primary and secondary with a `45-day`
+cemented paste-fill cure lag; and the mill has a planned Y1-Q2 crusher/SAG reline at
+`45%` availability. Mine planners need three connected schedules:
 
-1. **Strategic (6 years):** which levels justify their opening capital, and when should each
-   stope be mined and filled alongside a low-grade stockpile?
-2. **Tactical activity Gantt (20 months):** given decline, access, and ore drive rates plus a
-   45-day paste-fill cure lag, what is the exact critical path, and what happens if one vertical
-   panel switches from overhand to underhand retreat?
+1. **Strategic (7 years):** which levels justify their opening capital, and when should
+   each stope be mined and paste-filled alongside a low-grade stockpile?
+2. **Tactical activity Gantt (24 months):** across three active sublevels (`-240`, `-220`,
+   `-200 m RL`), what is the exact development-to-backfill critical path under pure
+   overhand retreat vs mixed overhand/underhand sequencing?
 3. **Short-term mill feed (quarterly buckets):** how does hoisted ore disaggregate into
-   quarterly plant feed while absorbing the crusher reline and reconciling every parent year?
+   quarterly plant feed while absorbing the Q2 crusher reline and reconciling every parent
+   year exactly?
 
 ## Step 1: Strategic level opening and stope timing
 
-`schedule_underground_strategic` jointly decides level openings (`LevelOpeningSpec`), stope
-mining and backfill periods, primary-secondary alternation, 120-day cure lags, and routing
-between the mill (`150 kt/yr` cap) and a 2-bin low-grade stockpile. Branch and bound proves the
-exact optimum:
+`schedule_underground_strategic` jointly optimizes level openings (`LevelOpeningSpec`),
+stope mining and paste backfill periods, primary-secondary alternation, 45-day cure lags,
+and routing between the mill (`450 kt/yr` cap) and a 2-bin low-grade stockpile:
 
 <div class="bt-compare" markdown>
 
 | Metric | Value | Notes |
 | --- | --- | --- |
-| Stopes scheduled | 6 / 12 | All 4 stopes on `-300 m`, 2 high-grade stopes on `-250 m` |
-| Level opening periods | `[0, 3, -1]` | Level `-300 m` opens Y1, `-250 m` opens Y4, `-200 m` never opens |
-| Schedule NPV | `$30,073,006` | `method == "exact"` |
-| LP upper bound | `$30,236,889` | Optimality gap `0.54%` |
-| Invariant check | `verify()` passed | Level order, cure lags, capacities, and routing balances close |
+| Stopes scheduled | 12 / 40 | `477 kt @ 6.54 g/t Au` across the richest plunging shoots |
+| Level opening periods | `[0, 3, -1, -1, -1]` | `-280 RL` opens Y1, `-260 RL` opens Y4; upper levels deferred |
+| Schedule NPV | `$160.24M` | Proven optimal (`LP = $160.24M`, 0.00% gap) |
+| Invariant check | `verify()` passed | Level order, cure lags, capacities, and balances close |
 
 </div>
 
 ![Strategic stope mining and backfill schedule with yearly ore routing and cumulative NPV](images/cs02_strategic_levels.png)
 
-The low-grade upper level (`-200 m`, `$3.8M` capital) never covers its development cost, so the
-optimizer leaves it unmined rather than destroying NPV.
+With `max_active_levels_per_period=2` and `$2.2M` to `$3.6M` capital per level, the
+optimizer concentrates on the high-grade lower sublevels (`-280` and `-260 m RL`),
+delivering `$160.24M` NPV at `6.54 g/t Au` head grade without over-capitalizing upper
+low-grade fringes.
 
-## Step 2: Detailed monthly development-to-backfill Gantt
+## Step 2: Detailed 24-month development-to-backfill Gantt
 
-Zooming into the two active levels over 20 monthly periods, `schedule_underground_activities`
-explicitly schedules 4 decline segments, 2 level accesses, 4 ore drives, 6 stopes, and 6
-backfill activities (`22` activities total) under a 45-day cure lag (`2` whole monthly periods),
-`350 m/mo` development cap, `60 kt/mo` hoisting cap, and at most `2` active stopes per level.
+Zooming into three active sublevels (`-240`, `-220`, `-200 m RL`) over 24 monthly periods,
+`schedule_underground_activities` schedules 12 development headings (4 decline legs, 3
+level accesses, 5 footwall ore drives), 9 stopes (26 to 40 kt each), and 9 paste-backfill
+activities under a 45-day cure lag, `340 m/mo` development cap, `65 kt/mo` hoisting cap,
+and at most `2` active stopes per level.
 
-We compare pure **overhand** progression against a **mixed** progression where the eastern
-vertical stope pair `(2, 5)` retreats underhand:
+We compare pure **overhand** progression (bottom-up from `-240` to `-200 m RL`) against a
+**mixed** progression where the upper sublevel (`-200 m RL`) retreats **underhand** so
+early ore production starts as soon as the upper decline reaches `-200 m RL`:
 
 <div class="bt-compare" markdown>
 
-| Progression | Activities completed | Schedule NPV ($) | LP upper bound ($) | Method |
+| Progression | Schedule NPV (M$) | LP upper bound (M$) | Gap | Check |
 | --- | --- | --- | --- | --- |
-| Overhand (all vertical pairs upward) | 22 / 22 | 7,463,278 | 7,488,459 | `exact`, `verify() <= 1e-9` |
-| Mixed (eastern panel underhand) | 21 / 22 | 5,785,897 | 5,816,083 | `exact`, `verify() <= 1e-9` |
+| Overhand (all 6 vertical pairs upward) | 65.03 | 65.11 | 0.12% | `verify() <= 1e-9` |
+| Mixed (upper level underhand retreat) | 79.55 | 79.60 | 0.06% | `verify() <= 1e-9` |
 
 </div>
 
 ![Monthly underground activity Gantt charts comparing overhand and mixed overhand-underhand sequencing](images/cs02_activity_gantt.png)
 
-In the overhand plan, primary stopes `[0, 2, 3, 5]` lead the critical path (`total_float == 0`
-from decline segment 0 straight through lower access, drives, and secondary fill). Flipping
-stopes 2 and 5 to underhand forces stope 2 to wait until stope 5 above it is mined, filled, and
-cured for two months; that cascade pushes stope 4 past month 20 and costs `$1.68M` in NPV.
+Switching the upper sublevel to underhand retreat eliminates months of waiting for the
+decline to reach the bottom `-240 m RL` horizon before first stope ore, pulling cash flow
+forward and adding `+$14.52M` (`+22.3%`) in discounted NPV (`$65.03M -> $79.55M`).
 
 ## Step 3: Quarterly short-term disaggregation with crusher reline
 
-Finally, `schedule_shortterm` takes the 6 strategically mined stopes as a protocol kind `table`
-and splits each active parent year into quarterly buckets (`12` buckets total) using
-`AvailabilityCalendar` (`crusher = 0.35` in Q2) and strict `ParentPeriodTarget` reconciliation:
+Finally, `schedule_shortterm` takes the strategically mined stopes as a protocol `table`
+and splits each active parent year into quarterly buckets using `AvailabilityCalendar`
+(`crusher = 0.45` in Y1-Q2) and strict `ParentPeriodTarget` reconciliation:
 
 ![Short-term quarterly mill feed across crusher reline and cumulative discounted cash flow](images/cs02_shortterm_feed.png)
 
-Every parent year's tonnes and gold ounces reconcile to machine precision (`verify() == 0.0e+00`)
-while respecting the reduced Q2 crusher throughput and hoisting rate.
+Every parent year's tonnes and gold ounces reconcile to machine precision
+(`verify() == 0.0e+00`, `$225.66M` undiscounted/short-term discounted objective) while
+smoothly shifting feed around the Y1-Q2 crusher reline.
 
 ## Decision summary
 
 !!! key "Planning recommendation"
-    1. Defer or drop level `-200 m` until gold prices or resource conversion justify its `$3.8M`
-       capital outlay; focus capital on `-300 m` (Y1) and `-250 m` (Y4).
-    2. Keep overhand retreat across all three vertical panels unless ground conditions require
-       underhand mining on the eastern panel, which carries a quantified `$1.68M` NPV penalty.
-    3. Use `schedule_shortterm` with `AvailabilityCalendar` to absorb planned plant maintenance
-       windows without breaking annual metal reconciliation.
+    1. Stage underground capital sequentially: open `-280 m RL` in Year 1 and `-260 m RL`
+       in Year 4 (`$160.24M` NPV at `6.54 g/t Au`) before committing capital to upper
+       fringe levels.
+    2. Where geotechnical ground support allows engineered paste-fill sills, adopt mixed
+       overhand/underhand sequencing on the upper sublevel to capture `+$14.52M` in early
+       production NPV.
+    3. Disaggregate annual stopes into quarterly buckets with `AvailabilityCalendar` so
+       crusher relines never violate annual metal budgets.
 
 !!! seealso "Related pages"
     - [Underground strategic scheduling guide](../guide/underground-strategic.md)

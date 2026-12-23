@@ -57,34 +57,24 @@ inequality:
 
 ## Cut-offs, stockpiles, and an arsenic cap in practice
 
-The figure below pairs the declining cut-off curve from `optimize_lane_cutoffs` (`NPV 4377.35`
-vs `4166.88` at breakeven) with a 5-year pit schedule routed through a 4-bin low-grade
-stockpile under a `200 ppm` arsenic cap at the mill (`V_bin = 630,246`, `V_mix = 640,322`):
+The figure below pairs the declining cut-off trajectory from `optimize_lane_cutoffs` on the 5-stage Cordillera porphyry (`DP NPV = $2,303.4M` vs `$1,937.4M` at static breakeven) with a 6-year 3D pit schedule routed through a 3-bin low-grade stockpile under a `180 ppm` enargite arsenic cap at the concentrator (`V_bin = $630.6M`, `V_mix = $630.9M`):
 
 ```python
 import minescheduling as ms
-import numpy as np
 
-T = 5
-model = ms.datasets.synthetic_section(14, 5, seed=1040)
-arcs = ms.datasets.cone_arcs(model["count"])
-arsenic = np.random.default_rng(7).uniform(40.0, 320.0, size=70)
-destinations = [
-    ms.DestinationRule(
-        "mill", "mill", metal_attribute="cu", recovery=0.88,
-        net_price=40.0, processing_cost_per_t=12.0, mining_cost_per_t=2.0,
-    ),
-    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
-]
-pile = ms.StockpileSpec("low_grade", "cu", num_bins=4, holding_cost_per_t=0.1, reclaim_cost_per_t=0.6)
+p = ms.datasets.porphyry_cu_au(seed=2026, scale="stochastic", n_periods=6)
+dests = [p["destinations"][0], p["destinations"][2]]
+pile = ms.StockpileSpec(
+    "low_grade", "cu", num_bins=3, min_grade=0.18, max_grade=0.45,
+    holding_cost_per_t=0.15, reclaim_cost_per_t=1.20,
+)
 res = ms.schedule_openpit_stockpiles_blending(
-    arcs, ms.Horizon([1.0] * T, discount_rate=0.10), destinations, [pile],
-    [
-        ms.CapacityLimit("mining", "total_tonnes", upper=[30000.0] * T),
-        ms.CapacityLimit("milling", "destination_tonnes:mill", upper=[12000.0] * T),
-    ],
-    [ms.BlendingConstraint("mill", "arsenic_ppm", max_grade=200.0)],
-    block_model=model, attributes={"arsenic_ppm": arsenic}, run_mixing_pass=True, seed=1040,
+    p["arcs"], p["horizon"], dests, [pile], p["capacities"],
+    [ms.BlendingConstraint("mill", "arsenic_ppm", max_grade=180.0)],
+    block_model=p["model"],
+    attributes={"arsenic_ppm": p["attributes"]["arsenic_ppm"]},
+    run_mixing_pass=True,
+    seed=2026,
 )
 assert res.verify_balance() <= 1e-9
 ```

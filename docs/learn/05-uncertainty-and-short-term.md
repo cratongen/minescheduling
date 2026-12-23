@@ -52,10 +52,7 @@ reconciles every parent year's tonnes and metal exactly across its child months.
 
 ![Two-stage stochastic P10-P90 cumulative NPV and 24-month short-term disaggregation](images/l05_stochastic_and_shortterm.png)
 
-On the left, hedging across 10 realizations raises expected objective by `+$25.3k` (`VSS = 25,260`)
-and lifts both the P10 floor and P90 ceiling in every period. On the right, a 2-year block
-schedule splits into 24 monthly buckets where month 4 drops cleanly to match a 20% crusher
-availability window while still closing the year's exact copper metal and tonnes.
+On the left, hedging across 16 spatially correlated 3D Cordillera realisations raises expected objective by `+$10.2M` (`VSS`) and lifts both the P10 floor and P90 ceiling across the 6-year horizon. On the right, the first 2 years of Cordillera pit extraction (`18 Mt/yr`) split into 24 monthly operational buckets (`obj = $427.5M`) where Month 4 drops cleanly to match a `25%` crusher reline availability window while still reconciling every annual tonne and copper metal total.
 
 ```python
 import minescheduling as ms

@@ -1,10 +1,9 @@
 # Underground strategic
 
-This example picks the mining and fill year of 12 stopes on three levels, and the opening year
-of each level, over six years. Each level waits for the level below it, touching stopes
-alternate between primary and secondary, and a low-grade stockpile and a mill limit take the
-mined tonnes. The asserts check level order and access, fill after mining, every stope arc with
-its cure lag, the capacities, the routing balances and the LP bound.
+This example solves the multi-year strategic level-opening, stope mining, paste backfill,
+and low-grade stockpiling schedule on the 5-level, 40-stope Archean orogenic gold vein
+(`ms.datasets.orogenic_au_vein_schedule`), checking level precedence, cure lags, and
+exact mass balance.
 
 Run it from a built clone ([Install](../../install.md)):
 
@@ -15,28 +14,16 @@ mise exec -- uv run --no-sync python examples/04-underground-strategic/undergrou
 ## Output
 
 ```text
-UndergroundStrategicScheduleResult(6/12 stopes and 2/3 levels over 6 periods, npv=2.93506e+07, lp_upper_bound=2.9507e+07, method='exact')
-level opening periods [0, 3, -1]
-stope  0 level -300   primary au 2.48: mined  0, filled  1
-stope  1 level -300 secondary au 5.02: mined  3, filled  4
-stope  2 level -300   primary au 4.07: mined  0, filled  1
-stope  3 level -300 secondary au 3.54: mined  4, filled  5
-stope  4 level -250   primary au 3.45: mined  4, filled  5
-stope  5 level -250 secondary au 5.85: mined -1, filled -1
-stope  6 level -250   primary au 6.48: mined  3, filled  4
-stope  7 level -250 secondary au 2.48: mined -1, filled -1
-stope  8 level -200   primary au 1.07: mined -1, filled -1
-stope  9 level -200 secondary au 1.18: mined -1, filled -1
-stope 10 level -200   primary au 0.96: mined -1, filled -1
-stope 11 level -200 secondary au 1.24: mined -1, filled -1
-NPV 29,350,564, LP upper bound 29,507,008, method exact
+UndergroundStrategicScheduleResult(12/40 stopes and 2/5 levels over 7 periods, npv=1.60239e+08, lp_upper_bound=1.60239e+08, method='exact')
+level IDs: [-280, -260, -240, -220, -200] opening periods: [0, 3, -1, -1, -1]
+scheduled 12/40 stopes: 477.4 kt @ 6.54 g/t Au, NPV $160.24M (LP $160.24M)
 ```
 
-The poor upper level (-200) never opens, so its four stopes stay in place, and two stopes of
-level -250 are left too. The guide page is
-[Underground strategic scheduling](../../guide/underground-strategic.md).
+Branch and bound proves exact optimality (`$160.24M` NPV, 0.00% gap), opening `-280 RL`
+in Year 1 and `-260 RL` in Year 4 while deferring capital on upper lower-grade levels.
+The guide page is [Underground strategic scheduling](../../guide/underground-strategic.md).
 
-![Strategic stope sequence, level openings, ore routing, and cumulative NPV](stope_schedule.png)
+![Strategic 40-stope mining and paste backfill schedule by sublevel](stope_schedule.png)
 
 ## The script
 

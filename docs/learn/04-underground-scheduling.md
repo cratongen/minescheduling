@@ -49,16 +49,18 @@ geotechnical waiting periods:
 
 `schedule_underground_activities` tracks fractional progress across monthly periods with
 equipment rates (`RateEntry`), hoisting, development metres, backfill volume, and total float
-along the critical path. On the two-level gold mine (20 months, 45-day cure lag = 2 monthly
-periods), branch and bound proves the exact optimum at `NPV = $7.46M` (`LP bound = $7.49M`):
+along the critical path. On the three-level Archean orogenic gold mine
+(`ms.datasets.orogenic_au_vein_schedule`, 24 months, 12 headings, 9 stopes of 26 to 40 kt,
+45-day paste-fill cure lag = 2 monthly periods), branch and bound proves the exact optimum at
+`NPV = $65.03M` (`LP bound = $65.11M`):
 
 ```python
 import minescheduling as ms
 import numpy as np
 
-# Colouring shared stope faces splits 6 stopes on two levels into primaries and secondaries:
-faces = [[0, 1], [1, 2], [3, 4], [4, 5]]
-is_primary = ms.colour_primary_secondary_stopes(6, faces)
+# Colouring shared stope faces splits 9 stopes on three levels into primaries and secondaries:
+faces = [[0, 1], [1, 2], [3, 4], [4, 5], [6, 7], [7, 8]]
+is_primary = ms.colour_primary_secondary_stopes(9, faces)
 print("primary stopes:", np.flatnonzero(is_primary).tolist())
 ```
 

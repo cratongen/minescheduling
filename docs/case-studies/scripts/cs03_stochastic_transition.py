@@ -1,4 +1,10 @@
-"""Case study 3: Stochastic risk profiles, CVaR, fleet smoothing, and OP-to-UG transition depth."""
+"""Case study 3: Stochastic risk profiles, CVaR, fleet smoothing, and OP-to-UG transition depth.
+
+Uses ms.datasets.porphyry_cu_au(scale="stochastic", n_realisations=20) for two-stage
+stochastic open-pit scheduling with period CVaR and haulage fleet smoothing, and
+ms.datasets.deep_porphyry_transition(n_realisations=12) for the open-pit to underground
+transition depth study.
+"""
 
 from __future__ import annotations
 
@@ -19,7 +25,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 plt.rcParams.update(
     {
         "figure.dpi": 120,
-        "savefig.dpi": 150,
+        "savefig.dpi": 160,
         "savefig.bbox": "tight",
         "font.size": 9,
         "axes.titlesize": 10,
@@ -33,45 +39,39 @@ plt.rcParams.update(
 
 
 def main() -> None:
-    # Part 1: Two-stage stochastic schedule vs mean-model schedule over 20 realizations
-    # (alpha = 0.25 with S = 20 keeps alpha * S = 5 >= 5, avoiding the small_tail_sample warning).
-    T, S = 4, 20
-    nx, nz = 10, 5
-    n = nx * nz
-    arcs = np.array(
-        [
-            (k * nx + i, (k - 1) * nx + i + di)
-            for k in range(1, nz)
-            for i in range(nx)
-            for di in (-1, 0, 1)
-            if 0 <= i + di < nx
-        ],
-        dtype=np.int64,
-    )
-    rng = np.random.default_rng(2026)
-    depth = np.repeat(np.arange(nz), nx)
-    cu = (0.25 + 0.12 * depth)[:, None] * rng.lognormal(0.0, 0.5, size=(n, S))
-    tonnes = np.full(n, 1000.0)
-    hours = np.repeat((0.010 + 0.004 * depth)[:, None], S, axis=1)
-    horizon = ms.Horizon([1.0] * T, discount_rate=0.08, geological_risk_rate=0.15)
+    # Part 1: Two-stage stochastic schedule vs mean-model schedule on Cordillera Porphyry (20 3D realisations)
+    T, S = 6, 20
+    p = ms.datasets.porphyry_cu_au(seed=2026, scale="stochastic", n_periods=T, n_realisations=S)
+    n = p["meta"]["n_blocks"]
+    arcs = p["arcs"]
+    cu = p["realisations"]["cu"]
+    tonnes = p["realisations"]["tonnes"]
+    hours = p["realisations"]["truck_hours"]
+    horizon = ms.Horizon([1.0] * T, discount_rate=0.08, geological_risk_rate=0.14)
     destinations = [
         ms.DestinationRule(
-            "mill", "mill", metal_attribute="cu", recovery=0.88, net_price=60.0, processing_cost_per_t=12.0
+            "mill",
+            "mill",
+            metal_attribute="cu",
+            recovery=0.89,
+            net_price=85.50,
+            processing_cost_per_t=15.50,
+            mining_cost_per_t=2.85,
         ),
-        ms.DestinationRule("waste", "waste", mining_cost_per_t=3.0),
+        ms.DestinationRule("waste", "waste", mining_cost_per_t=2.85),
     ]
     targets = [
-        ms.TargetDeviationRow("mining", "total_tonnes", upper=[14000.0] * T, surplus_penalty=50.0),
+        ms.TargetDeviationRow("mining", "total_tonnes", upper=[22.0e6] * T, surplus_penalty=45.0),
         ms.TargetDeviationRow(
             "milling",
             "ore_tonnes:mill",
-            lower=[8000.0] * T,
-            upper=[10000.0] * T,
-            shortfall_penalty=20.0,
-            surplus_penalty=20.0,
+            lower=[8.0e6] * T,
+            upper=[10.5e6] * T,
+            shortfall_penalty=22.0,
+            surplus_penalty=22.0,
         ),
     ]
-    cvar = ms.PeriodCvarConfig(0.25, weight=0.3)
+    cvar = ms.PeriodCvarConfig(0.25, weight=0.30)
 
     sto = ms.schedule_stochastic(
         n,
@@ -121,12 +121,13 @@ def main() -> None:
     rep_det = ms.summarize_period_schedule(ev_det, destinations=destinations)
     vss = ev_sto.objective - ev_det.objective
     print(
-        f"Stochastic (with CVaR): obj={ev_sto.objective:,.0f}, mean-model={ev_det.objective:,.0f}, VSS={vss:,.0f}"
+        f"Stochastic (3D porphyry, S={S}, CVaR): obj=${ev_sto.objective / 1e6:,.1f}M, "
+        f"mean-model=${ev_det.objective / 1e6:,.1f}M, VSS=${vss / 1e6:+,.1f}M"
     )
-    print(f"Period CVaR (k$): {np.round(ev_sto.period_cvar / 1e3, 1).tolist()}")
+    print(f"Period CVaR (M$): {np.round(ev_sto.period_cvar / 1e6, 1).tolist()}")
 
-    # Fleet smoothing comparison
-    fleet_row = ms.TargetDeviationRow("fleet", "attribute:truck_hours", smooth=True, shortfall_penalty=2000.0)
+    # Haulage truck-hours smoothing comparison
+    fleet_row = ms.TargetDeviationRow("fleet", "attribute:truck_hours", smooth=True, shortfall_penalty=1800.0)
     sto_smooth = ms.schedule_stochastic(
         n,
         S,
@@ -155,97 +156,78 @@ def main() -> None:
     )
     assert sto_smooth.verify() <= 1e-9
     print(
-        f"Truck hours: unsmoothed={before_fleet.row_quantity('fleet')[:, 0].round(1).tolist()}, "
-        f"smoothed={sto_smooth.row_quantity('fleet')[:, 0].round(1).tolist()}"
+        f"Truck hours (k hrs): unsmoothed={np.round(before_fleet.row_quantity('fleet')[:, 0] / 1e3, 1).tolist()}, "
+        f"smoothed={np.round(sto_smooth.row_quantity('fleet')[:, 0] / 1e3, 1).tolist()}"
     )
 
-    # Part 2: Open-pit to underground transition depth across 4 candidate shells
-    tx, tz, ts = 18, 14, 12
-    rng_t = np.random.default_rng(20261214)
-    gx, gz = np.meshgrid(np.arange(tx), np.arange(tz))
-    gx, gz = gx.ravel(), gz.ravel()
-    vein = (gx >= 7) & (gx <= 10)
-    au_t = np.where(vein, 1.7 + 0.12 * gz, 0.05)[:, None] * rng_t.lognormal(-0.08, 0.4, size=(tx * tz, ts))
-    tonnes_t = np.full(tx * tz, 10.0)
-    t_arcs = [
-        (i, (gz[i] - 1) * tx + gx[i] + dx)
-        for i in range(tx * tz)
-        if gz[i] > 0
-        for dx in (-1, 0, 1)
-        if 0 <= gx[i] + dx < tx
-    ]
-    bottoms = [2, 4, 6, 8]
-    shell = np.full(tx * tz, -1)
-    for k in reversed(range(len(bottoms))):
-        reach = bottoms[k] - gz
-        shell[(gz <= bottoms[k]) & (gx >= 7 - reach) & (gx <= 10 + reach)] = k
-    pillars = np.array([vein & (gz > b) & (gz <= b + 2) for b in bottoms])
-    stope = np.where(vein & (gz >= 3), (gz - 3) // 2 * 2 + (gx >= 9), -1)
-    v = stope.max() + 1
-    stope_arcs = [(j, j - 1) for j in range(1, v, 2)]
-    t_horizon = ms.Horizon([1.0] * 9, discount_rate=0.08)
-    mill_au = ms.DestinationRule(
-        "mill", "mill", metal_attribute="au", recovery=0.9, net_price=40.0, processing_cost_per_t=30.0
-    )
-    waste_au = ms.DestinationRule("waste", "waste")
+    # Part 2: Open-pit to underground transition depth across 4 candidate pit depths (90 to 270 m)
+    tr = ms.datasets.deep_porphyry_transition(seed=2026, n_realisations=12)
+    T_tr = 10
     study = ms.optimize_transition_depth(
-        tonnes_t,
-        {"au": au_t},
-        t_arcs,
-        shell,
-        pillars,
-        transition_capital=[10000.0, 7600.0, 5800.0, 4600.0],
-        transition_periods=[2, 3, 4, 5],
-        stope_of_block=stope,
-        horizon=t_horizon,
-        destinations=[mill_au, waste_au],
+        tr["tonnes"],
+        tr["realizations"],
+        tr["arcs"],
+        tr["shell"],
+        tr["pillars"],
+        transition_capital=tr["transition_capital"],
+        transition_periods=tr["transition_periods"],
+        stope_of_block=tr["stope_of_block"],
+        horizon=tr["horizon"],
+        destinations=tr["destinations"],
         op_target_rows=[
-            ms.TargetDeviationRow("op_mining", "total_tonnes", upper=[700.0] * 9, surplus_penalty=1e4)
+            ms.TargetDeviationRow(
+                "op_mining", "total_tonnes", upper=[tr["op_cap_tpy"]] * T_tr, surplus_penalty=1e4
+            )
         ],
         ug_target_rows=[
-            ms.TargetDeviationRow("ug_mining", "total_tonnes", upper=[120.0] * 9, surplus_penalty=1e4),
-            ms.TargetDeviationRow("ug_mill", "ore_tonnes:mill", lower=[80.0] * 9, shortfall_penalty=5.0),
+            ms.TargetDeviationRow(
+                "ug_mining", "total_tonnes", upper=[tr["ug_cap_tpy"]] * T_tr, surplus_penalty=1e4
+            ),
+            ms.TargetDeviationRow(
+                "ug_mill", "ore_tonnes:mill", lower=[tr["ug_mill_target_tpy"]] * T_tr, shortfall_penalty=5.0
+            ),
         ],
-        block_cost=tonnes_t * (2.0 + 3.0 * gz),
-        stope_cost=np.bincount(stope[stope >= 0], weights=tonnes_t[stope >= 0]) * 15.0,
-        stope_precedence_arcs=stope_arcs,
-        stope_arc_lag_periods=[0] * len(stope_arcs),
+        block_cost=tr["block_cost"],
+        stope_cost=tr["stope_cost"],
+        stope_precedence_arcs=tr["stope_precedence_arcs"],
+        stope_arc_lag_periods=tr["stope_arc_lag_periods"],
         seed=7,
     )
     assert study.verify() <= 1e-9
     st_tab = study.table()
-    print(f"Best transition: shell {study.best_candidate} (bottom level {bottoms[study.best_candidate]})")
+    bottoms_m = tr["bottoms_m"]
+    print(f"Best transition: shell {study.best_candidate} (pit depth {bottoms_m[study.best_candidate]} m)")
     for k in range(study.num_candidates):
         print(
-            f"  shell {k} (L{bottoms[k]}, u={st_tab['transition_period'][k]}): "
-            f"OP={st_tab['op_value'][k]:,.0f}, UG={st_tab['ug_value'][k]:,.0f}, "
-            f"cap={st_tab['transition_capital'][k]:,.0f}, E[NPV]={st_tab['expected_npv'][k]:,.0f} "
-            f"[{st_tab['npv_p10'][k]:,.0f}, {st_tab['npv_p90'][k]:,.0f}]"
+            f"  shell {k} ({bottoms_m[k]} m, u=Y{int(st_tab['transition_period'][k])}): "
+            f"OP=${st_tab['op_value'][k] / 1e6:,.1f}M, UG=${st_tab['ug_value'][k] / 1e6:,.1f}M, "
+            f"cap=${st_tab['transition_capital'][k] / 1e6:,.1f}M, E[NPV]=${st_tab['expected_npv'][k] / 1e6:,.1f}M "
+            f"[${st_tab['npv_p10'][k] / 1e6:,.1f}M, ${st_tab['npv_p90'][k] / 1e6:,.1f}M]"
         )
 
     # Figure 1: Cumulative NPV P10-P90 fan and period cash flow vs CVaR
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8), constrained_layout=True)
+    fig, axes = plt.subplots(1, 2, figsize=(10.8, 3.9), constrained_layout=True)
     x = np.arange(T)
     for rep, name, col, ls in (
-        (rep_sto, "stochastic + CVaR", "#0072b2", "-"),
-        (rep_det, "mean-model", "#d55e00", "--"),
+        (rep_sto, "Stochastic + CVaR", "#0072b2", "-"),
+        (rep_det, "Mean-model", "#d55e00", "--"),
     ):
         axes[0].fill_between(
             x,
-            np.asarray(rep["cumulative_npv_p10"]) / 1e3,
-            np.asarray(rep["cumulative_npv_p90"]) / 1e3,
+            np.asarray(rep["cumulative_npv_p10"]) / 1e6,
+            np.asarray(rep["cumulative_npv_p90"]) / 1e6,
             color=col,
             alpha=0.18,
         )
         axes[0].plot(
-            x, np.asarray(rep["cumulative_npv"]) / 1e3, color=col, ls=ls, marker="o", lw=2, label=name
+            x, np.asarray(rep["cumulative_npv"]) / 1e6, color=col, ls=ls, marker="o", lw=2, label=name
         )
     axes[0].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
-    axes[0].set_ylabel("cumulative NPV (k$)")
-    axes[0].set_title(f"P10-P90 cumulative NPV (VSS +{vss / 1e3:.1f} k$)")
+    axes[0].set_ylabel("Cumulative NPV (M$)")
+    axes[0].set_title(f"P10-P90 cumulative NPV (VSS ${vss / 1e6:+.1f}M)")
     axes[0].legend(fontsize=8)
 
-    cf = ev_sto.period_cash_flow_by_scenario / 1e3
+    cf = ev_sto.period_cash_flow_by_scenario / 1e6
     axes[1].fill_between(
         x,
         np.percentile(cf, 10, axis=1),
@@ -254,56 +236,66 @@ def main() -> None:
         alpha=0.3,
         label="P10 to P90",
     )
-    axes[1].plot(x, cf.mean(axis=1), color="#0072b2", marker="o", lw=2, label="expected cash flow")
+    axes[1].plot(x, cf.mean(axis=1), color="#0072b2", marker="o", lw=2, label="Expected cash flow")
     axes[1].plot(
-        x, ev_sto.period_cvar / 1e3, color="#d55e00", marker="s", ls="--", lw=1.8, label="period CVaR (25%)"
+        x, ev_sto.period_cvar / 1e6, color="#d55e00", marker="s", ls="--", lw=1.8, label="Period CVaR (25%)"
     )
     axes[1].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
-    axes[1].set_ylabel("period cash flow (k$)")
-    axes[1].set_title("Expected period cash flow vs downside CVaR")
+    axes[1].set_ylabel("Period cash flow (M$)")
+    axes[1].set_title("Expected annual cash flow vs downside CVaR")
     axes[1].legend(fontsize=8)
     fig.savefig(OUT / "cs03_risk_and_vss.png")
     plt.close(fig)
 
-    # Figure 2: Mill feed risk profile and fleet smoothing
-    fig2, axes2 = plt.subplots(1, 2, figsize=(10.5, 3.7), constrained_layout=True)
-    axes2[0].axhspan(8.0, 10.0, color="#009e73", alpha=0.10, label="mill target [8, 10] kt")
+    # Figure 2: Mill feed stability and haulage fleet smoothing
+    fig2, axes2 = plt.subplots(1, 2, figsize=(10.8, 3.8), constrained_layout=True)
+    axes2[0].axhspan(8.0, 10.5, color="#009e73", alpha=0.10, label="Mill target [8.0, 10.5] Mt/yr")
     for rep, name, col, ls in (
-        (rep_sto, "stochastic", "#0072b2", "-"),
-        (rep_det, "mean-model", "#d55e00", "--"),
+        (rep_sto, "Stochastic", "#0072b2", "-"),
+        (rep_det, "Mean-model", "#d55e00", "--"),
     ):
         axes2[0].fill_between(
             x,
-            np.asarray(rep["ore_mined_tonnes_min"]) / 1e3,
-            np.asarray(rep["ore_mined_tonnes_max"]) / 1e3,
+            np.asarray(rep["ore_mined_tonnes_min"]) / 1e6,
+            np.asarray(rep["ore_mined_tonnes_max"]) / 1e6,
             color=col,
             alpha=0.18,
         )
         axes2[0].plot(
-            x, np.asarray(rep["ore_mined_tonnes_mean"]) / 1e3, color=col, ls=ls, marker="o", lw=2, label=name
+            x, np.asarray(rep["ore_mined_tonnes_mean"]) / 1e6, color=col, ls=ls, marker="o", lw=2, label=name
         )
     axes2[0].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
-    axes2[0].set_ylabel("mill feed (kt)")
-    axes2[0].set_title(f"Mill feed stability across {S} realizations")
+    axes2[0].set_ylabel("Mill feed (Mt/yr)")
+    axes2[0].set_title(f"Mill feed stability across {S} 3D realisations")
     axes2[0].legend(fontsize=8)
 
     w = 0.35
     axes2[1].bar(
-        x - w / 2, before_fleet.row_quantity("fleet")[:, 0], width=w, color="#bdbdbd", label="unsmoothed"
+        x - w / 2,
+        before_fleet.row_quantity("fleet")[:, 0] / 1e3,
+        width=w,
+        color="#bdbdbd",
+        label="Unsmoothed",
     )
     axes2[1].bar(
-        x + w / 2, sto_smooth.row_quantity("fleet")[:, 0], width=w, color="#0072b2", label="fleet smooth row"
+        x + w / 2,
+        sto_smooth.row_quantity("fleet")[:, 0] / 1e3,
+        width=w,
+        color="#0072b2",
+        label="Fleet smooth row",
     )
     axes2[1].set_xticks(x, [f"Y{t + 1}" for t in range(T)])
-    axes2[1].set_ylabel("truck hours")
-    axes2[1].set_title("Haulage fleet smoothing over the 4-year horizon")
+    axes2[1].set_ylabel("Truck haulage hours (k hrs/yr)")
+    axes2[1].set_title("Haulage fleet smoothing over the 6-year horizon")
     axes2[1].legend(fontsize=8)
     fig2.savefig(OUT / "cs03_fleet_and_mill.png")
     plt.close(fig2)
 
     # Figure 3: Transition depth layout and economics
-    fig3, axes3 = plt.subplots(1, 2, figsize=(10.5, 4.0), constrained_layout=True)
+    fig3, axes3 = plt.subplots(1, 2, figsize=(10.8, 4.0), constrained_layout=True)
     best = study.best_candidate
+    tz, tx = tr["shape"]
+    shell, pillars, stope = tr["shell"], tr["pillars"], tr["stope_of_block"]
     layout = np.zeros(tx * tz, dtype=int)
     in_pit = (shell >= 0) & (shell <= best)
     in_pil = pillars[best]
@@ -312,16 +304,18 @@ def main() -> None:
     layout[in_pil] = 2
     layout[in_ug] = 3
     cmap = ListedColormap(["#efefef", "#56b4e9", "#d55e00", "#0072b2"])
-    axes3[0].imshow(layout.reshape(tz, tx), cmap=cmap, vmin=0, vmax=3, aspect="auto")
-    axes3[0].set_title(f"Winning transition: shell {best} (bottom L{bottoms[best]})")
-    axes3[0].set_xlabel("x column")
-    axes3[0].set_ylabel("depth level (0 = top)")
+    axes3[0].imshow(
+        layout.reshape(tz, tx), cmap=cmap, vmin=0, vmax=3, aspect="auto", extent=[0, tx * 30, tz * 30, 0]
+    )
+    axes3[0].set_title(f"Winning transition: shell {best} ({bottoms_m[best]} m pit depth)")
+    axes3[0].set_xlabel("Distance across ore pipe (m)")
+    axes3[0].set_ylabel("Depth below surface (m)")
     axes3[0].legend(
         handles=[
-            Patch(color="#56b4e9", label="open pit"),
-            Patch(color="#d55e00", label="crown pillar"),
-            Patch(color="#0072b2", label="UG stopes"),
-            Patch(color="#efefef", label="host rock"),
+            Patch(color="#56b4e9", label="Open pit"),
+            Patch(color="#d55e00", label="60 m crown pillar"),
+            Patch(color="#0072b2", label="UG sublevel stopes"),
+            Patch(color="#efefef", label="Host rock"),
         ],
         loc="lower right",
         fontsize=7.5,
@@ -329,12 +323,12 @@ def main() -> None:
 
     ks = np.arange(study.num_candidates)
     wb = 0.25
-    axes3[1].bar(ks - wb, st_tab["op_value"], width=wb, color="#56b4e9", label="E[OP]")
-    axes3[1].bar(ks, st_tab["ug_value"], width=wb, color="#0072b2", label="E[UG]")
-    axes3[1].bar(ks + wb, -st_tab["transition_capital"], width=wb, color="#8c8c8c", label="-capital")
-    enpv = np.asarray(st_tab["expected_npv"])
-    p10 = np.asarray(st_tab["npv_p10"])
-    p90 = np.asarray(st_tab["npv_p90"])
+    axes3[1].bar(ks - wb, st_tab["op_value"] / 1e6, width=wb, color="#56b4e9", label="E[OP]")
+    axes3[1].bar(ks, st_tab["ug_value"] / 1e6, width=wb, color="#0072b2", label="E[UG]")
+    axes3[1].bar(ks + wb, -st_tab["transition_capital"] / 1e6, width=wb, color="#8c8c8c", label="-Capital")
+    enpv = np.asarray(st_tab["expected_npv"]) / 1e6
+    p10 = np.asarray(st_tab["npv_p10"]) / 1e6
+    p90 = np.asarray(st_tab["npv_p90"]) / 1e6
     axes3[1].errorbar(
         ks,
         enpv,
@@ -346,8 +340,8 @@ def main() -> None:
         label="E[NPV] (P10-P90)",
     )
     axes3[1].axhline(0.0, color="#1a1a1a", lw=0.8)
-    axes3[1].set_xticks(ks, [f"Shell {k}\n(L{bottoms[k]})" for k in ks])
-    axes3[1].set_ylabel("value (k$)")
+    axes3[1].set_xticks(ks, [f"Shell {k}\n({bottoms_m[k]} m)" for k in ks])
+    axes3[1].set_ylabel("Value (M$)")
     axes3[1].set_title("Transition depth value and P10-P90 spread")
     axes3[1].legend(fontsize=7.5, ncol=2)
     fig3.savefig(OUT / "cs03_transition_depth.png")

@@ -1,12 +1,9 @@
 # Cut-off, stockpiles and blending
 
-This example runs the three tools of the stockpile area. It finds the cut-off policy of a
-five-stage reserve under Lane's three capacities, picks stockpile bin edges for 200 parcels, and
-routes a seeded pit section through a four-bin low-grade stockpile with an arsenic limit of
-200 ppm at the mill, then runs the successive-LP mixing pass. The asserts check the DP against
-Lane's fixed point and breakeven, the bin edges against equal-tonnage bins, the value chain
-`V_bin <= V_true <= V_bin + dV`, precedence, capacities, the arsenic limit at true mixed
-grades, and the balances.
+This example runs Lane's three-capacity cut-off optimization on the 5-stage Cordillera
+porphyry reserve (`ms.datasets.porphyry_cu_au`), computes optimal DP stockpile grade-bin
+edges, and routes the 3D porphyry pit over 6 years through a 3-bin low-grade stockpile
+under a `180 ppm` concentrator arsenic blending cap.
 
 Run it from a built clone ([Install](../../install.md)):
 
@@ -17,35 +14,24 @@ mise exec -- uv run --no-sync python examples/03-stockpiles-blending/stockpiles_
 ## Output
 
 ```text
-LaneCutoffSchedule(200 steps, npv_dp=4377.35, npv_lane_fixed_point=4374.74, npv_breakeven=4166.88)
-DP cut-off, first 5 steps: [1.428 1.428 1.428 1.428 1.428]
-Lane cut-off, first 5 steps: [0.964 0.96  0.957 0.953 0.95 ]
-mine life 20.31 years over 200 open steps
-DP edges [0.111 0.59  1.219 2.524 6.476] proxy 33,816 vs quantile 80,478
-StockpileScheduleResult(70 blocks over 5 periods, v_bin=630246, v_true_of_binned_plan=631614, method='lp_toposort')
-V_bin 630,246 <= V_true 631,614 <= V_bin + dV 665,156; V_mix 640,322 <= 774,003; LP bound 778,785
-                      period: ['P1' 'P2' 'P3' 'P4' 'P5']
-                mined_tonnes: [29700. 29700. 24300. 29700. 29700.]
-          mill_direct_tonnes: [ 3297.31 12000.   12000.    5400.   10800.  ]
-         mill_reclaim_tonnes: [   0.    0.    0. 6600. 1200.]
-      mill_arsenic_ppm_grade: [200.   111.18 151.63 173.43 192.14]
-               mill_cu_grade: [0.81 0.7  1.41 1.05 0.89]
-         waste_direct_tonnes: [26402.69 17700.    4500.   24300.   18900.  ]
-     low_grade_inflow_tonnes: [   0.    0. 7800.    0.    0.]
-    low_grade_reclaim_tonnes: [   0.    0.    0. 6600. 1200.]
-    low_grade_closing_tonnes: [   0.    0. 7800. 1200.    0.]
-                   cash_flow: [ -5381.52  90823.92 403118.07 235459.22 171459.58]
-        discounted_cash_flow: [ -4892.29  75061.09 302868.58 160821.82 106462.91]
+LaneCutoffSchedule(200 steps, npv_dp=2.30342e+09, npv_lane_fixed_point=2.24706e+09, npv_breakeven=1.93939e+09)
+DP cut-off (% Cu), first 5 steps: [0.408 0.408 0.408 0.408 0.408]
+Lane cut-off (% Cu), first 5 steps: [0.422 0.422 0.422 0.422 0.422]
+DP NPV $2,303.4M vs Lane $2,247.1M vs breakeven $1,939.4M; mine life 11.11 yr
+DP bin edges (% Cu): [0.182 0.255 0.36  0.45 ] proxy 2.23 vs quantile 2.46
+StockpileScheduleResult(600 blocks over 6 periods, v_bin=6.30563e+08, v_true_of_binned_plan=6.30906e+08, method='lp_toposort')
+V_bin $630.6M <= V_true $630.9M <= V_bin + dV $633.1M; V_mix $630.9M <= $765.5M; LP bound $875.5M
 ```
 
-The stockpile takes 7800 t in the third year and the mill reclaims it over the next two. The
-mixing pass raises the value from 637 703 to 646 235. The guide pages are
+Exact dynamic programming lifts cut-off policy NPV by `+$364.0M` over static breakeven,
+and the 3-bin stockpile keeps mill feed strictly within the `180 ppm` arsenic cap while
+certifying `V_bin <= V_true <= V_bin + dV` within `0.4%`. The guide pages are
 [Cut-off policy](../../guide/cutoff-policy.md) and
 [Stockpiles and blending](../../guide/stockpiles-blending.md).
 
-![Lane cut-off policy trajectory and NPV comparison](lane_cutoffs.png)
+![Cordillera porphyry Lane cut-off trajectory](lane_cutoffs.png)
 
-![Material routing with arsenic blend limit and stockpile closing inventory](stockpile_blend.png)
+![Mill feed routing, stockpile reclaim, and arsenic compliance](stockpile_blend.png)
 
 ## The script
 

@@ -42,34 +42,18 @@ literature variants and keeps the best feasible plan.
 
 ## From direct block schedule to pushbacks
 
-On the seeded 14 by 5 copper section, `schedule_openpit_dbs` finds a schedule with NPV
-`765,825` against an LP upper bound of `805,036` (`4.9%` gap), and `generate_schedule_phases`
-cuts `expected_extraction_time` into 3 precedence-closed pushback phases respecting a 20 m
-minimum mining and pushback width:
+On the 3D Cordillera Cu-Au porphyry (`ms.datasets.porphyry_cu_au(scale="reblocked", n_periods=10)`, 3,240 blocks beneath 3D terrain, `24 Mt/yr` mining and `11 Mt/yr` mill), `schedule_openpit_dbs` finds a 10-year schedule with NPV `$1,474.5M` against an LP upper bound of `$1,478.9M` (`0.30%` gap), and `generate_schedule_phases` cuts `expected_extraction_time` into precedence-closed pushbacks respecting a `45 m` minimum mining and pushback width:
 
 ```python
 import minescheduling as ms
 
-T = 5
-model = ms.datasets.synthetic_section(14, 5, seed=1040)
-arcs = ms.datasets.cone_arcs(model["count"])
-destinations = [
-    ms.DestinationRule(
-        "mill", "mill", metal_attribute="cu", recovery=0.88,
-        net_price=40.0, processing_cost_per_t=12.0, mining_cost_per_t=2.0,
-    ),
-    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
-]
-caps = [
-    ms.CapacityLimit("mining", "total_tonnes", upper=[30000.0] * T),
-    ms.CapacityLimit("milling", "destination_tonnes:mill", upper=[18000.0] * T),
-]
+p = ms.datasets.porphyry_cu_au(seed=2026, scale="reblocked", n_periods=10)
 res = ms.schedule_openpit_dbs(
-    arcs, ms.Horizon([1.0] * T, discount_rate=0.10), destinations, caps,
-    block_model=model, exact_threshold_block_periods=0, seed=1040,
+    p["arcs"], p["horizon"], p["destinations"], p["capacities"],
+    block_model=p["model"], exact_threshold_block_periods=0, seed=2026,
 )
 design = ms.generate_schedule_phases(
-    res, arcs, block_model=model, min_mining_width_m=20.0, min_pushback_width_m=20.0,
+    res, p["arcs"], block_model=p["model"], min_mining_width_m=45.0, min_pushback_width_m=45.0,
 )
 assert res.verify_balance() <= 1e-9
 ```

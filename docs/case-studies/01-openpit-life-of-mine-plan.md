@@ -2,35 +2,40 @@
 
 ## The planning question
 
-An open-pit copper operation has a 6-year planning horizon, a mining fleet capped at `45 kt/yr`,
-a concentrator capped at `22 kt/yr`, and a smelter contract that caps mill feed arsenic at
-`200 ppm`. Mine planners need four linked answers from one consistent block model:
+The **Cordillera Cu-Au Porphyry** (`ms.datasets.porphyry_cu_au`, sharing geology and 2026
+economics with `mineplanning`) has an 8-year strategic horizon, a haulage fleet capped at
+`22 Mt/yr` total rock, a flotation concentrator capped at `10 Mt/yr`, and a smelter off-take
+contract that caps mill-feed arsenic at `180 ppm`. Mine planners need four linked answers
+from one consistent 3D block model:
 
-1. What is the maximum achievable NPV under slope precedence and capacities, and how close
-   does a feasible schedule sit to the LP upper bound?
-2. How much NPV is lost when the direct block schedule is converted into mineable pushback
-   phases with a `20 m` minimum mining and pushback width?
-3. How do Lane cut-offs, a 4-bin low-grade stockpile, and the `200 ppm` arsenic cap change
-   routing and cash flow?
-4. How should the stripped waste and growth medium be placed across a tailings wall and
-   multi-lift East and West dumps without causing severe truck-fleet swings?
+1. What is the maximum achievable NPV under 3D slope precedence and mining/milling caps,
+   and how close does a feasible direct block schedule sit to the global LP upper bound?
+2. How much NPV is traded when the direct block schedule is converted into mineable
+   pushback phases with `60 m` minimum mining and cutback width, and how much does LP
+   tightening (`capacity_probing` + `diamond_cuts`) narrow the optimality gap?
+3. How do Lane cut-offs, a 3-bin low-grade stockpile, and the `180 ppm` enargite arsenic
+   cap reshape routing and cash flow?
+4. How should stripped waste and topsoil/growth medium be routed across a tailings
+   buttress and multi-lift West and South valley dumps without wild annual truck swings?
 
-## Step 1: Direct block schedule and pushback phases
+## Step 1: 3D direct block schedule and pushback phases
 
-We start with a seeded 18 by 6 block section (`108` blocks), 45-degree cone precedence arcs,
-a `10%` annual discount rate, and the 14 TopoSort rounding variants enabled on
-`schedule_openpit_dbs`. We then cut the schedule's expected extraction times (`t_bar`) into
-nested pushback phases using `generate_schedule_phases(..., exact_width_mip=True)` and schedule
+We load the 3D reblocked Cordillera porphyry (`10 x 10 x 6` scheduling panels of
+`60 x 60 x 30 m` beneath valley-and-ridge terrain, 468 rock panels), apply an `8%` annual
+discount rate and 2026 Cu economics (`$9,200/t` Cu, `$650/t` TC/RC, `89%` mill recovery,
+`$15.50/t` milling, `$2.85/t` mining), and run `schedule_openpit_dbs` with all 14 TopoSort
+rounding variants. We then cluster the expected extraction times (`t_bar`) into nested
+pushback phases with `generate_schedule_phases(..., exact_width_mip=True)` and schedule
 the resulting phase benches with `capacity_probing=True` and `diamond_cuts=True`.
 
 <div class="bt-compare" markdown>
 
-| Stage | Blocks mined | Schedule NPV ($) | LP upper bound ($) | Optimality gap | Method / check |
+| Stage | Rock mined (Mt) | Schedule NPV (M$) | LP upper bound (M$) | Optimality gap | Method / check |
 | --- | --- | --- | --- | --- | --- |
-| Direct block schedule (DBS) | 84 / 108 | 735,067 | 761,027 | 3.41% | `heuristic`, balance <= 1e-9 |
-| Pushback phases (3 phases, width >= 20 m) | 83 / 108 | - | - | width loss 2.7 kt | exact width MIP optimal |
-| Phase-bench schedule (plain LP) | 83 / 108 | 640,295 | 738,270 | 13.27% | `exact`, balance <= 1e-9 |
-| Phase-bench schedule (probing + Diamond cuts) | 83 / 108 | 640,295 | 653,388 | 2.00% | `exact`, balance <= 1e-9 |
+| Direct block schedule (3D DBS) | 104.4 | 905.5 | 915.9 | 1.14% | `heuristic`, balance <= 1e-9 |
+| Pushback phases (5 phases, width >= 60 m) | 104.4 | - | - | width loss 0.0 Mt | exact width MIP optimal |
+| Phase-bench schedule (plain LP) | 104.4 | 788.4 | 915.8 | 13.91% | `exact`, balance <= 1e-9 |
+| Phase-bench schedule (probing + Diamond cuts) | 104.4 | 788.4 | 791.2 | 0.35% | `exact`, balance <= 1e-9 |
 
 </div>
 
@@ -38,60 +43,50 @@ the resulting phase benches with `capacity_probing=True` and `diamond_cuts=True`
 
 Three findings stand out immediately:
 
-- **Tight DBS benchmark:** the heuristic block schedule sits within `3.41%` of the global LP
-  upper bound (`$735,067` vs `$761,027`), with zero precedence or balance violations.
-- **Cost of geometric discipline:** enforcing three nested `20 m` pushbacks drops only `2.7 kt`
-  of width-loss rock (one block), while constraining bench sequencing lowers NPV from `$735k`
-  to `$640k`. Planners can now price geometric practicality directly against value.
-- **Tighter LP certificate:** turning on `capacity_probing` and `diamond_cuts` cuts the
-  phase-bench LP gap from `13.27%` down to `2.00%` (`$738k -> $653k`) on the exact same
-  proven optimal schedule.
+- **Tight 3D DBS benchmark:** the heuristic schedule sits within `1.14%` of the global
+  Bienstock-Zuckerberg LP upper bound (`$905.5M` vs `$915.9M`) across `104.4 Mt` of rock
+  with zero precedence or mass-balance violations.
+- **Price of geometric discipline:** cutting 5 width-enforced pushbacks
+  (`[41.7, 12.5, 13.7, 20.5, 15.9] Mt`, zero width loss) and enforcing bench-by-bench
+  phase sequencing lowers NPV from `$905.5M` to `$788.4M`, quantifying the exact value of
+  practical shovel access.
+- **Tight LP certificate:** enabling `capacity_probing` and `diamond_cuts` shrinks the
+  phase-bench LP gap from `13.91%` down to `0.35%` (`$915.8M -> $791.2M`) on the exact
+  same schedule.
 
 ## Step 2: Lane cut-offs, stockpiles, and arsenic blending
 
-Before routing blocks through the stockpile, `optimize_lane_cutoffs` evaluates the deposit's
-5-stage grade-tonnage curve under mining (`45 kt/yr`), milling (`22 kt/yr`), and refining
-(`18 kt/yr` metal equivalent) limits: exact DP reaches `$1,864,730` versus `$1,864,672` for
-Lane's fixed-point policy and `$1,823,184` for static breakeven, starting at a cut-off of
-`0.591% Cu` and declining toward breakeven as reserves deplete.
+On the 5-stage Cordillera grade-tonnage curve (`36 Mt/stage`, `22 Mt/yr` mining, `10 Mt/yr`
+milling, `95 kt/yr` copper refining), `optimize_lane_cutoffs` shows exact DP reaching
+`$2,301.7M` vs `$2,245.4M` for Lane's fixed-point policy and `$1,937.4M` for static
+breakeven (`+$364.3M` uplift over static cut-offs), starting at `0.408% Cu` and declining
+toward breakeven as reserves deplete.
 
-Next, `schedule_openpit_stockpiles_blending` adds a 4-bin low-grade stockpile (`$0.1/t`
-holding, `$0.6/t` reclaim) and the `200 ppm` mill arsenic cap across all 6 periods:
-
-<div class="bt-compare" markdown>
-
-| Period | Mined (t) | Mill direct (t) | Mill reclaim (t) | Waste (t) | Stockpile close (t) | Mill As (ppm) | Discounted CF ($) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 | 43,200 | 16,128 | 0 | 25,872 | 1,200 | 200.0 | 52,080 |
-| P2 | 35,100 | 21,600 | 400 | 13,500 | 800 | 140.7 | 212,878 |
-| P3 | 27,000 | 21,600 | 400 | 5,400 | 400 | 142.7 | 174,271 |
-| P4 | 40,500 | 21,600 | 400 | 18,900 | 0 | 146.6 | 118,541 |
-| P5 | 43,200 | 18,900 | 0 | 24,300 | 0 | 164.8 | 116,606 |
-| P6 | 37,800 | 15,823 | 0 | 21,977 | 0 | 200.0 | 37,797 |
-
-</div>
+Next, `schedule_openpit_stockpiles_blending` adds a 3-bin low-grade stockpile (`0.18` to
+`0.45% Cu`, `$0.15/t` holding, `$1.20/t` reclaim) and the `180 ppm` concentrator arsenic
+blending cap across all 8 periods:
 
 ![Blended material routing with arsenic cap and cumulative NPV against LP bounds](images/cs01_stockpile_and_npv.png)
 
-The arsenic cap binds cleanly in P1 and P6 (`200.0 ppm` exactly). In P1, `1,200 t` of marginal
-ore enters the low-grade stockpile and is reclaimed at `400 t/yr` across P2 through P4 to keep
-the concentrator full at `22,000 t/yr`. The binned value (`$711,728`) sits within `$445` of
-the true mixed value (`$712,173`), confirming tight grade-bin discretization.
+Holding the mill feed under `180 ppm` arsenic across the upper-east enargite corridor
+yields `$737.5M` NPV (`v_bin = v_true = v_mix = $737.5M` against an `$874.5M` LP bound),
+with every period's mill arsenic grade verified `<= 180.0 ppm`.
 
 ## Step 3: Multi-lift waste dump placement
 
-Taking the stripped waste stream from Step 2 (swelled at `1.35` from `2.7 t/m3`) plus `4.5`
-units of growth medium (GM) stripped in P1 to P3, `schedule_waste_dumps` builds a tailings wall
-(required full by P2), a two-lift East dump capped by rehandled GM, and a two-lift West dump
-restricted in P1:
+Taking the stripped waste stream from Step 2 (swelled at `1.35` from `2.65 t/m3`, loose
+`Mm3`) plus `2.4 Mm3` of topsoil/growth medium stripped in Years 1 to 4,
+`schedule_waste_dumps` builds a tailings dam buttress (required full by Year 3), a
+two-lift West valley dump capped by rehandled topsoil, and a two-lift South valley dump
+permitted from Year 2:
 
 <div class="bt-compare" markdown>
 
-| Dump objective | Total haulage work | Total period-to-period change | Peak period work | Check |
+| Dump objective | Total haulage work (Mm3*km) | Total period-to-period change | Peak period work (Mm3*km) | Check |
 | --- | --- | --- | --- | --- |
-| `"work"` | 117.64 | 46.12 | 34.49 | `verify() <= 1e-9` |
-| `"balance"` | 127.47 | 41.06 | 34.49 | `verify() <= 1e-9` |
-| `"weighted"` | 118.57 | 44.27 | 34.49 | `verify() <= 1e-9` |
+| `"work"` | 64.2 | 27.2 | 15.4 | `verify() <= 1e-9` |
+| `"balance"` | 67.8 | 12.5 | 14.8 | `verify() <= 1e-9` |
+| `"weighted"` | 66.5 | 12.5 | 14.8 | `verify() <= 1e-9` |
 
 </div>
 
@@ -100,13 +95,14 @@ restricted in P1:
 ## Decision summary
 
 !!! key "Planning recommendation"
-    1. Adopt the 3-phase pushback geometry (`2.7 kt` width loss) and track the `$712k`
-       arsenic-blended stockpile plan as the operational baseline.
-    2. Use `"weighted"` waste dump placement: it adds only `0.8%` total haulage work over pure
-       `"work"` (`118.57` vs `117.64`) while smoothing period-to-period truck swings and
-       completing the TSF wall by P2 and the East GM cap in P6.
-    3. Every handoff (`dbs`, `pb_tight`, `sp`, and all three dump runs) passes `verify()` /
-       `verify_balance() <= 1e-9`.
+    1. Adopt the 5-phase pushback design (`0.0 Mt` width loss, `0.35%` proven LP gap) and
+       carry the `$737.5M` arsenic-blended stockpile plan as the operational LOM baseline.
+    2. Use `"weighted"` waste dump placement: it adds only `3.6%` haulage work over pure
+       `"work"` (`66.5` vs `64.2 Mm3*km`) while cutting annual fleet swings more than in
+       half (`27.2 -> 12.5`), completing the TSF buttress on schedule, and capping West L2
+       with rehandled topsoil.
+    3. Every handoff (`dbs`, `pb_tight`, `sp`, and all three dump runs) passes `verify()`
+       and `verify_balance() <= 1e-9`.
 
 !!! seealso "Related pages"
     - [Open-pit DBS and phases guide](../guide/openpit-dbs.md)
