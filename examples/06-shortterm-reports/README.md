@@ -1,12 +1,12 @@
 # Short-term and reports
 
-This example disaggregates the first two years of the 3D Cordillera Cu-Au porphyry
-(`ms.datasets.porphyry_cu_au(scale="stochastic", n_periods=2)`, `18 Mt/yr`) into 24
-monthly buckets under an `AvailabilityCalendar` with a planned `25%` crusher reline in
-`Y1-M04`, asserting exact annual tonnage and metal reconciliation and rendering the
-companion 24-month underground Gantt.
+Disaggregate the first two years of the 3D Cordillera Cu-Au porphyry
+(`ms.datasets.porphyry_cu_au(scale="stochastic", n_periods=2)`, `18 Mt/yr`) into 24 monthly
+buckets under an `AvailabilityCalendar` with a planned `25%` crusher reline in `Y1-M04`. Assert
+exact annual tonnage and metal reconciliation, build period reports, and render the companion
+24-month underground Gantt.
 
-Run it from a built clone ([Install](../../install.md)):
+Run this script from a built clone ([Install](../../install.md)):
 
 ```sh
 mise exec -- uv run --no-sync python examples/06-shortterm-reports/shortterm_reports.py
@@ -23,12 +23,16 @@ ShortTermScheduleResult(259/259 units mined over 24 buckets, objective=4.27508e+
 2  Y1-M03     2017629.0  482421.877958       0.916672    6.048993e+07
 3  Y1-M04     2017629.0  317589.750000       1.186078    7.802563e+07
 4  Y1-M05     2017629.0  556995.732918       0.856020    9.923340e+07
+5  Y1-M06     2017629.0  527551.014456       0.867598    1.193465e+08
+6  Y1-M07     2017629.0  527551.014456       0.867598    1.393311e+08
+7  Y1-M08     2017629.0  482421.877958       0.916672    1.587335e+08
 ```
 
-During the `Y1-M04` crusher reline, mill feed steps down from `482 kt` to `318 kt` while
-preferentially routing higher-grade `1.19% Cu` ore to preserve monthly cash flow, and
-every parent year reconciles to `1e-7`. The guide page is
-[Short-term scheduling](../../guide/shortterm.md).
+During the `Y1-M04` crusher reline, mill feed drops from `482 kt` to `318 kt` while the solver
+routes higher-grade `1.19% Cu` ore to protect monthly cash flow. Every parent year reconciles
+within `1e-7`. Read the
+[Short-term scheduling and reports guide](../../guide/shortterm-reports.md) for the bucket
+model and plotting helpers.
 
 ![Monthly tonnage and copper head grade across the Y1-M04 crusher reline](tonnage_grade.png)
 

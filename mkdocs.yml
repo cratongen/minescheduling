@@ -78,7 +78,6 @@ exclude_docs: |
   snippets/
   hooks.py
   __pycache__/
-  learn/render.py
   case-studies/scripts/
 
 plugins:
@@ -106,31 +105,13 @@ plugins:
 nav:
   - Home: index.md
   - Install: install.md
-  - Learn:
-      - Overview: learn/index.md
-      - "1. Scheduling as optimization": learn/01-scheduling-as-optimization.md
-      - "2. Open-pit DBS and phases": learn/02-openpit-dbs-and-phases.md
-      - "3. Cut-offs, stockpiles and blending": learn/03-cutoffs-stockpiles-and-blending.md
-      - "4. Underground scheduling": learn/04-underground-scheduling.md
-      - "5. Uncertainty and short-term": learn/05-uncertainty-and-short-term.md
-  - Case studies:
-      - Overview: case-studies/index.md
-      - "1. Open-pit life-of-mine plan": case-studies/01-openpit-life-of-mine-plan.md
-      - "2. Underground mine-to-mill schedule": case-studies/02-underground-mine-to-mill-schedule.md
-      - "3. Stochastic risk and transition study": case-studies/03-stochastic-risk-and-transition-study.md
   - Guide:
-      - How minescheduling is organized: guide/organization.md
-      - Which page do I need?: guide/finder.md
-      - Open-pit direct block scheduling and phases: guide/openpit-dbs.md
-      - Underground activity scheduling: guide/underground-activity.md
-      - Cut-off policy: guide/cutoff-policy.md
-      - Stockpiles and blending: guide/stockpiles-blending.md
-      - Underground strategic scheduling: guide/underground-strategic.md
+      - Open-pit DBS and phases: guide/openpit-dbs.md
+      - Cut-off policy, stockpiles and blending: guide/stockpiles-blending.md
+      - Underground scheduling: guide/underground.md
       - Two-stage stochastic scheduling: guide/stochastic.md
-      - Short-term scheduling: guide/shortterm.md
-      - Period tables and plots: guide/period-tables-plots.md
-      - Invariant checks: guide/invariant-checks.md
-      - Glossary: guide/glossary.md
+      - Short-term scheduling and reports: guide/shortterm-reports.md
+      - Invariant checks and protocol: guide/invariants-and-protocol.md
   - Examples:
       - Open-pit DBS and phases: examples/01-openpit-dbs/README.md
       - Underground activities: examples/02-underground-activity/README.md
@@ -138,15 +119,13 @@ nav:
       - Underground strategic: examples/04-underground-strategic/README.md
       - Stochastic scheduling: examples/05-stochastic/README.md
       - Short-term and reports: examples/06-shortterm-reports/README.md
-      - Risk profiles of a fixed schedule: examples/07-risk-profiles/README.md
-      - Open-pit to underground transition depth: examples/08-transition-depth/README.md
-      - Waste dump placement: examples/09-waste-dumps/README.md
-      - Reblocked units over SMU detail: examples/10-reblocked-units/README.md
-      - Mining direction inside the bench panels: examples/11-mining-direction/README.md
-      - TopoSort variants and the destination pass: examples/12-toposort-variants/README.md
-      - Restricted MILPs and tighter LP bounds: examples/13-restricted-milp/README.md
-  - Protocol: protocol.md
-  - API reference:
+      - Open-pit to underground transition depth: examples/07-transition-depth/README.md
+  - Case studies:
+      - Overview: case-studies/index.md
+      - "1. Open-pit life-of-mine plan": case-studies/01-openpit-life-of-mine-plan.md
+      - "2. Underground mine-to-mill schedule": case-studies/02-underground-mine-to-mill-schedule.md
+      - "3. Stochastic risk and transition study": case-studies/03-stochastic-risk-and-transition-study.md
+  - API:
       - Core: api/core.md
       - Open pit: api/openpit.md
       - Underground: api/underground.md
@@ -155,4 +134,3 @@ nav:
       - Short-term: api/shortterm.md
       - Period tables and plots: api/period-tables.md
       - Datasets: api/datasets.md
-  - Brand: brand.md

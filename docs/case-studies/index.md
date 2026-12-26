@@ -1,10 +1,9 @@
 # Case studies
 
-Three complete, worked mine planning studies built on the realistic 3D deposits in
-`ms.datasets` (sharing the Cordillera Cu-Au Porphyry and Archean Orogenic Au Vein
-archetypes with `mineplanning`). Each study links several schedulers together in sequence,
-checks every mass, metal, precedence, and capacity invariant via `verify()` or
-`verify_balance()`, and translates solver outputs into a concrete engineering decision.
+Three end-to-end mine planning studies built on the 3D deposits in `ms.datasets` (sharing the
+Cordillera Cu-Au Porphyry and Archean Orogenic Au Vein archetypes with `mineplanning`). Each
+study chains multiple schedulers, checks every precedence, capacity, mass, and metal invariant
+with `verify()` or `verify_balance()`, and turns solver outputs into an engineering decision.
 
 <div class="grid cards" markdown>
 
@@ -30,14 +29,14 @@ checks every mass, metal, precedence, and capacity invariant via `verify()` or
 
     ---
 
-    Two-stage stochastic scheduling on 20 3D Cordillera realisations with period CVaR and
+    Two-stage stochastic scheduling on 20 3D Cordillera realizations with period CVaR and
     haulage truck-fleet smoothing vs a deterministic mean-grade plan (VSS +$13.8M),
     followed by a deep gold pipe open-pit to underground transition depth study (90 to 270 m).
 
 </div>
 
 !!! seealso "Companion resources"
-    - [Learn track](../learn/index.md): conceptual foundations behind every model used here.
-    - [Examples](../examples/01-openpit-dbs/README.md): focused single-topic scripts that run in isolation.
+    - [Guide](../guide/openpit-dbs.md): model equations, solver pipelines, and protocol rules.
+    - [Examples](../examples/01-openpit-dbs/README.md): seven focused scripts that run in isolation.
     - [Datasets](../api/datasets.md): realistic 3D synthetic bundles and the MineLib loader.
-    - [Invariant checks](../guide/invariant-checks.md): what `verify()` and `verify_balance()` assert on every result.
+    - [Invariant checks and protocol](../guide/invariants-and-protocol.md): what `verify()` and `verify_balance()` assert on every result.

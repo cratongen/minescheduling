@@ -1,9 +1,9 @@
 # Cut-off, stockpiles and blending
 
 Lane's cut-off policy by dynamic programming, stockpile bin edges, and open-pit routing through
-grade-binned stockpiles under head-grade limits. The guide pages:
-[cut-off policy](../guide/cutoff-policy.md) and
-[stockpiles and blending](../guide/stockpiles-blending.md).
+grade-binned stockpiles under head-grade limits. Read the
+[Cut-off policy, stockpiles and blending guide](../guide/stockpiles-blending.md) for the model
+equations and solver flow.
 
 ## Cut-off policy
 

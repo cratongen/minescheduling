@@ -1,21 +1,19 @@
 # Stochastic scheduling
 
-This example schedules a section of 5 benches by 10 blocks over four years against 20 copper
-realizations. It holds one period per block across all realizations, routes each realization
-on its own, penalizes misses of the mining, milling and head-grade targets, and adds 0.3 times
-the lower-tail CVaR of period cash flow. A second run adds a low-grade stockpile on the first 10
-realizations and carries a validation warning on realization 3; its LP bound holds the
-stockpile flows, and its period report gives the stockpile inventory per year with P10 and P90
-over the realizations. A third run adds truck hours per
-tonne, which grow with depth, and a smooth row that charges each yearly fall in fleet hours. A
-fourth run schedules eight underground stopes along strike. A secondary stope starts two years
-or more after both touching primaries: the year they are mined, then a year of backfill cure
-(`arc_lag_periods`). A fifth run puts a rich pod in the west and cuts pushback phases from the
-first-stage LP fractions. The asserts check precedence and the cure lags, the mass balance in every
-period and realization with and without the stockpile, the copper sent from the stopes, the
-bound on the binned stockpile value, the truck hours of each year, and the report.
+Schedule a 5-bench by 10-block section over four years against 20 copper realizations in five
+linked runs:
 
-Run it from a built clone ([Install](../../install.md)):
+1. Two-stage stochastic open-pit scheduling with period CVaR (`weight=0.3`), recourse routing,
+   and mining, milling, and head-grade deviation penalties.
+2. Low-grade stockpile routing over a 10-realization subset with a non-blocking validation
+   warning, full LP upper bound, and P10 to P90 inventory reports.
+3. Depth-dependent truck hours per tonne with a smooth fleet row that eliminates yearly drops
+   in haulage demand.
+4. Eight underground stopes along strike with lagged finish-to-start backfill cure precedence
+   (`arc_lag_periods`).
+5. Pushback phases generated directly from first-stage stochastic LP fractions.
+
+Run this script from a built clone ([Install](../../install.md)):
 
 ```sh
 mise exec -- uv run --no-sync python examples/05-stochastic/stochastic.py
@@ -62,21 +60,13 @@ PhaseDesignResult(3 phases, width loss 0 t) phase tonnes [14000. 11000. 10000.] 
  [ 1  1  1  2  2 -1 -1 -1 -1 -1]]
 ```
 
-The schedule mines all 50 blocks. Mill tonnes vary between realizations in every year because
-routing adapts to each realization's grades. The first year digs down the west side to the fourth
-bench, where the copper is richer, so its expected cash flow is positive, but its CVaR is
-negative. With the stockpile, the first year sends 842 t of low-grade ore to the pile on average,
-and the last year reclaims 736 t. Valued at the perfectly mixed grades, the stockpile plan earns more than its
-binned value, by less than the bound. The LP bound of the stockpile run, 815640, sits above its
-objective, 649850. In year 1 the pile holds 742 t on average, but between 0 t and 2000 t from
-P10 to P90: some realizations send nothing to it. The first schedule needs 244 truck hours in year 2 and
-220 in year 3, so a fleet sized for year 2 sits idle in year 3. With the fleet row, the hours
-never fall, from 150 in year 1 to 262 in year 4, and you can add trucks as the pit deepens. In the stope run,
-primaries 4 and 6 go in year 0 and secondaries 5 and 7 in year 2, one year of mining plus one of
-cure later. Secondary 3 touches primaries 2 and 4, so it waits for the later of the two. In the fifth run
-the LP mines the western pod first, the clustering finds four phases, and the width rule empties
-the third, so three precedence-closed phases remain. The guide page is
-[Two-stage stochastic scheduling](../../guide/stochastic.md).
+In the base run, mill feed varies across realizations as recourse routing adapts to each grade
+scenario. With the stockpile enabled, Year 1 sends `842 t` on average to the low-grade pile and
+Year 4 reclaims `736 t`, with true mixed value (`713 246`) sitting above binned value
+(`712 318`) by less than the mean bound (`14 122`). Adding the smooth fleet row removes the
+Year 3 drop in truck hours (`244` to `220` becomes non-decreasing `150`, `244`, `244`, `262`).
+In the stope run, every secondary waits two periods after its touching primaries. Read the
+[Two-stage stochastic scheduling guide](../../guide/stochastic.md) for the model details.
 
 ![First-stage extraction periods and expected cash flow versus period CVaR](stochastic_pit_and_cvar.png)
 

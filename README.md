@@ -22,23 +22,67 @@
   <a href="https://github.com/cratongen/minescheduling/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-black.svg" alt="License: MIT"></a>
 </p>
 
-`minescheduling` is a Rust-core, Python-exposed library for open-pit and underground mine production scheduling: direct block and phase-bench scheduling (Bienstock-Zuckerberg LP relaxation, TopoSort rounding, local-search repair), dynamic Lane cut-off policies, grade-binned stockpiles and blending, underground development and stope activity scheduling with primary/secondary colouring and backfill cure lags, strategic underground stope scheduling, two-stage stochastic scheduling over realizations with period CVaR, short-term calendar-bucket scheduling, and period tables and plots.
+`minescheduling` schedules open-pit and underground mine production in Python on a pure-Rust solver core. You pass block models, stope tables, or realization arrays, and each solver returns a period schedule, its LP upper bound, and self-checking balance invariants.
 
-Imported as `import minescheduling as ms`, it uses pure-Rust solver crates shared with `mineplanning` at the Rust level, has NumPy as its only required Python dependency (optional `plot` extra for Matplotlib), and exchanges block models, grids, tables, meshes, and polylines through the `__minetypes__` protocol and NumPy arrays.
+Use `import minescheduling as ms` to solve six linked scheduling problems:
+
+- Open-pit direct block scheduling, Bienstock-Zuckerberg LP bounds, pushback phases, bench panels, waste dump placement, and SMU-preserving reblocking.
+- Dynamic Lane cut-off policies, grade-binned stockpiles, head-grade blending, and restricted MILPs.
+- Underground activity scheduling with primary-secondary colouring and backfill cure lags, plus strategic multi-level opening.
+- Two-stage stochastic scheduling over equally probable grade realizations with period CVaR, fleet smoothing, and open-pit to underground transition depth.
+- Short-term calendar-bucket scheduling reconciled to parent long-term periods.
+- Period summary tables, Gantt tables, and Matplotlib figures.
+
+NumPy is the only required Python dependency. The optional `plot` extra adds Matplotlib. Data exchanges with other cratongen libraries use NumPy arrays, Arrow streams, and the `__minetypes__` version-1 dict protocol.
 
 ## Install
 
 ```sh
 pip install minescheduling
+pip install "minescheduling[plot]"
 ```
 
-Published on PyPI as `0.1.0` and imported as `import minescheduling as ms`. Wheels (`cp311-abi3`) cover Linux (x86_64 and aarch64, manylinux and musllinux), macOS (Intel and Apple Silicon), and Windows (x64) for Python >= 3.11. NumPy is the only required dependency; `pip install "minescheduling[plot]"` adds Matplotlib.
+Prebuilt `cp311-abi3` wheels cover Linux (`x86_64` and `aarch64`, manylinux and musllinux), macOS (Intel and Apple Silicon), and Windows (`x64`) on Python 3.11 and newer. Read the [install guide](https://cratongen.github.io/minescheduling/install/) for source builds with [mise](https://mise.jdx.dev/) and the sibling `mineplanning` checkout layout.
 
-See the [install page](https://cratongen.github.io/minescheduling/install/) for source builds with [mise](https://mise.jdx.dev/), sibling `mineplanning` checkout layout, and verification tasks.
+## Quick start
+
+Schedule a seeded 10 by 4 block section over three years under a 30 000 t/yr mining cap:
+
+```python
+import minescheduling as ms
+
+T = 3
+model = ms.datasets.synthetic_section(10, 4, seed=7)
+arcs = ms.datasets.cone_arcs(model["count"])
+destinations = [
+    ms.DestinationRule(
+        "mill",
+        "mill",
+        metal_attribute="cu",
+        recovery=0.88,
+        net_price=40.0,
+        processing_cost_per_t=12.0,
+        mining_cost_per_t=2.0,
+    ),
+    ms.DestinationRule("waste", "waste", mining_cost_per_t=2.0),
+]
+capacities = [ms.CapacityLimit("mining", "total_tonnes", upper=[30000.0] * T)]
+horizon = ms.Horizon([1.0] * T, discount_rate=0.10)
+res = ms.schedule_openpit_dbs(arcs, horizon, destinations, capacities, block_model=model, seed=7)
+assert res.verify_balance() <= 1e-9
+assert res.npv <= res.lp_upper_bound + 1e-6
+print(res)
+```
+
+## Documentation and examples
+
+- [Documentation site](https://cratongen.github.io/minescheduling/): guides, curated examples, case studies, and API reference.
+- [Examples](https://github.com/cratongen/minescheduling/tree/main/examples): seven runnable scripts covering open-pit DBS and phases, underground activities, stockpiles and blending, strategic underground scheduling, stochastic scheduling, short-term reports, and transition depth.
+- [Case studies](https://cratongen.github.io/minescheduling/case-studies/): three end-to-end mine planning studies on 3D deposits.
 
 ## Agent plugin
 
-Without help, a coding agent guesses at `minescheduling` calls. The plugin gives it the library's rules (precedence arc orientation, grid convention, hard bounds, cure lags, balance checks) and tells it to read signatures from the installed package, so the code it writes matches your version. One plugin serves Claude, Codex, ChatGPT and Antigravity.
+The repository ships a skill plugin for coding agents. It documents precedence arc direction, grid indexing, hard bounds, cure lags, and balance checks, and instructs the agent to read exact signatures from the installed package.
 
 In [Claude Code](https://claude.com/claude-code):
 
@@ -47,7 +91,7 @@ In [Claude Code](https://claude.com/claude-code):
 /plugin install minescheduling@minescheduling
 ```
 
-In [Codex](https://developers.openai.com/codex), and from there in the ChatGPT desktop app:
+In [Codex](https://developers.openai.com/codex) and the ChatGPT desktop app:
 
 ```sh
 codex plugin marketplace add cratongen/minescheduling
@@ -59,10 +103,6 @@ In [Antigravity](https://antigravity.google):
 ```sh
 agy plugin install https://github.com/cratongen/minescheduling/tree/main/packaging/plugin
 ```
-
-## Examples
-
-The [examples folder](https://github.com/cratongen/minescheduling/tree/main/examples) holds 13 worked scripts covering open-pit DBS, underground activities, stockpiles and blending, strategic underground scheduling, stochastic scheduling, short-term buckets, reblocked units, and mining direction; the [docs render them with outputs and figures](https://cratongen.github.io/minescheduling/examples/01-openpit-dbs/).
 
 ## License
 

@@ -1,13 +1,13 @@
 # Open-pit DBS and phases
 
-This example schedules the 3D Cordillera Cu-Au porphyry
-(`ms.datasets.porphyry_cu_au(scale="compact", n_periods=8)`, 14 x 14 x 8 blocks beneath
-3D terrain) over eight years with a flotation mill, heap leach, and waste dump under an
-`18 Mt/yr` mining cap and `8.5 Mt/yr` milling cap. It cuts the schedule into width-enforced
-pushback phases, tightens the phase-bench LP with probing and Diamond cuts, and benchmarks
-the designed phases against nested period shells.
+Schedule the 3D Cordillera Cu-Au porphyry
+(`ms.datasets.porphyry_cu_au(scale="compact", n_periods=8)`, 14 x 14 x 8 blocks beneath 3D
+terrain) over eight years with a flotation mill, heap leach, and waste dump under an `18 Mt/yr`
+mining cap and `8.5 Mt/yr` milling cap. Cut the schedule into width-enforced pushback phases,
+tighten the phase-bench LP with capacity probing and Diamond cuts, and benchmark the designed
+phases against nested period shells.
 
-Run it from a built clone ([Install](../../install.md)):
+Run this script from a built clone ([Install](../../install.md)):
 
 ```sh
 mise exec -- uv run --no-sync python examples/01-openpit-dbs/openpit_dbs.py
@@ -31,10 +31,10 @@ PhaseBenchmarkResult(v_sd=1.04033e+09, v_ns=1.16149e+09, v_lp_design=1.07506e+09
 V_NS $1,161.5M under V_LP on the shells $1,165.6M
 ```
 
-The 3D direct block schedule sits within `0.35%` of its global BZ LP upper bound
-(`$1,161.49M` vs `$1,165.61M`). Cutting 6 precedence-closed pushback phases at `48 m`
-width incurs zero width loss and solves to exact phase-bench optimality (`$1,063.6M`).
-The guide page is [Open-pit direct block scheduling and phases](../../guide/openpit-dbs.md).
+The 3D direct block schedule sits within `0.35%` of its global Bienstock-Zuckerberg LP upper
+bound (`$1,161.49M` vs `$1,165.61M`). Cutting 6 precedence-closed pushback phases at `48 m`
+width incurs zero width loss and solves to exact phase-bench optimality (`$1,063.6M`). Read the
+[Open-pit DBS and phases guide](../../guide/openpit-dbs.md) for the model and solver details.
 
 ![Vertical E-W section of 3D block extraction periods and pushback phases](pit_section.png)
 

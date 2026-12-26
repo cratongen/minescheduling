@@ -1,8 +1,8 @@
 # Reports and plots
 
 `ms.summarize_period_schedule` builds the period report of any schedule and
-`ms.activity_gantt_table` its Gantt rows. The [guide page](../guide/period-tables-plots.md) lists the
-columns.
+`ms.activity_gantt_table` builds its Gantt rows. Read the
+[Short-term scheduling and reports guide](../guide/shortterm-reports.md) for the column list.
 
 ::: minescheduling.summarize_period_schedule
 

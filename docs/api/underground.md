@@ -1,9 +1,8 @@
 # Underground
 
 Activity scheduling of development, stopes and backfill, primary and secondary stope colouring,
-and strategic period scheduling of stopes and levels. The guide pages:
-[activity scheduling](../guide/underground-activity.md) and
-[strategic scheduling](../guide/underground-strategic.md).
+and strategic period scheduling of stopes and levels. Read the
+[Underground scheduling guide](../guide/underground.md) for the model equations and solver flow.
 
 ## Activity scheduling
 

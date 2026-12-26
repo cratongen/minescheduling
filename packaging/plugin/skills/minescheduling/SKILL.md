@@ -22,7 +22,7 @@ python -c "import minescheduling, pathlib; print(minescheduling.__version__, pat
 - Search `_minescheduling.pyi` for any Rust-backed class or method signature.
 - Run `python -c "import minescheduling as ms; help(ms.schedule_openpit_dbs)"` for NumPy-style docstrings of top-level functions and result wrappers.
 - Check `ms.__all__` for the public API.
-- Read the site docs at https://cratongen.github.io/minescheduling/ (guides under `/guide/`, protocol at `/protocol/`, API under `/api/`).
+- Read the site docs at https://cratongen.github.io/minescheduling/ (guides under `/guide/`, protocol at `/guide/invariants-and-protocol/`, API under `/api/`).
 
 If a name is not in `ms.__all__`, it does not exist. Say so and offer the closest exported name.
 
