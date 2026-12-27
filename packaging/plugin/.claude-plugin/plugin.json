@@ -1,10 +1,21 @@
 {
   "name": "minescheduling",
   "version": "0.1.0",
-  "description": "How to write correct minescheduling code: open-pit, underground, stockpile, stochastic and short-term schedulers, balance checks, and where to look up signatures.",
+  "description": "Production scheduling with minescheduling: open-pit DBS, SMU reblocking, pushback phases, Lane cut-offs, stockpiles and blending, waste dumps, pit-to-underground transition depth, underground Gantt and strategic schedules, stochastic CVaR, short-term calendars, plots, and balance checks.",
   "author": { "name": "Gustavo Pretto Scholze" },
   "homepage": "https://cratongen.github.io/minescheduling/",
   "repository": "https://github.com/cratongen/minescheduling",
   "license": "MIT",
-  "keywords": ["mining", "open pit", "underground", "mine scheduling", "production scheduling", "optimization"]
+  "keywords": [
+    "mining",
+    "open pit",
+    "underground",
+    "mine scheduling",
+    "production scheduling",
+    "transition depth",
+    "stochastic optimization",
+    "cvar",
+    "stockpiles",
+    "blending"
+  ]
 }

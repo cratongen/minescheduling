@@ -6,7 +6,7 @@
     {
       "name": "minescheduling",
       "source": "./packaging/plugin",
-      "description": "How to write correct minescheduling code: open-pit, underground, stockpile, stochastic and short-term schedulers, balance checks, and where to look up signatures."
+      "description": "Production scheduling with minescheduling: open-pit DBS, SMU reblocking, pushback phases, Lane cut-offs, stockpiles and blending, waste dumps, pit-to-underground transition depth, underground Gantt and strategic schedules, stochastic CVaR, short-term calendars, plots, and balance checks."
     }
   ]
 }
